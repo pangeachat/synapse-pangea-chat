@@ -119,6 +119,7 @@ class TestAddressStanding(unittest.IsolatedAsyncioTestCase):
         ) as ask:
             standing = await refusals.address_standing("t@x.org", "course_invite")
         self.assertEqual(standing, ContactStanding(refused=True, suppressed=True))
+        assert ask.await_args is not None
         self.assertEqual(
             ask.await_args.kwargs["body"],
             {"emails": ["t@x.org"], "category": "course_invite"},
