@@ -23,6 +23,10 @@ from synapse_pangea_chat.email_invite.request_fields import (
     _capture_exception,
     _text_field,
 )
+from synapse_pangea_chat.notice_delivery.contact_refusal import (
+    ContactRefusals,
+    ContactRefusalUnavailable,
+)
 from synapse_pangea_chat.notice_delivery.request import Destination
 from synapse_pangea_chat.room_code.code_lookup import new_unique_code
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
@@ -31,6 +35,9 @@ from synapse_pangea_chat.set_course_plan.set_course_plan import parse_request
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.email_invite.course_invitation_api"
 )
+
+#: The catalog category every course invitation email belongs to.
+COURSE_INVITE_CATEGORY = "course_invite"
 
 
 class _RoomPlanRefusal(SynapseError):
@@ -59,6 +66,7 @@ class CourseInvitationAPI(Resource):
         mode,
         invitation_id=None,
         room_plan=None,
+        contact_refusals=None,
     ):
         super().__init__()
         self.api, self.config, self.claims = api, config, claims
@@ -66,6 +74,8 @@ class CourseInvitationAPI(Resource):
         self.invitation_id = invitation_id
         # set_course_plan's room rewrite, for replacing a claimed course's plan.
         self.room_plan = room_plan
+        # The CMS contact's refusal, read before every invitation email.
+        self.contact_refusals = contact_refusals or ContactRefusals(api, config)
         self.isLeaf = mode != "status" or invitation_id is not None
 
     def getChild(self, path, request):
@@ -78,6 +88,7 @@ class CourseInvitationAPI(Resource):
             "status",
             path.decode("ascii", errors="replace"),
             self.room_plan,
+            self.contact_refusals,
         )
 
     def render_GET(self, request):
@@ -441,6 +452,12 @@ class CourseInvitationAPI(Resource):
     async def send(self, ident, code, email, spec=None, rendered=None):
         clock = self.api._hs.get_clock()
         attempt = await self.invitations.begin_delivery(ident, code, clock.time_msec())
+        # Recorded as the attempt's outcome, never as a send: a caller reads the
+        # last attempt, so a refusal must not leave an earlier "accepted" last.
+        refusal = await self._contact_refusal(ident, email)
+        if refusal is not None:
+            await self.invitations.finish_delivery(attempt, refusal, clock.time_msec())
+            return
         try:
             url = build_join_url(self.config.app_base_url, code)
             if spec is not None:
@@ -479,6 +496,35 @@ class CourseInvitationAPI(Resource):
             await self.invitations.finish_delivery(attempt, outcome, clock.time_msec())
             return
         await self.invitations.finish_delivery(attempt, "accepted", clock.time_msec())
+
+    async def _contact_refusal(self, ident, email):
+        """Why the invitation email may not go to ``email``, or None.
+
+        A course invitation is preference-refusable transactional mail: the
+        contact's refusal of ``course_invite`` stops it, and so does a
+        suppressed address or a disabled contact, but unsubscribe-from-all does
+        not (engagement notices.instructions.md, "The preference centre"; the
+        CMS answers accordingly). Consent that cannot be checked is not
+        consent: an unreadable CMS sends nothing."""
+        try:
+            standing = await self.contact_refusals.address_standing(
+                email, COURSE_INVITE_CATEGORY
+            )
+        except ContactRefusalUnavailable as error:
+            logger.error(
+                "Invitation %s not sent: contact check failed: %s", ident, error
+            )
+            _capture_exception(
+                RuntimeError("Course invitation contact check failed: " + str(error))
+            )
+            return ContactRefusalUnavailable.reason
+        if standing.refused:
+            logger.info("Invitation %s not sent: the contact refused it", ident)
+            return "contact_refused"
+        if standing.suppressed:
+            logger.info("Invitation %s not sent: the address is suppressed", ident)
+            return "contact_suppressed"
+        return None
 
 
 def _email_field(body, name):

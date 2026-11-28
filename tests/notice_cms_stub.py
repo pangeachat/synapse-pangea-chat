@@ -1,6 +1,7 @@
-"""Notice delivery asks the CMS whether a contact refused the kind of notice
-(``notice_delivery/contact_refusal.py``). Tests about other behaviour use this
-stand-in CMS that refuses nothing; a test about refusals patches its own."""
+"""Notice delivery and the course invitation email ask the CMS whether a
+contact refused the kind of mail (``notice_delivery/contact_refusal.py``).
+Tests about other behaviour use this stand-in CMS that refuses nothing; a test
+about refusals patches its own."""
 
 from unittest import mock
 

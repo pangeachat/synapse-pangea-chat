@@ -67,7 +67,7 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
         email = f"requester+{self.tag}@school.example"
         race_email = f"race+{self.tag}@school.example"
         await self.homeserver(
-            module_config={"app_base_url": APP},
+            module_config={"app_base_url": APP, "cms_base_url": self.cms_url},
             synapse_config_overrides={"email": self.sink.synapse_email_config()},
         )
         tokens = {}

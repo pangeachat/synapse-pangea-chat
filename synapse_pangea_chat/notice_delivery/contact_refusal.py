@@ -96,6 +96,12 @@ class ContactRefusals:
         the address it is about to use and nothing else."""
         return (await self._ask([address], category)).suppressed
 
+    async def address_standing(self, address: str, category: str) -> ContactStanding:
+        """Whether a contact holding this one address refused ``category``, and
+        whether mail to it is suppressed: for mail that goes to an address
+        rather than an account, as a course invitation does."""
+        return await self._ask([address], category)
+
     async def _ask(self, addresses: List[str], category: str) -> ContactStanding:
         try:
             code, raw = await cms_request(

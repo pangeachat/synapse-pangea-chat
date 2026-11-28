@@ -35,10 +35,26 @@ APP_BASE_URL = "https://app.example.test"
 
 
 class _QuestCmsHandler(BaseHTTPRequestHandler):
-    """Answers the two reads a course space's Can-Do list is built from."""
+    """Answers the two reads a course space's Can-Do list is built from, and
+    the invitation email's refusal ask."""
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
+
+    def do_POST(self) -> None:
+        # The invitation email asks whether its address refused it: nothing is.
+        path = urlparse(self.path).path
+        if path == "/api/contacts/refusal":
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            code, raw = 200, b'{"refused": false, "suppressed": false}'
+        else:
+            code, raw = 404, b'{"errors": [{"message": "not found"}]}'
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
     def do_GET(self) -> None:
         auth = self.headers.get("Authorization")

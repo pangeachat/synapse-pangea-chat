@@ -8,6 +8,7 @@ from twisted.mail.smtp import SMTPDeliveryError
 
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
 from synapse_pangea_chat.email_invite.course_invitation_api import CourseInvitationAPI
+from tests import notice_cms_stub
 from tests.moderation_doubles import DbPoolDouble
 
 
@@ -591,3 +592,11 @@ class TestCoursePlanReplacement(unittest.IsolatedAsyncioTestCase):
             room_id="!room:x",
         )
         self.assertIsNone((await self.store.status(ident))["course_plan_id"])
+
+
+def setUpModule() -> None:
+    notice_cms_stub.start()
+
+
+def tearDownModule() -> None:
+    notice_cms_stub.stop()

@@ -27,6 +27,7 @@ from synapse_pangea_chat.email_invite.instructor_invitations import (
     InstructorInvitationAPI,
 )
 from synapse_pangea_chat.email_invite.provision_course import CourseProvisioner
+from tests import notice_cms_stub
 from tests.moderation_doubles import DbPoolDouble
 
 MODULE = "synapse_pangea_chat.email_invite.instructor_invitations"
@@ -549,3 +550,11 @@ class TestClaim(_Base):
         with self.assertRaises(SynapseError) as error:
             await self._claim(user="@other:x")
         self.assertEqual(error.exception.errcode, "ORG.PANGEA.CODE_NOT_FOUND")
+
+
+def setUpModule() -> None:
+    notice_cms_stub.start()
+
+
+def tearDownModule() -> None:
+    notice_cms_stub.stop()
