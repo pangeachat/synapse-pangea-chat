@@ -671,8 +671,10 @@ class CourseInvitationStore:
             "pangea_invitation_deliveries", deliveries
         )
 
-        # One of unsent, accepted, failed or uncertain. Accepted means the mail server took
-        # the message, short of the inbox; an uncertain attempt is reconciled before a resend.
+        # One of unsent, accepted, failed or uncertain, or contact_refused, contact_suppressed or
+        # contact_check_failed when the contact's standing stopped the email before it was sent.
+        # Accepted means the mail server took the message, short of the inbox; an uncertain
+        # attempt is reconciled before a resend.
         result["delivery_outcome"] = (
             result["deliveries"][-1]["outcome"] if result["deliveries"] else "unsent"
         )
