@@ -24,13 +24,18 @@ RENDERED = {"subject": "s", "body": "b", "cta_label": "Accept"}
 
 
 class TestInvitationSendAsksTheContact(unittest.IsolatedAsyncioTestCase):
-    def _resource(self, standing=None, error=None):
+    def _resource(self, standing=None, error=None, account=None, preferences=None):
         from synapse_pangea_chat.email_invite.course_invitation_api import (
             CourseInvitationAPI,
         )
 
         api: Any = MagicMock()
         api._hs.get_clock.return_value.time_msec.return_value = 5
+        # The account that has the address confirmed, and its refusals.
+        self.lookup = AsyncMock(return_value=account)
+        api._hs.get_datastores.return_value.main.get_user_id_by_threepid = self.lookup
+        self.get_global = AsyncMock(return_value=preferences)
+        api.account_data_manager.get_global = self.get_global
         invitations = MagicMock()
         invitations.begin_delivery = AsyncMock(return_value="attempt-1")
         invitations.finish_delivery = AsyncMock()
@@ -106,6 +111,49 @@ class TestInvitationSendAsksTheContact(unittest.IsolatedAsyncioTestCase):
         r, _, _, refusals = self._resource()
         child = r.getChild(b"inv-1", MagicMock())
         self.assertIs(child.contact_refusals, refusals)
+
+
+class TestInvitationSendAsksTheAccount(TestInvitationSendAsksTheContact):
+    """The account that has the invited address confirmed is the second
+    record of the person's refusals."""
+
+    async def test_an_account_refusal_stops_it_and_reads_as_a_refusal(self) -> None:
+        r, invitations, mailer, refusals = self._resource(
+            account="@t:x.org", preferences={"refused": ["course_invite"]}
+        )
+        await r.send("inv-1", "c0de123", "T@X.org", rendered=RENDERED)
+        self.lookup.assert_awaited_once_with("email", "t@x.org")
+        self.assertEqual(
+            self.get_global.await_args.args,
+            ("@t:x.org", "pangea.communication_preferences"),
+        )
+        mailer.send_course_reminder.assert_not_awaited()
+        self.assertEqual(self._finished_with(invitations), "contact_refused")
+
+    async def test_unsubscribe_from_all_on_the_account_does_not_stop_it(self) -> None:
+        r, invitations, mailer, refusals = self._resource(
+            account="@t:x.org", preferences={"all_off": True, "refused": ["campaigns"]}
+        )
+        await r.send("inv-1", "c0de123", "t@x.org", spec=SPEC)
+        mailer.send_course_ready.assert_awaited_once()
+        refusals.address_standing.assert_awaited_once()
+        self.assertEqual(self._finished_with(invitations), "accepted")
+
+    async def test_an_address_on_no_account_reads_only_the_contact(self) -> None:
+        r, invitations, mailer, refusals = self._resource()
+        await r.send("inv-1", "c0de123", "t@x.org", spec=SPEC)
+        self.get_global.assert_not_awaited()
+        refusals.address_standing.assert_awaited_once()
+        self.assertEqual(self._finished_with(invitations), "accepted")
+
+    async def test_an_unreadable_account_sends_nothing_and_is_captured(self) -> None:
+        r, invitations, mailer, _ = self._resource(account="@t:x.org")
+        self.get_global.side_effect = RuntimeError("db")
+        with patch(CAPTURE) as capture:
+            await r.send("inv-1", "c0de123", "t@x.org", spec=SPEC)
+        mailer.send_course_ready.assert_not_awaited()
+        self.assertEqual(self._finished_with(invitations), "contact_check_failed")
+        capture.assert_called_once()
 
 
 class TestAddressStanding(unittest.IsolatedAsyncioTestCase):

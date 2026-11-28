@@ -23,6 +23,11 @@ from synapse_pangea_chat.email_invite.request_fields import (
     _capture_exception,
     _text_field,
 )
+from synapse_pangea_chat.notice_delivery.categories import (
+    COMMUNICATION_PREFERENCES_ACCOUNT_DATA_TYPE,
+    is_refused,
+    parse_preferences,
+)
 from synapse_pangea_chat.notice_delivery.contact_refusal import (
     ContactRefusals,
     ContactRefusalUnavailable,
@@ -500,12 +505,34 @@ class CourseInvitationAPI(Resource):
     async def _contact_refusal(self, ident, email):
         """Why the invitation email may not go to ``email``, or None.
 
-        A course invitation is preference-refusable transactional mail: the
-        contact's refusal of ``course_invite`` stops it, and so does a
-        suppressed address or a disabled contact, but unsubscribe-from-all does
-        not (engagement notices.instructions.md, "The preference centre"; the
-        CMS answers accordingly). Consent that cannot be checked is not
-        consent: an unreadable CMS sends nothing."""
+        A course invitation is preference-refusable transactional mail. A
+        person's refusals are kept in two records, both read: the account's
+        ``pangea.communication_preferences`` when the address is confirmed on
+        an account, and the CMS contact holding the address. A refusal of
+        ``course_invite`` in either stops it, and so does a suppressed address
+        or a disabled contact, but unsubscribe-from-all does not (engagement
+        notices.instructions.md, "The preference centre"; ``is_refused`` and
+        the CMS answer accordingly). An account refusal is recorded as
+        ``contact_refused`` too: the outcome names the refusal, not which
+        record held it. Consent that cannot be checked is not consent: an
+        unreadable record sends nothing."""
+        try:
+            account_refused = await self._account_refused(email)
+        except Exception as error:  # noqa: BLE001 - fail closed, captured below
+            logger.error(
+                "Invitation %s not sent: account check failed: %s",
+                ident,
+                type(error).__name__,
+            )
+            _capture_exception(
+                RuntimeError(
+                    "Course invitation account check failed: " + type(error).__name__
+                )
+            )
+            return ContactRefusalUnavailable.reason
+        if account_refused:
+            logger.info("Invitation %s not sent: the account refused it", ident)
+            return "contact_refused"
         try:
             standing = await self.contact_refusals.address_standing(
                 email, COURSE_INVITE_CATEGORY
@@ -525,6 +552,27 @@ class CourseInvitationAPI(Resource):
             logger.info("Invitation %s not sent: the address is suppressed", ident)
             return "contact_suppressed"
         return None
+
+    async def _account_refused(self, email):
+        """Whether the account that has ``email`` confirmed refused course
+        invitations. Synapse binds an address to at most one account, and only
+        once it is confirmed."""
+        try:
+            key = canonicalise_email(email)
+        # silent-ok: an address Synapse cannot canonicalise is on no account
+        except ValueError:
+            return False
+        user_id = await self.api._hs.get_datastores().main.get_user_id_by_threepid(
+            "email", key
+        )
+        if not isinstance(user_id, str):
+            return False
+        preferences = parse_preferences(
+            await self.api.account_data_manager.get_global(
+                user_id, COMMUNICATION_PREFERENCES_ACCOUNT_DATA_TYPE
+            )
+        )
+        return is_refused(preferences, COURSE_INVITE_CATEGORY)
 
 
 def _email_field(body, name):
