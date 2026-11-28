@@ -264,6 +264,71 @@ class TestInstructorInvitationE2E(BaseSynapseE2ETest):
         self.assertEqual(sent.json()["delivery_outcome"], "accepted", sent.text)
         self.assertIsNotNone(self.sink.wait_for(refused_email, "Join Spanish 1"))
 
+    async def test_an_accounts_refusal_stops_the_invitation_too(self) -> None:
+        owner_email = f"owner-a+{self.tag}@school.example"
+        invited_email = f"account-refused+{self.tag}@school.example"
+        await self.homeserver(
+            module_config={"app_base_url": APP_BASE_URL, "cms_base_url": self.cms_url},
+            synapse_config_overrides={"email": self.sink.synapse_email_config()},
+        )
+        _, bot = await self.new_user("bot", admin=True)
+        _, owner = await self.new_user("owner")
+        invited_id, invited = await self.new_user("invited")
+        bound = requests.put(
+            f"{self.server_url}/_synapse/admin/v2/users/{quote(invited_id, safe='')}",
+            json={"threepids": [{"medium": "email", "address": invited_email}]},
+            headers={"Authorization": f"Bearer {bot}"},
+            timeout=10,
+        )
+        self.assertIn(bound.status_code, (200, 201), bound.text)
+
+        def set_preferences(content: Dict[str, Any]) -> None:
+            put = requests.put(
+                f"{self.server_url}/_matrix/client/v3/user/"
+                f"{quote(invited_id, safe='')}/account_data/"
+                "pangea.communication_preferences",
+                json=content,
+                headers={"Authorization": f"Bearer {invited}"},
+                timeout=10,
+            )
+            self.assertEqual(put.status_code, 200, put.text)
+
+        room_id = claimed_course(
+            self.server_url,
+            self.sink,
+            APP_BASE_URL,
+            bot,
+            owner,
+            owner_email,
+            f"e2e-instructor-account-course-{self.tag}",
+            course_plan_id="plan-instructor",
+        )
+        prepared = self._post(
+            INSTRUCTOR_INVITATIONS_PATH,
+            bot,
+            {
+                "request_key": f"e2e-instructor-account-{self.tag}",
+                "room_id": room_id,
+                "teacher_email": invited_email,
+            },
+        )
+        self.assertEqual(prepared.status_code, 200, prepared.text)
+        invitation_id = prepared.json()["invitation_id"]
+
+        # Refused in the app: stopped, and named as a refusal.
+        set_preferences({"version": 1, "refused": ["course_invite"], "all_off": False})
+        refused = self._remind(bot, invitation_id)
+        self.assertEqual(refused.status_code, 200, refused.text)
+        self.assertEqual(refused.json()["delivery_outcome"], "contact_refused")
+        await asyncio.sleep(1)
+        self.assertEqual(self.sink.messages_to(invited_email), [])
+
+        # Unsubscribed from all in the app: an invitation still goes.
+        set_preferences({"version": 1, "refused": [], "all_off": True})
+        sent = self._remind(bot, invitation_id)
+        self.assertEqual(sent.json()["delivery_outcome"], "accepted", sent.text)
+        self.assertIsNotNone(self.sink.wait_for(invited_email, "Join Spanish 1"))
+
 
 if __name__ == "__main__":
     unittest.main()
