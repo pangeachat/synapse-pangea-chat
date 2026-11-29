@@ -16,6 +16,7 @@ from synapse.storage.engines import PostgresEngine
 from synapse.util.threepids import canonicalise_email
 
 from synapse_pangea_chat.email_invite.course_claims import admin_code_digest
+from synapse_pangea_chat.schema_lock import lock_schema
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS pangea_course_invitation (
@@ -144,6 +145,7 @@ class CourseInvitationStore:
             return
 
         def create(txn):
+            lock_schema(txn)
             for sql in SCHEMA:
                 txn.execute(sql)
             postgres = isinstance(getattr(txn, "database_engine", None), PostgresEngine)
@@ -669,8 +671,10 @@ class CourseInvitationStore:
             "pangea_invitation_deliveries", deliveries
         )
 
-        # One of unsent, accepted, failed or uncertain. Accepted means the mail server took
-        # the message, short of the inbox; an uncertain attempt is reconciled before a resend.
+        # One of unsent, accepted, failed or uncertain, or contact_refused, contact_suppressed or
+        # contact_check_failed when the contact's standing stopped the email before it was sent.
+        # Accepted means the mail server took the message, short of the inbox; an uncertain
+        # attempt is reconciled before a resend.
         result["delivery_outcome"] = (
             result["deliveries"][-1]["outcome"] if result["deliveries"] else "unsent"
         )
