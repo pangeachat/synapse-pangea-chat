@@ -11,7 +11,7 @@ The module is how a notice reaches a person with an account. It picks one channe
 
 The caller records the notice in the person's bot DM, then a server admin asks the module to deliver it. A notice that may use any channel goes by exactly one, in this order:
 
-1. **Refused**: the person refused the category, or the global off covers it. Nothing is sent.
+1. **Refused**: the person refused the category, on the account or on their contact (below), or the global off covers it. Nothing is sent.
 2. **In app**: the person is online and active, so the notice in their DM is the delivery.
 3. **Push**: a device accepted the push. An expired device token counts as a failed push, so the person falls through to email.
 4. **Email**: email is turned on and the person has a verified address.
@@ -40,6 +40,8 @@ Thirty minutes after a learner starts an activity session, the module pushes the
 ## Refusals and the unsubscribe page
 
 A person's refusals are one account-data event, `pangea.communication_preferences`, which the in-app preference screen and the unsubscribe page both write and every send reads; [notices](../../../engagement/.github/instructions/notices.instructions.md#refusability) says what can be refused. A malformed event reads as nothing refused: silencing someone who never asked is the worse failure, and an unwanted nudge can be refused again.
+
+**Intended — not yet implemented in production.** A person may also have refused a category on their [contact](../../../cms/.github/instructions/contacts.instructions.md#what-they-have-asked-us-not-to-send), for example through the unsubscribe link in a plain note. Before a lifecycle or promotional notice, the module asks the CMS whether a contact holding an address confirmed on the account has refused that category, and whether the address the email would use is suppressed, and treats a yes as the account's own refusal. When the CMS cannot be asked, the notice is not sent and the reason is recorded (`contact_check_failed`): mailing someone who unsubscribed is the worse failure here, and a missed nudge costs little. Transactional notices do not ask.
 
 Every refusable notice email links to a signed-out unsubscribe page. Opening the link only shows the page; submitting it acts, so a mail scanner cannot unsubscribe anyone. It only adds refusals; turning one back on needs the signed-in screen. Do not promise in-app re-enabling until [client#9234](https://github.com/pangeachat/client/issues/9234) ships.
 
