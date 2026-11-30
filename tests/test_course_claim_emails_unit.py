@@ -120,7 +120,7 @@ class TestClaimEmailTemplates(unittest.TestCase):
                     support_url="https://hs.example/n?t=help",
                 )
                 self.assertIn("Get ready for class", out)
-                self.assertIn("seen your Pangea Chat course from the learner perspective", out)
+                self.assertIn("Excellent! Spanish 1 is now yours.", out)
                 self.assertIn("Add students", out)
                 self.assertIn("(Optional) Review the Pangea Chat safety features", out)
                 self.assertIn("(Optional) Tweak your curriculum", out)
