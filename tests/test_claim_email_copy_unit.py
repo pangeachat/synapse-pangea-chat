@@ -1,0 +1,150 @@
+"""The claim email's copy, read from the CMS at the claim (claim_email_copy.py)."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from synapse_pangea_chat.config import PangeaChatConfig
+from synapse_pangea_chat.email_invite import claim_email_copy
+from synapse_pangea_chat.email_invite.claim_email_copy import (
+    TIMEOUT_SECONDS,
+    ClaimCopy,
+    ClaimCopyUnusable,
+    ClaimEmailCopy,
+    fill,
+    html_parts,
+    usable,
+)
+from synapse_pangea_chat.email_invite.course_claim_notice import NOTICE_LEASE_MS
+
+EMAIL = {
+    "subject": "Get ready, {course_title}",
+    "html": '<p>{course_title}</p><div class="cta-block"><a href="{cta_url}">Open</a></div>',
+    "text": "{course_title}\nOpen: {cta_url}\nCall: {cta2_url}",
+}
+
+
+def _doc(email: Any = EMAIL) -> bytes:
+    return json.dumps(
+        {"docs": [{"key": "course_invite/class_link", "copies": [{"email": email}]}]}
+    ).encode()
+
+
+def _reader(**config: Any) -> ClaimEmailCopy:
+    settings = {
+        "cms_base_url": "https://cms.example/cms/",
+        "cms_service_api_key": "k",
+        **config,
+    }
+    return ClaimEmailCopy(MagicMock(), PangeaChatConfig(**settings))
+
+
+class TestRead(unittest.IsolatedAsyncioTestCase):
+    async def _read(self, answer: Any, **config: Any) -> Any:
+        request = AsyncMock(
+            side_effect=answer if isinstance(answer, Exception) else None,
+            return_value=answer,
+        )
+        with patch.object(claim_email_copy, "cms_request", request):
+            self.request = request
+            return await _reader(**config).read()
+
+    async def test_the_published_copy_is_asked_for_by_key_with_a_bound(self) -> None:
+        copy = await self._read((200, _doc()))
+
+        self.assertEqual(copy, ClaimCopy(**EMAIL))
+        call = self.request.await_args
+        assert call is not None
+        args, kwargs = call.args, call.kwargs
+        self.assertEqual(args[1], "GET")
+        url = urlsplit(args[2])
+        self.assertEqual(url.path, "/cms/api/engagement-copy")
+        query = parse_qs(url.query)
+        self.assertEqual(query["where[key][equals]"], ["course_invite/class_link"])
+        # A document that only has a draft is never the email.
+        self.assertEqual(query["where[_status][equals]"], ["published"])
+        self.assertEqual(kwargs["timeout_seconds"], TIMEOUT_SECONDS)
+        self.assertIsNotNone(kwargs["reactor"])
+
+    def test_the_read_is_bounded_well_inside_the_notices_lease(self) -> None:
+        self.assertLess(TIMEOUT_SECONDS * 1000 * 10, NOTICE_LEASE_MS)
+
+    async def test_with_no_cms_configured_nothing_is_asked(self) -> None:
+        for config in ({"cms_base_url": ""}, {"cms_service_api_key": ""}):
+            self.assertIsNone(await self._read((200, _doc()), **config))
+            self.request.assert_not_awaited()
+
+    async def test_a_cms_that_cannot_be_read_is_unusable_with_its_reason(self) -> None:
+        for answer, reason in (
+            (TimeoutError("slow"), "cms_unreachable_TimeoutError"),
+            ((503, b""), "cms_answered_503"),
+            ((200, b"<html>"), "cms_answered_non_json"),
+            ((200, b"[]"), "cms_answer_not_a_listing"),
+            ((200, b'{"docs": []}'), "no_published_copy"),
+            ((200, b'{"docs": [{"copies": []}]}'), "no_email_copy"),
+            ((200, _doc(None)), "no_email_copy"),
+        ):
+            with self.subTest(reason=reason), self.assertRaises(
+                ClaimCopyUnusable
+            ) as caught:
+                await self._read(answer)
+            self.assertEqual(caught.exception.reason, reason)
+
+
+class TestUsable(unittest.TestCase):
+    def test_copy_this_email_cannot_send_is_refused_by_reason(self) -> None:
+        cases: tuple[tuple[dict[str, Any], str], ...] = (
+            ({"text": " "}, "incomplete_email_copy"),
+            ({"subject": None}, "incomplete_email_copy"),
+            # The copy published before the dashboard-first email.
+            (
+                {"html": '<a href="{class_url}">x</a>', "text": "{class_url}"},
+                "no_dashboard_link",
+            ),
+            ({"text": "{course_title}"}, "no_dashboard_link"),
+            ({"html": EMAIL["html"] + "{first_name}"}, "unknown_placeholder"),
+            ({"subject": "{cta_url}"}, "link_in_subject"),
+        )
+        for change, reason in cases:
+            with self.subTest(change=change), self.assertRaises(
+                ClaimCopyUnusable
+            ) as caught:
+                usable({**EMAIL, **change})
+            self.assertEqual(caught.exception.reason, reason)
+
+    def test_the_second_link_is_optional(self) -> None:
+        self.assertNotIn("{cta2_url}", EMAIL["html"])
+        self.assertEqual(usable(EMAIL).html, EMAIL["html"])
+
+
+class TestFill(unittest.TestCase):
+    def test_values_are_literal_and_escaped_only_for_html(self) -> None:
+        values = {"course_title": "A <b> & {cta_url}", "cta_url": "https://x/?a=1&b=2"}
+        self.assertEqual(
+            fill("{course_title} {cta_url} {other} {{x}}", values, escape=False),
+            "A <b> & {cta_url} https://x/?a=1&b=2 {other} {{x}}",
+        )
+        self.assertEqual(
+            fill('<a href="{cta_url}">{course_title}</a>', values, escape=True),
+            '<a href="https://x/?a=1&amp;b=2">A &lt;b&gt; &amp; {cta_url}</a>',
+        )
+
+    def test_each_call_to_action_becomes_a_button_part(self) -> None:
+        html = '<p>a</p>\n<div class="cta-block">\n  <a href="https://x/1">Open <b>it</b></a>\n</div>\n<p>b</p>'
+        self.assertEqual(
+            html_parts(html),
+            [
+                {"html": "<p>a</p>\n"},
+                {"url": "https://x/1", "label": "Open <b>it</b>"},
+                {"html": "\n<p>b</p>"},
+            ],
+        )
+        self.assertEqual(html_parts("<p>only</p>"), [{"html": "<p>only</p>"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

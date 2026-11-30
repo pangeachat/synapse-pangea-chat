@@ -23,7 +23,11 @@ from synapse.api.constants import EventTypes
 from synapse.metrics.background_process_metrics import run_as_background_process
 from synapse.module_api import ModuleApi
 
-from synapse_pangea_chat.email_invite.build_join_url import build_join_url
+from synapse_pangea_chat.email_invite.claim_email_copy import (
+    ClaimCopy,
+    ClaimCopyUnusable,
+    ClaimEmailCopy,
+)
 from synapse_pangea_chat.email_invite.course_claim_emails import CourseClaimMailer
 from synapse_pangea_chat.email_invite.course_claims import (
     MAX_NOTICE_ATTEMPTS,
@@ -38,10 +42,6 @@ from synapse_pangea_chat.notice_delivery.common import (
     signed_click_url,
 )
 from synapse_pangea_chat.notice_delivery.request import Destination
-from synapse_pangea_chat.room_code.constants import (
-    ACCESS_CODE_JOIN_RULE_CONTENT_KEY,
-    EVENT_TYPE_M_ROOM_JOIN_RULES,
-)
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -93,6 +93,7 @@ class CourseClaimNotifier:
         self._config = config
         self._store = store
         self._mailer = mailer
+        self._copy = ClaimEmailCopy(api, config)
         self._clock = api._hs.get_clock()
 
     def start_retry_loop(self) -> None:
@@ -130,19 +131,14 @@ class CourseClaimNotifier:
             if reservation is None:
                 return
             attempt = reservation.attempt
-            course_title, class_code = await self._course_title_and_class_code(room_id)
-            # A read failure here raises: the notice stays owed and is retried, never sent from the
-            # module's template in place of the caller's.
-            rendered = await self._store.invitations.claimed_email_for_room(room_id)
-            cta_url, cta2_url = self._links(rendered, room_id, claimer_id)
+            course_title = await self._course_title(room_id)
+            cta_url, cta2_url = self._links(room_id, claimer_id)
             await self._mailer.send_course_claimed(
                 email_address=reservation.requested_email,
                 course_title=course_title,
-                class_url=build_join_url(self._config.app_base_url, class_code),
-                class_code=class_code,
-                rendered=rendered,
                 cta_url=cta_url,
                 cta2_url=cta2_url,
+                copy=await self._published_copy(room_id),
             )
             await self._store.mark_notice_sent(
                 room_id, claimer_id, self._clock.time_msec()
@@ -160,30 +156,37 @@ class CourseClaimNotifier:
                     )
                 )
 
-    def _links(
-        self, rendered: Optional[dict], room_id: str, claimer_id: str
-    ) -> tuple[str, str]:
-        """The share kit's signed links, made for the claiming account: to the caller's
-        stored destinations, with the claimed course filled in, or, for the module's
-        own template, to the course on the dashboard and the Teacher Support
-        calendar. Empty where a caller's email has no such link."""
-        if rendered is not None:
-            targets = [
-                rendered.get("destination"),
-                rendered.get("secondary_destination"),
-            ]
-        else:
-            targets = [
-                {"kind": "dashboard"},
-                {"kind": "external", "url": TEACHER_SUPPORT_URL},
-            ]
+    async def _published_copy(self, room_id: str) -> Optional[ClaimCopy]:
+        """The CMS's published copy for this email, or None for the module's own
+        template. Never raises: a CMS that cannot be read, or copy that cannot be
+        sent, is captured with its reason and the educator still gets the email."""
+        try:
+            return await self._copy.read()
+        except ClaimCopyUnusable as e:
+            logger.warning(
+                f"Claim email copy not used for {room_id} ({e.reason}); "
+                "sending the module's template"
+            )
+            _capture_exception(e)
+        except Exception as e:
+            logger.error(
+                f"Claim email copy read failed for {room_id}: {type(e).__name__}; "
+                "sending the module's template"
+            )
+            _capture_exception(e)
+        return None
+
+    def _links(self, room_id: str, claimer_id: str) -> tuple[str, str]:
+        """The email's signed links, made for the claiming account: the claimed
+        course on the dashboard and the Teacher Support calendar."""
+        targets: tuple[dict[str, Any], ...] = (
+            {"kind": "dashboard"},
+            {"kind": "external", "url": TEACHER_SUPPORT_URL},
+        )
         links = []
         for target, link in zip(targets, ("cta", "cta2")):
-            if target is None:
-                links.append("")
-                continue
             # Read back as stored, not parsed again: a host removed from the allowlist
-            # retires the link at the click and must not keep the share kit from going.
+            # retires the link at the click and must not keep the email from going.
             destination = Destination.stored(target).for_course(room_id)
             links.append(
                 signed_click_url(
@@ -197,21 +200,11 @@ class CourseClaimNotifier:
             )
         return links[0], links[1]
 
-    async def _course_title_and_class_code(self, room_id: str) -> tuple[str, str]:
+    async def _course_title(self, room_id: str) -> str:
         state = await self._api.get_room_state(
-            room_id=room_id,
-            event_filter=[
-                (EVENT_TYPE_M_ROOM_JOIN_RULES, None),
-                (EventTypes.Name, None),
-            ],
+            room_id=room_id, event_filter=[(EventTypes.Name, None)]
         )
-        class_code: Any = None
-        title = ""
         for event in state.values():
-            if event.type == EVENT_TYPE_M_ROOM_JOIN_RULES:
-                class_code = event.content.get(ACCESS_CODE_JOIN_RULE_CONTENT_KEY)
-            elif event.type == EventTypes.Name:
-                title = event.content.get("name") or ""
-        if not isinstance(class_code, str) or not class_code:
-            raise ValueError(f"Claimed course {room_id} has no class code")
-        return title, class_code
+            if event.type == EventTypes.Name:
+                return event.content.get("name") or ""
+        return ""

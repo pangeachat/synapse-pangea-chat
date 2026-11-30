@@ -7,9 +7,10 @@
    installs the app first claims by signing in with the requesting address.
 2. Course claimed: sent once the admin code is used, to the requesting address
    (or the delivery address the caller last gave) rather than the claiming
-   account. The caller's copy decides what it carries: signed links to
-   destinations (the course on the dashboard), the class link and code, and the
-   class link's QR code as an inline image for a slide.
+   account. Its words are the copy published in the CMS at that moment
+   (``claim_email_copy``), or the module's own template when that copy cannot
+   be read; its links are the module's: the course on the dashboard and the
+   Teacher Support calendar.
 3. Claim reminder: sent on a server admin's request to a course not yet
    claimed, with a new claim link carried as the first email carries it. The
    caller renders its words, so it does not change when the message catalog's
@@ -29,20 +30,26 @@ may still deliver later.
 from __future__ import annotations
 
 import email.utils
-import io
 import os
 import re
-from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from html import escape as html_escape
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-import segno
 from synapse.logging.context import make_deferred_yieldable, run_in_background
 from synapse.module_api import ModuleApi
 from synapse.util.async_helpers import timeout_deferred
+
+from synapse_pangea_chat.email_invite.claim_email_copy import (
+    COURSE_TITLE,
+    CTA2_URL,
+    CTA_URL,
+    ClaimCopy,
+    html_parts,
+)
+from synapse_pangea_chat.email_invite.claim_email_copy import fill as fill_copy
 
 TEMPLATES_DIR = os.path.join(os.path.dirname(__file__), "templates")
 
@@ -82,45 +89,6 @@ def validate_rendered(html: str, text: str) -> str | None:
     return None
 
 
-CLASS_SLOT = "{{class_url}}"
-CLASS_CODE_SLOT = "{{class_code}}"
-#: An image source in the share kit's HTML: the QR code of the class link, attached inline.
-CLASS_QR_SLOT = "{{class_qr}}"
-#: The claimed email's signed links: ``{{cta_url}}`` to its destination and
-#: ``{{cta2_url}}`` to its second one, signed at the claim (it is never a claim link).
-CTA_SLOT = CLAIM_SLOT
-CTA2_SLOT = "{{cta2_url}}"
-#: The module cannot fill an unsubscribe slot: the caller writes its own link in.
-CLAIMED_FORBIDDEN_SLOTS = ("{{unsubscribe_url}}",)
-
-
-def validate_claimed(
-    html: str, text: str, *, destination: bool = False, secondary: bool = False
-) -> str | None:
-    """Why a caller-rendered claimed email is refused, or None. Each part carries a
-    link: a signed call to action or the class link. A call to action's slot is in both
-    parts exactly when its destination is given, so no link is dropped or left
-    unrendered; no part carries a slot this mail cannot fill; and the QR code is placed
-    in the HTML only."""
-    for part, name in ((html, "html"), (text, "text")):
-        if CLASS_SLOT not in part and CTA_SLOT not in part:
-            return f"{name} must contain {CTA_SLOT} or {CLASS_SLOT}"
-        for slot, given, field in (
-            (CTA_SLOT, destination, "destination"),
-            (CTA2_SLOT, secondary, "secondary_destination"),
-        ):
-            if given and slot not in part:
-                return f"{name} must contain {slot} for its {field}"
-            if slot in part and not given:
-                return f"{name} contains {slot} but no {field} was given"
-        for slot in CLAIMED_FORBIDDEN_SLOTS:
-            if slot in part:
-                return f"{name} must not contain {slot}: write the unsubscribe link in and pass it as unsubscribe_url"
-    if CLASS_QR_SLOT in text:
-        return f"text must not contain {CLASS_QR_SLOT}: plain text cannot show an image"
-    return None
-
-
 #: The longest unsubscribe link a caller may give.
 UNSUBSCRIBE_URL_MAX = 2048
 
@@ -155,86 +123,16 @@ def list_unsubscribe_headers(url: str | None) -> dict[str, str]:
     }
 
 
-def fill_class_slots(
-    html: str,
-    text: str,
-    *,
-    class_url: str,
-    class_code: str,
-    receiving_reason: str,
-    postal_address: str,
-    class_qr_src: str = "",
-    cta_url: str = "",
-    cta2_url: str = "",
-) -> tuple[str, str]:
-    """Literal replacement of the claimed email's slots, the values escaped in the HTML.
-    The QR code's image source fills the HTML only."""
-    values = {
-        CLASS_SLOT: class_url,
-        CLASS_CODE_SLOT: class_code,
-        CTA_SLOT: cta_url,
-        CTA2_SLOT: cta2_url,
-        "{{receiving_reason}}": receiving_reason,
-        "{{postal_address}}": postal_address,
-    }
-    for slot, value in values.items():
-        html = html.replace(slot, html_escape(value, quote=True))
-        text = text.replace(slot, value)
-    html = html.replace(CLASS_QR_SLOT, html_escape(class_qr_src, quote=True))
-    return html, text
-
-
-class InlineImage:
-    """An image attached to an email and shown in its HTML through ``src="cid:..."``."""
-
-    def __init__(self, *, png: bytes, filename: str, id_label: str) -> None:
-        self.png = png
-        self.filename = filename
-        # The angle brackets belong to the Content-ID header, not the reference.
-        self.content_id = email.utils.make_msgid(id_label)[1:-1]
-
-    @property
-    def src(self) -> str:
-        return f"cid:{self.content_id}"
-
-
-def class_qr_png(class_url: str) -> bytes:
-    """The QR code of the class link: about 370 px square, sharp on a projector
-    when the email shows it at 200 px."""
-    out = io.BytesIO()
-    segno.make(class_url, error="m", micro=False).save(
-        out, kind="png", scale=10, border=4
-    )
-    return out.getvalue()
-
-
-def class_qr_image(class_url: str) -> InlineImage:
-    return InlineImage(
-        png=class_qr_png(class_url), filename="class-qr-code.png", id_label="class-qr"
-    )
-
-
-def build_related_message(
+def build_message(
     *,
     from_string: str,
     email_address: str,
     subject: str,
     html: str,
     text: str,
-    images: list[InlineImage],
-    headers: dict[str, str] | None = None,
+    headers: dict[str, str],
 ) -> bytes:
-    """The message Synapse's mailer would build, with ``images`` attached to the
-    HTML as inline parts and any extra ``headers``: the plain text, or the HTML with
-    its images."""
-    related = MIMEMultipart("related")
-    related.attach(MIMEText(html, "html", "utf-8"))
-    for image in images:
-        part = MIMEImage(image.png, "png")
-        part["Content-ID"] = f"<{image.content_id}>"
-        part.add_header("Content-Disposition", "inline", filename=image.filename)
-        related.attach(part)
-
+    """The message Synapse's mailer would build, with extra ``headers``."""
     message = MIMEMultipart("alternative")
     # The headers Synapse's own mailer sets (synapse.handlers.send_email).
     message["Subject"] = subject
@@ -244,10 +142,10 @@ def build_related_message(
     message["Message-ID"] = email.utils.make_msgid()
     message["Auto-Submitted"] = "auto-generated"
     message["X-Auto-Response-Suppress"] = "All"
-    for name, value in (headers or {}).items():
+    for name, value in headers.items():
         message[name] = value
     message.attach(MIMEText(text, "plain", "utf-8"))
-    message.attach(related)
+    message.attach(MIMEText(html, "html", "utf-8"))
     return message.as_string().encode("utf8")
 
 
@@ -287,6 +185,7 @@ class CourseClaimMailer:
             self._ready_text,
             self._claimed_html,
             self._claimed_text,
+            self._claimed_cms_html,
             self._reminder_html,
             self._reminder_text,
         ] = api.read_templates(
@@ -295,6 +194,7 @@ class CourseClaimMailer:
                 "course_ready.txt",
                 "course_claimed.html",
                 "course_claimed.txt",
+                "course_claimed_cms.html",
                 "course_reminder.html",
                 "course_reminder.txt",
             ],
@@ -341,46 +241,35 @@ class CourseClaimMailer:
         *,
         email_address: str,
         course_title: str,
-        class_url: str,
-        class_code: str,
-        rendered: dict[str, Any] | None = None,
-        cta_url: str = "",
-        cta2_url: str = "",
+        cta_url: str,
+        cta2_url: str,
+        copy: ClaimCopy | None = None,
     ) -> None:
-        """The share kit at claim: the caller's rendered email with its slots
-        filled in by literal replacement when one was stored for the invitation,
-        else the module's own template (invitations prepared before the caller
-        rendered it). Caller content is never evaluated as a template.
-
-        ``cta_url`` and ``cta2_url`` are the signed links, already made for this
-        claim: to the stored destinations for a caller's email, and to the course on
-        the dashboard and the Teacher Support calendar for the module's template.
-        The QR code of the class link is attached inline only where a caller's HTML
-        carries the ``{{class_qr}}`` slot; the module's template carries none, and a
-        caller's ``unsubscribe_url`` adds the one-click unsubscribe headers."""
-        if rendered is not None:
-            images = (
-                [class_qr_image(class_url)] if CLASS_QR_SLOT in rendered["html"] else []
-            )
-            html, text = fill_class_slots(
-                rendered["html"],
-                rendered["text"],
-                class_url=class_url,
-                class_code=class_code,
-                receiving_reason=rendered.get("receiving_reason") or "",
-                postal_address=self._postal_address,
-                class_qr_src=images[0].src if images else "",
-                cta_url=cta_url,
-                cta2_url=cta2_url,
+        """The email at the claim. Its words are ``copy``, the CMS's published
+        copy, with its placeholders filled by literal replacement (never
+        evaluated as a template) and laid out in the brand email; with no
+        ``copy`` it is the module's own template. ``cta_url`` and ``cta2_url``
+        are the signed links, already made for this claim: the course on the
+        dashboard and the Teacher Support calendar."""
+        if copy is not None:
+            values = {
+                COURSE_TITLE: course_title,
+                CTA_URL: cta_url,
+                CTA2_URL: cta2_url,
+            }
+            subject = _subject_title(
+                fill_copy(copy.subject, {COURSE_TITLE: course_title}, escape=False)
             )
             await self._send(
                 email_address=email_address,
-                subject=_subject_title(rendered["subject"]),
+                subject=subject,
                 app_name=self._app_name,
-                html=html,
-                text=text,
-                images=images,
-                headers=list_unsubscribe_headers(rendered.get("unsubscribe_url")),
+                html=self._claimed_cms_html.render(
+                    app_name=self._app_name,
+                    title=subject,
+                    parts=html_parts(fill_copy(copy.html, values, escape=True)),
+                ),
+                text=fill_copy(copy.text, values, escape=False),
             )
             return
         template_vars = {
@@ -447,15 +336,12 @@ class CourseClaimMailer:
     async def _send(
         self,
         *,
-        images: list[InlineImage] | None = None,
         headers: dict[str, str] | None = None,
         **kwargs: Any,
     ) -> None:
-        if images or headers:
-            # Synapse's send_email takes neither inline images nor extra headers.
-            sending = run_in_background(
-                self._send_built, images=images or [], headers=headers or {}, **kwargs
-            )
+        if headers:
+            # Synapse's send_email takes no extra headers.
+            sending = run_in_background(self._send_built, headers=headers, **kwargs)
         else:
             sending = run_in_background(self._send_email_handler.send_email, **kwargs)
         await make_deferred_yieldable(
@@ -472,11 +358,10 @@ class CourseClaimMailer:
         app_name: str,
         html: str,
         text: str,
-        images: list[InlineImage],
         headers: dict[str, str],
     ) -> None:
         """Synapse's ``send_email`` sends only text and HTML, so a message with
-        inline images or extra headers is built here and handed to the same handler's SMTP
+        extra headers is built here and handed to the same handler's SMTP
         transport and settings: the same sender, stream and headers. Those are
         Synapse internals, not module API; the unit tests check them against
         the Synapse version they run."""
@@ -489,13 +374,12 @@ class CourseClaimMailer:
         raw_to = email.utils.parseaddr(email_address)[1]
         if raw_to == "":
             raise RuntimeError("Invalid 'to' address")
-        message = build_related_message(
+        message = build_message(
             from_string=from_string,
             email_address=email_address,
             subject=subject,
             html=html,
             text=text,
-            images=images,
             headers=headers,
         )
         await handler._sendmail(
