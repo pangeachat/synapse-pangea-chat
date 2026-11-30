@@ -448,23 +448,45 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         # A DM with someone outside: refused both ways.
         self.refused(self.dm(o_token, student), "outside.dms")
         self.refused(self.dm(s_token, outsider), "outside.dms")
-        # A group room is no DM, whatever order its invitations go out in.
+        # No invitation reaches past the control, either way, in any room no
+        # course owns: the student's own group, a room of their own, or a room
+        # an outsider made.
+        joined = self.ok("GET", "/_matrix/client/v3/joined_rooms", s_token)
         group = self.call(
             "POST",
             "/_matrix/client/v3/createRoom",
             s_token,
-            body={"invite": [outsider, mate]},
+            body={"invite": [mate, outsider]},
         )
-        self.assertEqual(group.status_code, 200, group.text)
-        # An invitation into an empty room is checked at its join, both ways.
-        lone = self.ok("POST", "/_matrix/client/v3/createRoom", s_token, body={})
-        self.ok(
+        self.refused(group, "outside.dms")
+        # Refused whole, before the room exists, not left half made.
+        self.assertEqual(
+            self.ok("GET", "/_matrix/client/v3/joined_rooms", s_token), joined
+        )
+        own = self.ok("POST", "/_matrix/client/v3/createRoom", s_token, body={})
+        invite = f"/_matrix/client/v3/rooms/{quote(own['room_id'])}/invite"
+        self.ok("POST", invite, s_token, body={"user_id": mate})
+        self.refused(
+            self.call("POST", invite, s_token, {"user_id": outsider}), "outside.dms"
+        )
+        theirs = self.ok("POST", "/_matrix/client/v3/createRoom", o_token, body={})
+        self.refused(
+            self.call(
+                "POST",
+                f"/_matrix/client/v3/rooms/{quote(theirs['room_id'])}/invite",
+                o_token,
+                {"user_id": student},
+            ),
+            "outside.dms",
+        )
+        # A classmate's group is allowed.
+        classmates = self.call(
             "POST",
-            f"/_matrix/client/v3/rooms/{quote(lone['room_id'])}/invite",
+            "/_matrix/client/v3/createRoom",
             s_token,
-            body={"user_id": outsider},
+            body={"invite": [mate, teacher]},
         )
-        self.refused(self.join(lone["room_id"], o_token), "outside.dms")
+        self.assertEqual(classmates.status_code, 200, classmates.text)
         # The course admin is always reachable.
         admin_dm = self.dm(t_token, student)
         self.assertEqual(admin_dm.status_code, 200, admin_dm.text)
@@ -692,6 +714,58 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             lambda: self.records(space, t_token).get(member),
             ("managed", "code"),
             "managed on rejoin",
+        )
+
+    def stays_joined(self, rooms: List[str], user: str, token: str) -> None:
+        """Still joined after the background reconcile has had time to run."""
+        for _ in range(8):
+            for room in rooms:
+                got = self.ok("GET", self.state(room, "m.room.member", user), token)
+                self.assertEqual(got.get("membership"), "join", (room, got))
+            time.sleep(0.5)
+
+    async def test_a_student_managed_by_two_courses_stays_in_both(self) -> None:
+        """A course that manages or is asking the student is never another
+        course to its sibling: accepting one never takes them out of the
+        other (more restrictive wins applies to the controls only)."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        second, s2_token = await self.teacher("second")
+        student, s_token = await self.new_user("student")
+        server = teacher.split(":", 1)[1]
+        rooms = []
+        for token in (t_token, s2_token):
+            space = self.course(token)
+            chat = self.chat(space, token, server)
+            for room in (space, chat):
+                self.ok(
+                    "POST", f"/_matrix/client/v3/join/{quote(room)}", s_token, body={}
+                )
+            rooms.append((space, chat, token))
+        for space, _, token in rooms:
+            body = self.ok(
+                "POST",
+                P + "course_management/set",
+                token,
+                body={"room_id": space, "protected": True},
+            )
+            self.assertEqual(body["asked"], [student])
+        for space, _, _ in rooms:
+            self.ok(
+                "POST",
+                P + "course_management/answer",
+                s_token,
+                body={"room_id": space, "accept": True},
+            )
+            # Accepting the first leaves them in the second, which is asking.
+            for room_space, room_chat, room_token in rooms:
+                self.stays_joined([room_space, room_chat], student, room_token)
+        mine = self.ok("GET", P + "course_management/mine", s_token)
+        self.assertEqual(
+            sorted(c["room_id"] for c in mine["courses"]),
+            sorted(space for space, _, _ in rooms),
         )
 
     async def test_graduation_end_to_end(self) -> None:

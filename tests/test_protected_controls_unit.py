@@ -64,17 +64,23 @@ class InRoomTest(unittest.TestCase):
             in_room([on, course(B)], CHAT, (OTHER,)), "outside.other_courses"
         )
 
-    def test_another_managing_course_is_another_course_to_each(self) -> None:
-        # Managed by A and B: B's rooms are outside A, so A must allow them.
+    def test_a_sibling_managing_course_is_never_another_course(self) -> None:
+        # Managed by A and B: B's space and rooms are B's own, so A's
+        # outside control never takes the student out of them; B's own
+        # in-course control still applies to B's chats.
+        self.assertIsNone(in_room([course(A), course(B)], CHAT, (B,)))
+        self.assertIsNone(in_room([course(A), course(B)], B, (B,)))
+        b_closed = course(B, in_course={OTHER_COURSES: False})
         self.assertEqual(
-            in_room([course(A), course(B)], CHAT, (B,)), "outside.other_courses"
+            in_room([course(A), b_closed], CHAT, (B,)), "in_course.other_courses"
         )
+        # A course that is asking the student (no answer yet) is theirs too.
+        self.assertIsNone(in_room([course(A)], B, (B,), own=(B,)))
+        self.assertIsNone(in_room([course(A)], CHAT, (B,), own=(B,)))
+        # Any other course is still another course.
         self.assertEqual(
-            in_room([course(A), course(B)], B, (B,)), "outside.other_courses"
+            in_room([course(A)], CHAT, (OTHER,), own=(B,)), "outside.other_courses"
         )
-        a_on = course(A, outside={OTHER_COURSES: True})
-        self.assertIsNone(in_room([a_on, course(B)], B, (B,)))
-        self.assertIsNone(in_room([a_on, course(B)], CHAT, (B,)))
 
     def test_controls_skip_a_course_the_student_is_admin_of(self) -> None:
         self.assertIsNone(in_room([course(A, admin=True)], CHAT, (OTHER,)))
@@ -196,6 +202,10 @@ class _Store:
         if self.broken:
             raise RuntimeError("down")
         return {"@s:hs": [A, B, OTHER]} if "@s:hs" in user_ids else {}
+
+    async def asked_courses(self, user_id: str) -> List[str]:
+        self.calls.append("asked_courses")
+        return []
 
 
 class _Admins:

@@ -98,14 +98,23 @@ def _first(courses: Sequence[Managing], inside: Any, name: str) -> Optional[str]
 
 
 def in_room(
-    courses: Sequence[Managing], room_id: str, owners: Collection[str]
+    courses: Sequence[Managing],
+    room_id: str,
+    owners: Collection[str],
+    own: Collection[str] = (),
 ) -> Optional[str]:
     """Joining, or being and sending in, a room the courses ``owners`` own:
     inside a managing course when it owns the room, and always allowed in
-    that course's own space."""
+    that course's own space. A room of the student's own course (one that
+    manages them, or ``own``: one asking them) is never another course to a
+    sibling: only its own in-course control applies, so being managed by two
+    courses never takes the student out of either."""
     if not owners:
         return None
     others = [course for course in courses if course.room_id != room_id]
+    mine = {course.room_id for course in courses} | set(own)
+    if any(owner in mine for owner in owners):
+        others = [course for course in others if course.room_id in owners]
     return _first(others, lambda c: c.room_id in owners, OTHER_COURSES)
 
 
@@ -368,8 +377,13 @@ class Controls:
                 return refusal
         return None
 
-    @staticmethod
-    def _present(
+    async def _asking(self, user_id: str) -> List[str]:
+        """The Protected courses asking ``user_id``, not yet answered: their
+        own courses too (``in_room``)."""
+        return await self._store.asked_courses(user_id)
+
+    async def _present(
+        self,
         managed: Dict[str, List[Managing]],
         room_id: str,
         owners: Collection[str],
@@ -378,7 +392,9 @@ class Controls:
         """Each managed party's being in a course room."""
         for user_id in parties:
             if user_id in managed:
-                refusal = in_room(managed[user_id], room_id, owners)
+                refusal = in_room(
+                    managed[user_id], room_id, owners, await self._asking(user_id)
+                )
                 if refusal is not None:
                     return refused(refusal)
         return NOT_SPAM
@@ -415,7 +431,7 @@ class Controls:
         invites = [u for u in config.get("invite") or [] if isinstance(u, str)]
         return await self._guard(
             "create",
-            self._involves([user_id] + invites[:1]),
+            self._involves([user_id] + invites),
             lambda: self._create(user_id, config, invites),
         )
 
@@ -434,7 +450,11 @@ class Controls:
         owners = await self._owners(room_id)
         courses = managed.get(sender)
         if owners:
-            refusal = in_room(courses, room_id, owners) if courses else None
+            refusal = (
+                in_room(courses, room_id, owners, await self._asking(sender))
+                if courses
+                else None
+            )
             if refusal is None and call:
                 refusal = await self._calls_in_course_room(
                     managed, (sender, other), owners
@@ -452,7 +472,7 @@ class Controls:
             return NOT_SPAM
         owners = await self._owners(room_id)
         if owners:
-            return self._present(managed, room_id, owners, [user_id])
+            return await self._present(managed, room_id, owners, [user_id])
         if other is None:
             return NOT_SPAM
         return refused(await self._both_ways(managed, (user_id, other), (DMS,)))
@@ -463,13 +483,11 @@ class Controls:
             return NOT_SPAM
         owners = await self._owners(room_id)
         if owners:
-            return self._present(managed, room_id, owners, [invitee, inviter])
-        members = await self._members(room_id)
-        # A room with only its creator: ``user_may_create_room`` judged its
-        # invitations as a whole, which go out one at a time; a later join or
-        # send in a DM is checked either way.
-        if members == {inviter} or members | {invitee} != {inviter, invitee}:
-            return NOT_SPAM
+            return await self._present(managed, room_id, owners, [invitee, inviter])
+        # In any room no course owns, an invitation between a managed student
+        # and someone outside their courses needs the direct-messages control,
+        # both ways (managed-accounts: someone outside "cannot message, invite
+        # or call the student either"); a classmate needs the in-course one.
         return refused(await self._both_ways(managed, (inviter, invitee), (DMS,)))
 
     async def _invite_email(self, inviter: str, room_id: str) -> Answer:
@@ -479,28 +497,27 @@ class Controls:
             return NOT_SPAM
         owners = await self._owners(room_id)
         if owners:
-            return self._present(managed, room_id, owners, [inviter])
-        if await self._members(room_id) != {inviter}:
-            return NOT_SPAM
+            return await self._present(managed, room_id, owners, [inviter])
         return refused(with_person(managed[inviter], DMS, ()))
 
     async def _create(self, user_id: str, config: dict, invites: List[str]) -> Answer:
-        """A space is a course; a room made with one invitation is a DM."""
+        """A space is a course; each invitation the room is made with is
+        judged as ``_invite`` judges it, so the room is refused whole rather
+        than made with some invitations missing."""
         emails = config.get("invite_3pid") or []
-        managed = await self.managing([user_id] + invites[:1])
+        managed = await self.managing([user_id] + invites)
         if not managed:
             return NOT_SPAM
         creation = config.get("creation_content") or {}
         if user_id in managed and creation.get("type") == SPACE:
             return refused(outside(managed[user_id], OTHER_COURSES))
-        if len(invites) + len(emails) != 1:
-            return NOT_SPAM
-        if invites:
-            pair = (user_id, invites[0])
-            return refused(await self._both_ways(managed, pair, (DMS,)))
-        if user_id not in managed:
-            return NOT_SPAM
-        return refused(with_person(managed[user_id], DMS, ()))
+        for invitee in invites:
+            refusal = await self._both_ways(managed, (user_id, invitee), (DMS,))
+            if refusal is not None:
+                return refused(refusal)
+        if emails and user_id in managed:
+            return refused(with_person(managed[user_id], DMS, ()))
+        return NOT_SPAM
 
     # --- the app and Browse ---
 
@@ -591,9 +608,10 @@ class Controls:
         courses = (await self.managing([user_id])).get(user_id, [])
         if not courses and self._managed is not None:
             self._managed -= {user_id}
+        asking = await self._asking(user_id)
         for room_id in sorted(await self._main.get_rooms_for_user(user_id)):
             try:
-                await self._take_out(courses, user_id, room_id)
+                await self._take_out(courses, user_id, room_id, asking)
             except Exception as error:
                 # silent-ok: the other rooms go on; reported, and retried on the next refresh tick
                 self._retry.add(user_id)
@@ -605,7 +623,7 @@ class Controls:
         )
         for room in left:
             try:
-                await self._put_back(courses, user_id, room)
+                await self._put_back(courses, user_id, room, asking)
             except Exception as error:
                 # silent-ok: the other rooms go on; reported, and retried on the next refresh tick
                 self._retry.add(user_id)
@@ -614,9 +632,13 @@ class Controls:
                 )
 
     async def _take_out(
-        self, courses: Sequence[Managing], user_id: str, room_id: str
+        self,
+        courses: Sequence[Managing],
+        user_id: str,
+        room_id: str,
+        asking: Collection[str],
     ) -> None:
-        control = in_room(courses, room_id, await self._owners(room_id))
+        control = in_room(courses, room_id, await self._owners(room_id), asking)
         if control is not None:
             with module_write():
                 await self._api.update_room_membership(
@@ -624,7 +646,11 @@ class Controls:
                 )
 
     async def _put_back(
-        self, courses: Sequence[Managing], user_id: str, room: Any
+        self,
+        courses: Sequence[Managing],
+        user_id: str,
+        room: Any,
+        asking: Collection[str],
     ) -> None:
         """Rejoin a room the controls took the student out of, once they
         allow it. Not rate limited: the module restores what it removed, and
@@ -633,7 +659,7 @@ class Controls:
         if event is None or REMOVED_BY not in event.content:
             return
         owners = await self._owners(room.room_id)
-        if in_room(courses, room.room_id, owners) is None:
+        if in_room(courses, room.room_id, owners, asking) is None:
             result = await self._joiner.force_join(
                 room.room_id, user_id, via=None, ratelimit=False
             )

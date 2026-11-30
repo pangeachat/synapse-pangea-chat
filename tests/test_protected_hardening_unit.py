@@ -120,6 +120,9 @@ class _PairStore:
     async def managing_courses(self, user_ids: Any) -> Dict[str, List[str]]:
         return {STUDENT: [ROOM]} if STUDENT in user_ids else {}
 
+    async def asked_courses(self, user_id: str) -> List[str]:
+        return []
+
 
 class _PairAdmins:
     async def is_course_admin(self, room_id: str, user_id: str) -> bool:
