@@ -27,12 +27,8 @@ from synapse_pangea_chat.student_invitations.api import (
 )
 from synapse_pangea_chat.student_invitations.claim import CourseAdmins, now_ms
 from synapse_pangea_chat.student_invitations.controls import OTHER_COURSES, Controls
-from synapse_pangea_chat.student_invitations.events import SYSTEM
 from synapse_pangea_chat.student_invitations.graduation import Graduation
-from synapse_pangea_chat.student_invitations.managed_events import (
-    CONTROL_CHANGED,
-    REMOVED,
-)
+from synapse_pangea_chat.student_invitations.managed_events import CONTROL_CHANGED
 from synapse_pangea_chat.student_invitations.protected import (
     CONTROLS,
     COURSE_MANAGEMENT,
@@ -239,11 +235,9 @@ class ProtectedCourseHandlers:
         elif status == DECLINED:
             # Being in a Protected course means being managed (owner,
             # 2026-11-30): declining removes the member from the course and
-            # its rooms; a later join by code or link manages them.
-            if await self._controls.remove_from_course(caller, room_id):
-                await self._store.record_managed(
-                    room_id, REMOVED, SYSTEM, now_ms(), user_id=caller, status=DECLINED
-                )
+            # its rooms (the decline recorded the removal); a later join by
+            # code or link manages them.
+            await self._controls.remove_from_course(caller, room_id)
         return 200, {"status": status}
 
     async def mine(self, caller: str) -> Result:

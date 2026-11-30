@@ -392,6 +392,8 @@ class TestAskingExistingMembers(_Base):
                 (THIRD, TEACHER, "management_asked", "unknown", None),
                 (STUDENT, STUDENT, "management_started", "code", None),
                 (OTHER, OTHER, "management_declined", "invite", None),
+                # Declining removes the member from the course (owner).
+                (OTHER, "system", "removed", "invite", None),
                 (OTHER, "@ops:x", "management_started", "invite", None),
                 (OTHER, TEACHER, "control_changed", "invite", "outside.dms=on"),
                 (STUDENT, TEACHER, "control_changed", "code", "outside.dms=on"),
@@ -684,27 +686,28 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual(
             await h.mine(OTHER), (200, {"user": OTHER, "graduations": [], "asked": []})
         )
-        self.assertEqual(
-            await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
-            (200, {"status": "declined"}),
-        )
         # Being in a Protected course means being managed: declining removes
-        # the student from the course, recorded after the decline.
-        self.assertEqual(self.controls.removed, [(STUDENT, ROOM)])
+        # the student from the course. The decline records the removal with
+        # it, so a removal that fails is repaired by declining again, and the
+        # rows are written once.
+        self.controls.fail_removal = True
+        with self.assertRaises(RuntimeError):
+            await h.answer(STUDENT, {"room_id": ROOM, "accept": False})
         self.assertEqual(
             [r[2] for r in (await self.ledger())[-2:]],
             ["management_declined", "removed"],
         )
-        # A retried decline removes again (a failed removal is repaired), with
-        # no new row when nothing was left to remove.
-        self.controls.rooms_removed = 0
         rows = len(await self.ledger())
+        self.controls.fail_removal = False
         self.assertEqual(
             await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
             (200, {"status": "declined"}),
         )
         self.assertEqual(self.controls.removed, [(STUDENT, ROOM)] * 2)
         self.assertEqual(len(await self.ledger()), rows)
+        self.assertEqual(
+            [r[1] for r in (await self.ledger())[-2:]], [STUDENT, "system"]
+        )
         # A declined student cannot accept afterwards: they rejoin by code.
         self.assertEqual(
             (await h.answer(STUDENT, {"room_id": ROOM, "accept": True}))[0], 404
@@ -734,11 +737,13 @@ class FakeControls:
         self.reconciled: List[List[str]] = []
         # (student, course) for each removal after a decline.
         self.removed: List[Tuple[str, str]] = []
-        self.rooms_removed = 2
+        self.fail_removal = False
 
     async def remove_from_course(self, user_id: str, course_id: str) -> int:
         self.removed.append((user_id, course_id))
-        return self.rooms_removed
+        if self.fail_removal:
+            raise RuntimeError("kick failed")
+        return 2
 
     def reconcile_later(self, user_ids: Any) -> None:
         self.reconciled.append(list(user_ids))

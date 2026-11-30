@@ -66,6 +66,7 @@ from synapse_pangea_chat.student_invitations.managed_events import (
     MANAGEMENT_DECLINED,
     MANAGEMENT_STARTED,
     MOVED,
+    REMOVED,
     VIA_CANVAS,
     VIA_EMAIL,
     VIA_GRANT,
@@ -637,7 +638,11 @@ class StudentInvitationStore:
         from_statuses: Sequence[str] = (ASKED,),
     ) -> Optional[str]:
         """Accept or decline management for a record in ``from_statuses``.
-        Returns the status stored, or None when there is no such record."""
+        Returns the status stored, or None when there is no such record. A
+        decline also records the member's removal from the course, which
+        it decides (``ProtectedCourseHandlers.answer`` carries it out): in one
+        transaction, so a retried decline repeats the removal, never the
+        rows."""
         await self.ensure()
 
         def write(txn: Any) -> Optional[str]:
@@ -666,6 +671,16 @@ class StudentInvitationStore:
                     via=record["joined_via"] or VIA_UNKNOWN,
                     now_ms=now_ms,
                 )
+                if not accept:
+                    record_managed_event(
+                        txn,
+                        room_id=room_id,
+                        user_id=user_id,
+                        actor=SYSTEM,
+                        action=REMOVED,
+                        via=record["joined_via"] or VIA_UNKNOWN,
+                        now_ms=now_ms,
+                    )
             return status
 
         return await self.db.runInteraction("pangea_managed_account_answer", write)
@@ -679,20 +694,18 @@ class StudentInvitationStore:
         *,
         user_id: Optional[str] = None,
         details: Sequence[Optional[str]] = (None,),
-        status: str = MANAGED,
     ) -> int:
         """A ledger row per detail for the managed student ``user_id``, or for
         every managed student of the course when None (a control change).
-        Returns the rows written; none for a student not managed here.
-        ``status`` DECLINED records the removal that follows a decline."""
+        Returns the rows written; none for a student not managed here."""
         await self.ensure()
 
         def write(txn: Any) -> int:
             txn.execute(
                 "SELECT user_id, joined_via FROM pangea_managed_account"
-                " WHERE course_room_id = ? AND status = ?"
+                " WHERE course_room_id = ? AND status = 'managed'"
                 " AND (? IS NULL OR user_id = ?) ORDER BY user_id",
-                (room_id, status, user_id, user_id),
+                (room_id, user_id, user_id),
             )
             rows = txn.fetchall()
             for student, via in rows:
