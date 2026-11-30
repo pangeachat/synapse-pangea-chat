@@ -27,7 +27,12 @@ import logging
 import time
 from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 
-from synapse_pangea_chat.protected_refusal import CONTROL_FIELD
+from synapse_pangea_chat.protected_refusal import (
+    CONTROL_BY_FIELD,
+    CONTROL_FIELD,
+    THEM,
+    YOU,
+)
 from synapse_pangea_chat.student_invitations.accounts import Accounts
 from synapse_pangea_chat.student_invitations.events import SYSTEM
 from synapse_pangea_chat.student_invitations.report import report_failure
@@ -72,9 +77,12 @@ class ClaimJoinFailed(Exception):
     or a Protected course managing it refused the join: ``control`` names
     the refusing control then (protected_refusal)."""
 
-    def __init__(self, action: str, control: Optional[str] = None) -> None:
+    def __init__(
+        self, action: str, control: Optional[str] = None, by: str = THEM
+    ) -> None:
         super().__init__(action)
         self.control = control
+        self.by = by
 
 
 def now_ms() -> int:
@@ -158,8 +166,13 @@ class StudentClaims:
         )
         joined = await self._joiner.force_join(room_id, user_id)
         if not joined.get("success"):
+            # Whose control, for the claim's requester: the actor, or the
+            # student themself when no one else acts (opening the link).
+            requester = user_id if actor == SYSTEM else actor
             raise ClaimJoinFailed(
-                joined.get("action", "failed"), control=joined.get(CONTROL_FIELD)
+                joined.get("action", "failed"),
+                control=joined.get(CONTROL_FIELD),
+                by=joined.get(CONTROL_BY_FIELD, YOU) if requester == user_id else THEM,
             )
 
         # A course admin claiming an invitation in their own course is

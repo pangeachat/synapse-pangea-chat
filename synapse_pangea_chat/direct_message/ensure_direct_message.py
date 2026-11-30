@@ -25,7 +25,7 @@ from synapse.module_api import ModuleApi
 from synapse.types import UserID, create_requester
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.protected_refusal import control_of, refusal_body
+from synapse_pangea_chat.protected_refusal import THEM, control_of, refusal_body
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 
 if TYPE_CHECKING:
@@ -148,7 +148,8 @@ class EnsureDirectMessage(Resource):
                 respond_with_json(
                     request,
                     403,
-                    refusal_body(control),
+                    # The caller is a server admin, never managed.
+                    refusal_body(control, THEM),
                     send_cors=True,
                 )
                 return

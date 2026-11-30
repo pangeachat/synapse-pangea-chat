@@ -642,6 +642,23 @@ class TestCourseManagementRoute(_Base):
         )
         self.assertEqual(status, 403)
 
+    async def test_the_app_asks_whether_the_caller_is_verified(self):
+        self.assertEqual(
+            await self.handlers(True).verified(TEACHER), (200, {"verified": True})
+        )
+        self.assertEqual(self.asked_verified, [TEACHER])
+        self.assertEqual(
+            await self.handlers(False).verified(STUDENT), (200, {"verified": False})
+        )
+        with patch.object(protected_api, "report_failure") as report:
+            status, body = await self.handlers(
+                VerificationUnavailable("down")
+            ).verified(TEACHER)
+        self.assertEqual(
+            (status, body["errcode"]), (503, "ORG.PANGEA.VERIFICATION_UNAVAILABLE")
+        )
+        report.assert_called_once()
+
     async def test_a_protected_course_keeps_working_without_asking_again(self):
         # Only turning a course Protected is gated: its controls change for
         # an admin whatever the check would answer now.

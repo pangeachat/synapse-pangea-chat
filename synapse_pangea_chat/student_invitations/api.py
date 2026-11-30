@@ -737,7 +737,7 @@ async def guarded(name: str, call: Callable[[], Awaitable[Result]]) -> Result:
             if error.control is not None:
                 # silent-ok: a Protected course refused the join, answered 403 naming the control
                 logger.info("%s: refused by the control %s", name, error.control)
-                return 403, refusal_body(error.control)
+                return 403, refusal_body(error.control, error.by)
             logger.warning("%s: the account could not join the course", name)
         report_failure(name, error)
         return 500, INTERNAL

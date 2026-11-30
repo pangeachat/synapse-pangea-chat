@@ -590,6 +590,8 @@ class TestClaimRules(_Base):
         self.assertEqual(status, 403)
         self.assertEqual(body["errcode"], "M_FORBIDDEN")
         self.assertEqual(body["org.pangea.control"], "outside.other_courses")
+        # The student opened their own link: their own course refused.
+        self.assertEqual(body["org.pangea.control_by"], "you")
         sentry.capture_exception.assert_not_called()
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
 

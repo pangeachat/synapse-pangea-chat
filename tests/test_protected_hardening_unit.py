@@ -148,14 +148,23 @@ def send(sender: str, type: str = "m.call.invite") -> Any:
     return SimpleNamespace(sender=sender, room_id=CHAT, type=type, redacts=None)
 
 
-CALLS_OFF = (Codes.FORBIDDEN, {"org.pangea.control": "in_course.calls"})
+def calls_off(by: str) -> Any:
+    return (
+        Codes.FORBIDDEN,
+        {"org.pangea.control": "in_course.calls", "org.pangea.control_by": by},
+    )
 
 
 class TestCallsBothWaysInACourseRoomOfTwo(IsolatedAsyncioTestCase):
     async def test_a_classmates_call_to_the_student_is_refused(self) -> None:
         controls = pair_controls((STUDENT, OTHER))
-        self.assertEqual(await controls.check_event_for_spam(send(OTHER)), CALLS_OFF)
-        self.assertEqual(await controls.check_event_for_spam(send(STUDENT)), CALLS_OFF)
+        # The classmate is refused by the student's course: "them".
+        self.assertEqual(
+            await controls.check_event_for_spam(send(OTHER)), calls_off("them")
+        )
+        self.assertEqual(
+            await controls.check_event_for_spam(send(STUDENT)), calls_off("you")
+        )
         # Only calls: a message in the course room is the room's to allow.
         message = send(OTHER, "m.room.message")
         self.assertEqual(await controls.check_event_for_spam(message), "NOT_SPAM")

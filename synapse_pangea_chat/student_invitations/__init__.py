@@ -205,6 +205,12 @@ def register_student_invitations(
             "student",
             p.mine,
         ),
+        "course_management_verified": (
+            "course_management/verified",
+            "GET",
+            "student",
+            p.verified,
+        ),
         "course_management_answer": (
             "course_management/answer",
             "POST",

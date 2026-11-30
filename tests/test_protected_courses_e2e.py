@@ -37,6 +37,7 @@ CONFIG: Dict[str, Any] = {
     "protected_courses_always_reachable": [],
 }
 CONTROL = "org.pangea.control"
+CONTROL_BY = "org.pangea.control_by"
 
 
 class ProtectedE2E(BaseSynapseE2ETest):
@@ -353,9 +354,12 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "POST", f"/_matrix/client/v3/join/{quote(room)}", token, body={}
         )
 
-    def refused(self, resp: requests.Response, control: str) -> None:
+    def refused(self, resp: requests.Response, control: str, by: str = "you") -> None:
+        """Refused by ``control``, which belongs to the requester's own
+        managing course (``by`` "you") or the other party's ("them")."""
         self.assertEqual(resp.status_code, 403, resp.text)
         self.assertEqual(resp.json().get(CONTROL), control, resp.text)
+        self.assertEqual(resp.json().get(CONTROL_BY), by, resp.text)
 
     def dm(self, token: str, other: str) -> requests.Response:
         return self.call(
@@ -446,7 +450,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.assertTrue(mine["controls"]["in_course"]["dms"])
 
         # A DM with someone outside: refused both ways.
-        self.refused(self.dm(o_token, student), "outside.dms")
+        self.refused(self.dm(o_token, student), "outside.dms", by="them")
         self.refused(self.dm(s_token, outsider), "outside.dms")
         # No invitation reaches past the control, either way, in any room no
         # course owns: the student's own group, a room of their own, or a room
@@ -478,6 +482,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
                 {"user_id": student},
             ),
             "outside.dms",
+            by="them",
         )
         # A classmate's group is allowed.
         classmates = self.call(
@@ -590,6 +595,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         )["results"]
         self.assertFalse(results[0]["success"], results)
         self.assertEqual(results[0].get(CONTROL), "outside.other_courses", results)
+        self.assertEqual(results[0].get(CONTROL_BY), "them", results)
 
         # A direct message with someone outside the course.
         resp = self.call(
@@ -598,7 +604,8 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             ops_token,
             {"user_ids": [student, outsider]},
         )
-        self.refused(resp, "outside.dms")
+        # The team's caller is never managed: the control is the student's.
+        self.refused(resp, "outside.dms", by="them")
 
         # A member already in a course made Protected is asked, and ``mine``
         # lists the course until they answer.
@@ -653,6 +660,24 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.assertEqual(resp.json()["errcode"], "ORG.PANGEA.VERIFICATION_UNAVAILABLE")
         flag = self.call("GET", self.state(course, "pangea.course_management"), u_token)
         self.assertEqual(flag.status_code, 404, flag.text)
+
+        # The app asks the same check before offering Protected.
+        self.cms.set_verified_status(500)
+        try:
+            resp = self.call("GET", P + "course_management/verified", u_token)
+        finally:
+            self.cms.set_verified_status(200)
+        self.assertEqual(resp.status_code, 503, resp.text)
+        self.assertEqual(resp.json()["errcode"], "ORG.PANGEA.VERIFICATION_UNAVAILABLE")
+        self.assertEqual(
+            self.ok("GET", P + "course_management/verified", u_token),
+            {"verified": True},
+        )
+        _, n_token = await self.new_user("nobody")
+        self.assertEqual(
+            self.ok("GET", P + "course_management/verified", n_token),
+            {"verified": False},
+        )
 
         # Verified now: the course becomes Protected.
         self.ok("POST", P + "course_management/set", u_token, body=protect)

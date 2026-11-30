@@ -242,6 +242,7 @@ class TestKnockWithCodeResponses(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 403)
         self.assertEqual(body["errcode"], "M_FORBIDDEN")
         self.assertEqual(body["org.pangea.control"], "outside.other_courses")
+        self.assertIn(body["org.pangea.control_by"], ("you", "them"))
         capture.assert_not_called()
 
     async def test_a_genuine_failure_beside_a_refusal_is_still_a_server_error(

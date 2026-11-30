@@ -865,6 +865,7 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             refused.exception.body["org.pangea.control"], "in_course.other_courses"
         )
+        self.assertEqual(refused.exception.body["org.pangea.control_by"], "you")
         join.assert_awaited_once()
         # The roles written back hold the other student's seat, not theirs.
         self.resource._send_roles.assert_awaited_once()

@@ -1,9 +1,11 @@
 import logging
 from typing import Any, Dict, Optional
 
+from synapse.api.errors import SynapseError
 from synapse.module_api import ModuleApi
 
 from synapse_pangea_chat.joined_via import module_write, named
+from synapse_pangea_chat.protected_refusal import mark_parties
 from synapse_pangea_chat.room_code.constants import (
     MEMBERSHIP_CONTENT_KEY,
     MEMBERSHIP_INVITE,
@@ -36,12 +38,17 @@ async def invite_user_to_room(
     content: Dict[str, Any] = {MEMBERSHIP_CONTENT_KEY: MEMBERSHIP_INVITE}
     if via is not None:
         content.update(named(via))
-    with module_write():
-        await api.update_room_membership(
-            sender=inviter_user_id,
-            target=user_id,
-            room_id=room_id,
-            new_membership=MEMBERSHIP_INVITE,
-            content=content,
-        )
+    try:
+        with module_write():
+            await api.update_room_membership(
+                sender=inviter_user_id,
+                target=user_id,
+                room_id=room_id,
+                new_membership=MEMBERSHIP_INVITE,
+                content=content,
+            )
+    except SynapseError as error:
+        # Whose control refused, for the code's user (protected_refusal).
+        mark_parties(error, inviter_user_id, user_id)
+        raise
     logger.info(f"Invited {user_id} to room {room_id}")

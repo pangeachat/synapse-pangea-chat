@@ -251,6 +251,12 @@ REPORT = "synapse_pangea_chat.student_invitations.controls.report_failure"
 U, V, W = "@u:hs", "@v:hs", "@w:hs"
 
 
+UNAVAILABLE_ANSWER = (
+    Codes.FORBIDDEN,
+    {"org.pangea.control": "unavailable", "org.pangea.control_by": "you"},
+)
+
+
 class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
     """An unmanaged user costs no read of the module's and is never failed by
     it; a managed one is refused when their controls cannot be read."""
@@ -302,14 +308,12 @@ class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
         self.store.broken = True
         with patch(REPORT):
             answers = await self.actions("@s:hs", U)
-        self.assertEqual(
-            answers, [(Codes.FORBIDDEN, {"org.pangea.control": "unavailable"})] * 5
-        )
+        self.assertEqual(answers, [UNAVAILABLE_ANSWER] * 5)
         # Both ways: someone unmanaged inviting the managed student.
         with patch(REPORT):
             self.assertEqual(
                 await self.controls.user_may_invite(U, "@s:hs", "!r:hs"),
-                (Codes.FORBIDDEN, {"org.pangea.control": "unavailable"}),
+                UNAVAILABLE_ANSWER,
             )
 
     async def test_the_modules_own_writes_add_to_the_set(self) -> None:

@@ -2,7 +2,7 @@
 student invitation routes are: ``course_management/set`` and ``/members``
 (course admin), ``/answer`` (the member asked), ``/mine`` (the caller's
 managing courses, effective controls, unseen graduations and the courses
-asking them),
+asking them), ``/verified`` (whether the caller is a verified educator),
 ``/graduate`` (course admin, one or all), ``/graduation_seen`` (the student)
 and the Pangea team's, a Synapse server admin's: ``/manage_members``
 (manages without asking) and ``/move`` (moves a student's management to
@@ -140,10 +140,8 @@ class ProtectedCourseHandlers:
             return _conflict("ORG.PANGEA.PROTECTED_STAYS", "A course stays Protected")
         turning_on = wanted["protected"] and not current["protected"]
         if turning_on:
-            try:
-                verified = await self._verified(caller)
-            except VerificationUnavailable as error:
-                report_failure("verified educator check", error, room=room_id)
+            verified = await self._is_verified(caller, room_id)
+            if verified is None:
                 return VERIFICATION_UNAVAILABLE
             if not verified:
                 return NOT_VERIFIED
@@ -198,6 +196,23 @@ class ProtectedCourseHandlers:
         # retry finishes a setup that failed after the flag.
         asked = await self._ask(room_id, caller) if wanted["protected"] else []
         return 200, {"management": wanted, "asked": asked}
+
+    async def _is_verified(self, caller: str, room_id: str = "") -> Optional[bool]:
+        """Whether the caller is a verified educator; None, reported, when
+        the record cannot be read."""
+        try:
+            return await self._verified(caller)
+        except VerificationUnavailable as error:
+            report_failure("verified educator check", error, room=room_id)
+            return None
+
+    async def verified(self, caller: str) -> Result:
+        """Whether the caller may make a course Protected, so the app shows
+        the choice only to a verified educator."""
+        verified = await self._is_verified(caller)
+        if verified is None:
+            return VERIFICATION_UNAVAILABLE
+        return 200, {"verified": verified}
 
     async def _ask(self, room_id: str, caller: str) -> List[str]:
         """Ask each member already in the course when it became Protected

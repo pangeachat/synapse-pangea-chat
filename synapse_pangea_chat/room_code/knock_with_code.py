@@ -86,7 +86,11 @@ from synapse_pangea_chat.joined_via import (
     module_write,
     named,
 )
-from synapse_pangea_chat.protected_refusal import control_of, refusal_body
+from synapse_pangea_chat.protected_refusal import (
+    control_by,
+    control_of,
+    refusal_body,
+)
 from synapse_pangea_chat.room_code.code_index import RoomCodeMatch
 from synapse_pangea_chat.room_code.code_lookup import rooms_for_code
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
@@ -305,7 +309,7 @@ class KnockWithCode(Resource):
             spent_rooms: List[str] = []
             # The Protected course control that refused each such room
             # (protected_refusal): a refusal, not a failure.
-            refused_controls: List[str] = []
+            refused_controls: List[Tuple[str, str]] = []
             for match in matches:
                 try:
                     membership = await get_user_room_membership(
@@ -472,7 +476,7 @@ class KnockWithCode(Resource):
                             control,
                             match.room_id,
                         )
-                        refused_controls.append(control)
+                        refused_controls.append((control, control_by(e, requester_id)))
                         continue
                     # A failed room must not block the others, but it must
                     # not vanish either: capture it, and count it so an
@@ -523,7 +527,7 @@ class KnockWithCode(Resource):
                 respond_with_json(
                     request,
                     403,
-                    refusal_body(refused_controls[0]),
+                    refusal_body(*refused_controls[0]),
                     send_cors=True,
                 )
                 return

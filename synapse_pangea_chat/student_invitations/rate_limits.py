@@ -36,6 +36,8 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     "course_management": (30, 60),
     "course_management_members": (60, 60),
     "course_management_mine": (60, 60),
+    # Each call asks the CMS.
+    "course_management_verified": (20, 60),
     "course_management_answer": (10, 60),
     "course_management_manage_members": (10, 60),
     "course_management_graduate": (30, 60),
