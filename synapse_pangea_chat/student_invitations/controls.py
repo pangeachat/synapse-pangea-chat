@@ -36,7 +36,7 @@ from synapse.api.errors import Codes
 from synapse.module_api import NOT_SPAM
 
 from synapse_pangea_chat.blocked_join_gate import set_membership
-from synapse_pangea_chat.joined_via import REMOVED_BY, module_write
+from synapse_pangea_chat.joined_via import REMOVED_BY, VIA_RESTORED, module_write
 from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.protected_refusal import (
     CONTROL_BY_FIELD,
@@ -705,7 +705,7 @@ class Controls:
         owners = await self._owners(room.room_id)
         if in_room(courses, room.room_id, owners, asking) is None:
             result = await self._joiner.force_join(
-                room.room_id, user_id, via=None, ratelimit=False
+                room.room_id, user_id, via=VIA_RESTORED, ratelimit=False
             )
             if not result.get("success"):
                 raise RuntimeError(f"restore into {room.room_id} failed")

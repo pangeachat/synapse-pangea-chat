@@ -13,6 +13,7 @@ from synapse_pangea_chat.joined_via import (
     REMOVED_BY,
     VIA_CLAIM,
     VIA_INSTRUCTOR,
+    VIA_RESTORED,
     is_module_write,
 )
 from synapse_pangea_chat.student_invitations.claim import now_ms
@@ -218,6 +219,11 @@ class ManagedMembership:
     async def _on_member(self, event: Any) -> None:
         room_id, user_id = event.room_id, event.state_key
         membership = event.content.get("membership")
+        if event.content.get(JOINED_VIA) == VIA_RESTORED or REMOVED_BY in event.content:
+            # The controls taking a student out of a room or putting them
+            # back: neither is the student joining or leaving, so neither
+            # starts management (a graduate stays graduated) nor writes a row.
+            return
         prior = await prior_member(self._main, event)
         before = prior.content.get("membership") if prior is not None else None
         if membership == "join" and before != "join":

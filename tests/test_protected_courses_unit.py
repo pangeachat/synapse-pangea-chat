@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple, cast
 from unittest.mock import patch
 
-from synapse_pangea_chat.joined_via import JOINED_VIA, module_write
+from synapse_pangea_chat.joined_via import JOINED_VIA, REMOVED_BY, module_write
 from synapse_pangea_chat.student_invitations import protected_api
 from synapse_pangea_chat.student_invitations.controls import Controls
 from synapse_pangea_chat.student_invitations.protected import (
@@ -245,6 +245,29 @@ class TestJoinRecords(_Base):
         await self.callback.on_new_event(levels, state(True))
         await self.callback.on_new_event(levels, state(False))
         self.assertEqual(self.started, [STUDENT, STUDENT])
+
+    async def test_the_controls_taking_out_or_putting_back_are_not_recorded(self):
+        # A graduate put back into the course's rooms is not managed again,
+        # and the controls' own leave and rejoin write no ledger rows.
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=1
+        )
+        await self.store.graduate(ROOM, [STUDENT], TEACHER, 2)
+        rows = len(await self.ledger())
+        await self.on(
+            member(
+                STUDENT,
+                "leave",
+                content={REMOVED_BY: "outside.other_courses"},
+                replaces="$joined",
+            )
+        )
+        await self.on(member(STUDENT, "join", content={JOINED_VIA: "restored"}))
+        record = await self.store.managed_record(STUDENT, ROOM)
+        assert record is not None
+        self.assertEqual(record["status"], "graduated")
+        self.assertEqual(len(await self.ledger()), rows)
+        self.assertEqual(self.started, [])
 
     async def test_a_failed_record_is_retried_once_then_reported(self):
         real, calls = self.store.start_managed, []

@@ -812,6 +812,61 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             sorted(space for space, _, _ in rooms),
         )
 
+    async def test_a_restore_after_graduation_does_not_manage_again(self) -> None:
+        """Graduating from A ends A's management for good: when B's control
+        takes the student out of A's rooms and later lets them back, the
+        module's restore is not a join, so A never manages them again."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        a_teacher, a_token = await self.teacher("ateacher")
+        _, b_token = await self.teacher("bteacher")
+        student, s_token = await self.new_user("student")
+        server = a_teacher.split(":", 1)[1]
+        a_space = self.course(a_token)
+        a_chat = self.chat(a_space, a_token, server)
+        b_space = self.course(b_token)
+        # A lets the student into other courses, so B can take them in.
+        self.set_controls(
+            a_space, a_token, protected=True, outside={"other_courses": True}
+        )
+        self.invite_and_join(a_space, a_token, student, s_token)
+        self.set_controls(b_space, b_token, protected=True)
+        self.invite_and_join(b_space, b_token, student, s_token)
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(a_chat)}", s_token, body={})
+        self.becomes(
+            lambda: sorted(
+                c["room_id"]
+                for c in self.ok("GET", P + "course_management/mine", s_token)[
+                    "courses"
+                ]
+            ),
+            sorted([a_space, b_space]),
+            "managed by both",
+        )
+
+        # Graduated from A: A's rooms are another course to B, whose control
+        # (other courses off) takes the student out of them.
+        self.ok(
+            "POST",
+            P + "course_management/graduate",
+            a_token,
+            body={"room_id": a_space, "user_ids": [student]},
+        )
+        self.membership_becomes(a_chat, student, a_token, "leave")
+        self.membership_becomes(a_space, student, a_token, "leave")
+
+        # B lets other courses in: back in A's rooms, still graduated.
+        self.set_controls(b_space, b_token, outside={"other_courses": True})
+        self.membership_becomes(a_space, student, a_token, "join")
+        self.membership_becomes(a_chat, student, a_token, "join")
+        time.sleep(2)
+        self.assertEqual(self.records(a_space, a_token)[student][0], "graduated")
+        actions = [r[1] for r in self.ledger(a_space, a_token) if r[0] == student]
+        self.assertEqual(actions[-1], "graduated", actions)
+        mine = self.ok("GET", P + "course_management/mine", s_token)
+        self.assertEqual([c["room_id"] for c in mine["courses"]], [b_space])
+
     async def test_graduation_end_to_end(self) -> None:
         await self.homeserver(
             module_config=self.config(), synapse_config_overrides=LIMITS
