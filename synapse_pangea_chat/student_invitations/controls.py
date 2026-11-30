@@ -105,15 +105,21 @@ def in_room(
 ) -> Optional[str]:
     """Joining, or being and sending in, a room the courses ``owners`` own:
     inside a managing course when it owns the room, and always allowed in
-    that course's own space. A room of the student's own course (one that
-    manages them, or ``own``: one asking them) is never another course to a
-    sibling: only its own in-course control applies, so being managed by two
-    courses never takes the student out of either."""
+    that course's own space.
+
+    A room every owner of which manages the student is never another course
+    to a sibling managing course: only its owners' in-course controls apply,
+    so being managed by two courses never takes the student out of either.
+    A room shared with any course that does not manage them stays another
+    course to the rest, or a shared room would lift their outside controls.
+    ``own`` (the removal path only) adds the courses asking the student, so
+    a pending ask never takes them out of that course's own rooms; it lifts
+    no outside control for joining, sending or inviting."""
     if not owners:
         return None
     others = [course for course in courses if course.room_id != room_id]
     mine = {course.room_id for course in courses} | set(own)
-    if any(owner in mine for owner in owners):
+    if all(owner in mine for owner in owners):
         others = [course for course in others if course.room_id in owners]
     return _first(others, lambda c: c.room_id in owners, OTHER_COURSES)
 
@@ -378,8 +384,8 @@ class Controls:
         return None
 
     async def _asking(self, user_id: str) -> List[str]:
-        """The Protected courses asking ``user_id``, not yet answered: their
-        own courses too (``in_room``)."""
+        """The Protected courses asking ``user_id``, not yet answered, whose
+        own rooms the removal path leaves them in (``in_room``)."""
         return await self._store.asked_courses(user_id)
 
     async def _present(
@@ -392,9 +398,7 @@ class Controls:
         """Each managed party's being in a course room."""
         for user_id in parties:
             if user_id in managed:
-                refusal = in_room(
-                    managed[user_id], room_id, owners, await self._asking(user_id)
-                )
+                refusal = in_room(managed[user_id], room_id, owners)
                 if refusal is not None:
                     return refused(refusal)
         return NOT_SPAM
@@ -450,11 +454,7 @@ class Controls:
         owners = await self._owners(room_id)
         courses = managed.get(sender)
         if owners:
-            refusal = (
-                in_room(courses, room_id, owners, await self._asking(sender))
-                if courses
-                else None
-            )
+            refusal = in_room(courses, room_id, owners) if courses else None
             if refusal is None and call:
                 refusal = await self._calls_in_course_room(
                     managed, (sender, other), owners

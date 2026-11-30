@@ -65,19 +65,38 @@ class InRoomTest(unittest.TestCase):
         )
 
     def test_a_sibling_managing_course_is_never_another_course(self) -> None:
-        # Managed by A and B: B's space and rooms are B's own, so A's
-        # outside control never takes the student out of them; B's own
-        # in-course control still applies to B's chats.
+        # Managed by A and B: a room only B owns is B's own, so A's outside
+        # control never takes the student out of it; B's own in-course
+        # control still applies to B's chats.
         self.assertIsNone(in_room([course(A), course(B)], CHAT, (B,)))
         self.assertIsNone(in_room([course(A), course(B)], B, (B,)))
         b_closed = course(B, in_course={OTHER_COURSES: False})
         self.assertEqual(
             in_room([course(A), b_closed], CHAT, (B,)), "in_course.other_courses"
         )
-        # A course that is asking the student (no answer yet) is theirs too.
-        self.assertIsNone(in_room([course(A)], B, (B,), own=(B,)))
+
+    def test_a_room_shared_with_an_outside_course_is_still_another_course(self):
+        # Owned by managing course A and an outside course: B's outside
+        # control still applies (a shared room is not wholly the student's).
+        self.assertEqual(
+            in_room([course(A), course(B)], CHAT, (A, OTHER)),
+            "outside.other_courses",
+        )
+        b_on = course(B, outside={OTHER_COURSES: True})
+        self.assertIsNone(in_room([course(A), b_on], CHAT, (A, OTHER)))
+
+    def test_an_asking_course_lifts_nothing_but_its_own_removal(self) -> None:
+        # Without ``own`` (joining, sending, inviting), a course that is only
+        # asking is another course to managing course A.
+        self.assertEqual(in_room([course(A)], CHAT, (B,)), "outside.other_courses")
+        # ``own`` (the removal path) keeps the student in the asking course's
+        # own rooms while the ask is pending.
         self.assertIsNone(in_room([course(A)], CHAT, (B,), own=(B,)))
-        # Any other course is still another course.
+        self.assertIsNone(in_room([course(A)], B, (B,), own=(B,)))
+        # Never a room shared with a course outside, nor any other course.
+        self.assertEqual(
+            in_room([course(A)], CHAT, (B, OTHER), own=(B,)), "outside.other_courses"
+        )
         self.assertEqual(
             in_room([course(A)], CHAT, (OTHER,), own=(B,)), "outside.other_courses"
         )

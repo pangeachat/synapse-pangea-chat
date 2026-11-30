@@ -764,7 +764,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
                 body={"room_id": space, "protected": True},
             )
             self.assertEqual(body["asked"], [student])
-        for space, _, _ in rooms:
+        for index, (space, _, _) in enumerate(rooms):
             self.ok(
                 "POST",
                 P + "course_management/answer",
@@ -774,6 +774,13 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             # Accepting the first leaves them in the second, which is asking.
             for room_space, room_chat, room_token in rooms:
                 self.stays_joined([room_space, room_chat], student, room_token)
+            if index == 0:
+                # A pending ask lifts no outside control: the first course's
+                # "other courses off" still holds in the second's rooms.
+                self.refused(self.send(rooms[1][1], s_token), "outside.other_courses")
+        # Managed by both: each course's rooms are their own.
+        for _, chat, _ in rooms:
+            self.assertEqual(self.send(chat, s_token).status_code, 200)
         mine = self.ok("GET", P + "course_management/mine", s_token)
         self.assertEqual(
             sorted(c["room_id"] for c in mine["courses"]),
