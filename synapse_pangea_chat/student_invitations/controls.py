@@ -35,9 +35,11 @@ from typing import (
 from synapse.api.errors import Codes
 from synapse.module_api import NOT_SPAM
 
+from synapse_pangea_chat.blocked_join_gate import set_membership
 from synapse_pangea_chat.joined_via import REMOVED_BY, module_write
 from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.protected_refusal import CONTROL_FIELD
+from synapse_pangea_chat.room_code.get_inviter_user import get_inviter_user
 from synapse_pangea_chat.student_invitations.protected import (
     CONTROLS,
     COURSE_MANAGEMENT,
@@ -64,6 +66,8 @@ CALL_PREFIXES = (
     "org.matrix.msc3401.call",
 )
 SPACE = "m.space"
+# The reason on the removal after a member declines management.
+DECLINED_REASON = "Declined to have the account managed by this Protected course"
 
 Answer = Union[Literal["NOT_SPAM"], Tuple[Codes, dict]]
 
@@ -532,6 +536,33 @@ class Controls:
         return refused(outside(courses, OTHER_COURSES))
 
     # --- taking out and putting back ---
+
+    async def remove_from_course(self, user_id: str, course_id: str) -> int:
+        """Kick ``user_id`` (not ban) from the rooms of ``course_id`` they are
+        joined to, its space last, as a joined admin of each room: a member
+        who declined management (``answer``). Unmarked, so ``reconcile``
+        never puts them back; a later join by code or link manages them.
+        Returns the rooms they were removed from; raises on a failure, so a
+        retried decline finishes it."""
+        rooms = sorted(await self._main.get_rooms_for_user(user_id))
+        removed = 0
+        for room_id in sorted(rooms, key=lambda room: room == course_id):
+            if course_id not in await self._owners(room_id):
+                continue
+            remover = await get_inviter_user(self._api, room_id)
+            if remover is None:
+                raise RuntimeError(f"no admin can remove a member from {room_id}")
+            await set_membership(
+                self._api,
+                remover.to_string(),
+                user_id,
+                room_id,
+                "leave",
+                {"reason": DECLINED_REASON},
+                ratelimit=False,
+            )
+            removed += 1
+        return removed
 
     def reconcile_later(self, user_ids: Iterable[str]) -> None:
         """Called wherever management starts or changes, so it also adds the

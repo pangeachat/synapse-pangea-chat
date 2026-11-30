@@ -543,6 +543,75 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             self.ok("GET", P + "course_management/mine", e_token)["asked"], []
         )
 
+    async def test_declining_management_removes_the_member(self) -> None:
+        """Being in a Protected course means being managed: a member asked
+        when the course became Protected who declines is removed (kicked,
+        not banned) from the course and its chats, and a later join by code
+        manages them like any joiner."""
+        await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
+        teacher, t_token = await self.new_user("teacher")
+        member, m_token = await self.new_user("member")
+        server = teacher.split(":", 1)[1]
+        space = self.course(t_token)
+        chat = self.chat(space, t_token, server)
+        for room in (space, chat):
+            self.ok("POST", f"/_matrix/client/v3/join/{quote(room)}", m_token, body={})
+        code = f"d{uuid.uuid4().hex[:5]}7"
+        self.ok(
+            "PUT",
+            self.state(space, "m.room.join_rules"),
+            t_token,
+            body={"join_rule": "public", "access_code": code},
+        )
+        body = self.ok(
+            "POST",
+            P + "course_management/set",
+            t_token,
+            body={"room_id": space, "protected": True},
+        )
+        self.assertEqual(body["asked"], [member])
+
+        self.assertEqual(
+            self.ok(
+                "POST",
+                P + "course_management/answer",
+                m_token,
+                body={"room_id": space, "accept": False},
+            ),
+            {"status": "declined"},
+        )
+        for room in (space, chat):
+            event = self.ok("GET", self.state(room, "m.room.member", member), t_token)
+            self.assertEqual(event["membership"], "leave", room)
+        # Kicked by someone else, not left of their own accord, and not banned.
+        events = self.ok(
+            "GET", f"/_matrix/client/v3/rooms/{quote(space)}/state", t_token
+        )
+        (leave,) = [
+            e
+            for e in events
+            if e["type"] == "m.room.member" and e["state_key"] == member
+        ]
+        self.assertEqual(leave["sender"], teacher)
+        self.becomes(
+            lambda: [r[:2] for r in self.ledger(space, t_token) if r[0] == member],
+            [
+                (member, "management_asked"),
+                (member, "management_declined"),
+                (member, "removed"),
+            ],
+            "the ledger",
+        )
+
+        # A later join by the class code manages them.
+        self.ok("POST", P + "knock_with_code", m_token, body={"access_code": code})
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(space)}", m_token, body={})
+        self.becomes(
+            lambda: self.records(space, t_token).get(member),
+            ("managed", "code"),
+            "managed on rejoin",
+        )
+
     async def test_graduation_end_to_end(self) -> None:
         await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
         teacher, t_token = await self.new_user("teacher")

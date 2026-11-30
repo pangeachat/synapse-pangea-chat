@@ -679,18 +679,20 @@ class StudentInvitationStore:
         *,
         user_id: Optional[str] = None,
         details: Sequence[Optional[str]] = (None,),
+        status: str = MANAGED,
     ) -> int:
         """A ledger row per detail for the managed student ``user_id``, or for
         every managed student of the course when None (a control change).
-        Returns the rows written; none for a student not managed here."""
+        Returns the rows written; none for a student not managed here.
+        ``status`` DECLINED records the removal that follows a decline."""
         await self.ensure()
 
         def write(txn: Any) -> int:
             txn.execute(
                 "SELECT user_id, joined_via FROM pangea_managed_account"
-                " WHERE course_room_id = ? AND status = 'managed'"
+                " WHERE course_room_id = ? AND status = ?"
                 " AND (? IS NULL OR user_id = ?) ORDER BY user_id",
-                (room_id, user_id, user_id),
+                (room_id, status, user_id, user_id),
             )
             rows = txn.fetchall()
             for student, via in rows:

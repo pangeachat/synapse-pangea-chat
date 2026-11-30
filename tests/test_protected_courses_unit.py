@@ -688,6 +688,27 @@ class TestCourseManagementRoute(_Base):
             await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
             (200, {"status": "declined"}),
         )
+        # Being in a Protected course means being managed: declining removes
+        # the student from the course, recorded after the decline.
+        self.assertEqual(self.controls.removed, [(STUDENT, ROOM)])
+        self.assertEqual(
+            [r[2] for r in (await self.ledger())[-2:]],
+            ["management_declined", "removed"],
+        )
+        # A retried decline removes again (a failed removal is repaired), with
+        # no new row when nothing was left to remove.
+        self.controls.rooms_removed = 0
+        rows = len(await self.ledger())
+        self.assertEqual(
+            await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
+            (200, {"status": "declined"}),
+        )
+        self.assertEqual(self.controls.removed, [(STUDENT, ROOM)] * 2)
+        self.assertEqual(len(await self.ledger()), rows)
+        # A declined student cannot accept afterwards: they rejoin by code.
+        self.assertEqual(
+            (await h.answer(STUDENT, {"room_id": ROOM, "accept": True}))[0], 404
+        )
         self.assertEqual(
             (await h.answer(OTHER, {"room_id": ROOM, "accept": True}))[0], 404
         )
@@ -711,6 +732,13 @@ class TestCourseManagementRoute(_Base):
 class FakeControls:
     def __init__(self) -> None:
         self.reconciled: List[List[str]] = []
+        # (student, course) for each removal after a decline.
+        self.removed: List[Tuple[str, str]] = []
+        self.rooms_removed = 2
+
+    async def remove_from_course(self, user_id: str, course_id: str) -> int:
+        self.removed.append((user_id, course_id))
+        return self.rooms_removed
 
     def reconcile_later(self, user_ids: Any) -> None:
         self.reconciled.append(list(user_ids))

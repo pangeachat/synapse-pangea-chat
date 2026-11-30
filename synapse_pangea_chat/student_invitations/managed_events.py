@@ -18,8 +18,9 @@ from synapse_pangea_chat.joined_via import VIA_CLAIM, VIA_CODE, VIA_INSTRUCTOR
 from synapse_pangea_chat.student_invitations.events import new_event_id
 
 MANAGEMENT_STARTED = "management_started"
-# A Protected course's existing member is asked; declining keeps them in the
-# course, unmanaged (protected.py).
+# A Protected course's existing member is asked; declining removes them from
+# the course (a ``removed`` row follows), since being in a Protected course
+# means being managed (protected_api.py ``answer``).
 MANAGEMENT_ASKED = "management_asked"
 MANAGEMENT_DECLINED = "management_declined"
 # One row per managed student for each control a course admin changes;
