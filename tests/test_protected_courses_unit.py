@@ -392,8 +392,6 @@ class TestAskingExistingMembers(_Base):
                 (THIRD, TEACHER, "management_asked", "unknown", None),
                 (STUDENT, STUDENT, "management_started", "code", None),
                 (OTHER, OTHER, "management_declined", "invite", None),
-                # Declining removes the member from the course (owner).
-                (OTHER, "system", "removed", "invite", None),
                 (OTHER, "@ops:x", "management_started", "invite", None),
                 (OTHER, TEACHER, "control_changed", "invite", "outside.dms=on"),
                 (STUDENT, TEACHER, "control_changed", "code", "outside.dms=on"),
@@ -675,6 +673,22 @@ class TestCourseManagementRoute(_Base):
         assert record is not None
         self.assertEqual(record["status"], "managed")
 
+    async def test_a_course_admin_who_declines_is_not_removed(self):
+        # Admins are never managed: a member made a course admin while still
+        # asked records the decline and stays in their course.
+        h = self.handlers(True)
+        await h.set(TEACHER, {"room_id": ROOM, "protected": True})
+        self.h.admins.admins.add((ROOM, STUDENT))
+        self.assertEqual(
+            await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
+            (200, {"status": "declined"}),
+        )
+        self.assertEqual(self.controls.removed, [])
+        self.assertEqual(
+            [r[2] for r in await self.ledger() if r[0] == STUDENT][-1],
+            "management_declined",
+        )
+
     async def test_answer_members_and_team_routes(self):
         h = self.handlers(True)
         await h.set(TEACHER, {"room_id": ROOM, "protected": True})
@@ -687,26 +701,23 @@ class TestCourseManagementRoute(_Base):
             await h.mine(OTHER), (200, {"user": OTHER, "graduations": [], "asked": []})
         )
         # Being in a Protected course means being managed: declining removes
-        # the student from the course. The decline records the removal with
-        # it, so a removal that fails is repaired by declining again, and the
-        # rows are written once.
+        # the student from the course. ``removed`` is recorded only once they
+        # are out: a removal that fails leaves the decline alone, and
+        # declining again finishes it and records it, once.
         self.controls.fail_removal = True
         with self.assertRaises(RuntimeError):
             await h.answer(STUDENT, {"room_id": ROOM, "accept": False})
-        self.assertEqual(
-            [r[2] for r in (await self.ledger())[-2:]],
-            ["management_declined", "removed"],
-        )
-        rows = len(await self.ledger())
+        self.assertEqual((await self.ledger())[-1][2], "management_declined")
         self.controls.fail_removal = False
+        for _ in range(2):
+            self.assertEqual(
+                await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
+                (200, {"status": "declined"}),
+            )
+        self.assertEqual(self.controls.removed, [(STUDENT, ROOM)] * 3)
         self.assertEqual(
-            await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
-            (200, {"status": "declined"}),
-        )
-        self.assertEqual(self.controls.removed, [(STUDENT, ROOM)] * 2)
-        self.assertEqual(len(await self.ledger()), rows)
-        self.assertEqual(
-            [r[1] for r in (await self.ledger())[-2:]], [STUDENT, "system"]
+            [(r[1], r[2]) for r in (await self.ledger()) if r[0] == STUDENT][-2:],
+            [(STUDENT, "management_declined"), ("system", "removed")],
         )
         # A declined student cannot accept afterwards: they rejoin by code.
         self.assertEqual(

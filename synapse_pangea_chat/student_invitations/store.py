@@ -638,11 +638,7 @@ class StudentInvitationStore:
         from_statuses: Sequence[str] = (ASKED,),
     ) -> Optional[str]:
         """Accept or decline management for a record in ``from_statuses``.
-        Returns the status stored, or None when there is no such record. A
-        decline also records the member's removal from the course, which
-        it decides (``ProtectedCourseHandlers.answer`` carries it out): in one
-        transaction, so a retried decline repeats the removal, never the
-        rows."""
+        Returns the status stored, or None when there is no such record."""
         await self.ensure()
 
         def write(txn: Any) -> Optional[str]:
@@ -671,19 +667,43 @@ class StudentInvitationStore:
                     via=record["joined_via"] or VIA_UNKNOWN,
                     now_ms=now_ms,
                 )
-                if not accept:
-                    record_managed_event(
-                        txn,
-                        room_id=room_id,
-                        user_id=user_id,
-                        actor=SYSTEM,
-                        action=REMOVED,
-                        via=record["joined_via"] or VIA_UNKNOWN,
-                        now_ms=now_ms,
-                    )
             return status
 
         return await self.db.runInteraction("pangea_managed_account_answer", write)
+
+    async def record_removal(self, room_id: str, user_id: str, now_ms: int) -> bool:
+        """The ``removed`` row for a member taken out of the course after
+        declining, once they are out: only while the record is declined, and
+        once per decline, so a retried decline never writes it twice.
+        Returns whether it was written."""
+        await self.ensure()
+
+        def write(txn: Any) -> bool:
+            record = _record(txn, user_id, room_id)
+            if record is None or record["status"] != DECLINED:
+                return False
+            txn.execute(
+                "SELECT 1 FROM pangea_managed_account_event e"
+                " WHERE e.room_id = ? AND e.user_id = ? AND e.action = ?"
+                " AND e.ts_ms >= (SELECT MAX(d.ts_ms)"
+                " FROM pangea_managed_account_event d"
+                " WHERE d.room_id = ? AND d.user_id = ? AND d.action = ?)",
+                (room_id, user_id, REMOVED, room_id, user_id, MANAGEMENT_DECLINED),
+            )
+            if txn.fetchone() is not None:
+                return False
+            record_managed_event(
+                txn,
+                room_id=room_id,
+                user_id=user_id,
+                actor=SYSTEM,
+                action=REMOVED,
+                via=record["joined_via"] or VIA_UNKNOWN,
+                now_ms=now_ms,
+            )
+            return True
+
+        return await self.db.runInteraction("pangea_managed_account_removal", write)
 
     async def record_managed(
         self,

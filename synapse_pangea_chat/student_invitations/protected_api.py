@@ -232,12 +232,14 @@ class ProtectedCourseHandlers:
             return 404, NOT_FOUND
         if status == MANAGED:
             self._controls.reconcile_later([caller])
-        elif status == DECLINED:
+        elif status == DECLINED and not await self._unmanaged(room_id, caller):
             # Being in a Protected course means being managed (owner,
             # 2026-11-30): declining removes the member from the course and
-            # its rooms (the decline recorded the removal); a later join by
-            # code or link manages them.
+            # its rooms, recorded once they are out; a later join by code or
+            # link manages them. A course admin is never managed, so their
+            # decline is only recorded.
             await self._controls.remove_from_course(caller, room_id)
+            await self._store.record_removal(room_id, caller, now_ms())
         return 200, {"status": status}
 
     async def mine(self, caller: str) -> Result:
