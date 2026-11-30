@@ -117,7 +117,7 @@ class TestClaimByEmailE2E(ClaimByEmailHelpers, BaseSynapseE2ETest):
         ).json()
         self.assertEqual(power["users"][users["teacher"]], 100)
         self.assertIsNotNone(
-            self.sink.wait_for(requested, "Prepared course first is ready")
+            self.sink.wait_for(requested, "Get ready for class")
         )
 
         # Signing in again makes no second course.

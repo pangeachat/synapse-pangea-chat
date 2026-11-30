@@ -1,10 +1,12 @@
-{{ course_title }} is ready
+Get ready for class
 
-Open your course in the educator dashboard to:
+Excellent! {{ course_title }} is now yours.
+
+Now, it's time to get ready for the first day of class! Open your course in the educator dashboard to:
 - Add students
-- Review Pangea Chat Safety features
-- Edit your curriculum
-- Buy student seats to Pangea Pro
+- (Optional) Review the Pangea Chat safety features
+- (Optional) Tweak your curriculum
+- (Optional) Buy student seats to Pangea Pro
 
 Open dashboard:
 {{ dashboard_url }}
