@@ -5,9 +5,9 @@
    sign-up or log-in, and carries nothing that belongs with students. No
    printed code and no store badges (decided 2026-10-09): a teacher who
    installs the app first claims by signing in with the requesting address.
-2. Course claimed: sent once the admin code is used, to the requesting address
-   (or the delivery address the caller last gave) rather than the claiming
-   account. Its words are the copy published in the CMS at that moment
+2. Course claimed: sent once the admin code is used, to the claiming account's
+   confirmed address, or to the requesting address (or the delivery address the
+   caller last gave) when it has none. Its words are the copy published in the CMS at that moment
    (``claim_email_copy``), or the module's own template when that copy cannot
    be read; its links are the module's: the course on the dashboard and the
    Teacher Support calendar.

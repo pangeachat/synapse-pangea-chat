@@ -1,9 +1,10 @@
 """Sending the claim notice, once, with a retry for a failed send.
 
 The notice is the second email of a requested course's claim, the share kit,
-sent to the address the course was requested from or the delivery address the
-caller last gave (knock-with-code.instructions.md, "Codes, share kit and
-existing courses"). It is
+sent to the claiming account's confirmed address, or, when it has none, to the
+address the course was requested from or the delivery address the caller last
+gave (knock-with-code.instructions.md, "Codes, share kit and existing
+courses"). It is
 how the teacher is sent on to the course, so a transient mail failure must not
 lose it: the admin code is already spent by then, and resubmitting the link
 answers "code not found".
@@ -134,7 +135,9 @@ class CourseClaimNotifier:
             course_title = await self._course_title(room_id)
             cta_url, cta2_url = self._links(room_id, claimer_id)
             await self._mailer.send_course_claimed(
-                email_address=reservation.requested_email,
+                email_address=await self._address(
+                    claimer_id, reservation.requested_email
+                ),
                 course_title=course_title,
                 cta_url=cta_url,
                 cta2_url=cta2_url,
@@ -155,6 +158,37 @@ class CourseClaimNotifier:
                         f"Claim notice for {room_id} abandoned after {attempt} attempts"
                     )
                 )
+
+    async def _address(self, claimer_id: str, requested_email: str) -> str:
+        """Where the email goes: the claiming account's own confirmed address, since
+        the email's links are signed for that account and a forwarded claim link
+        may have been used by someone else. An account with no confirmed address
+        (some sign-ins have none), or one whose addresses cannot be read, gets it
+        at the address the course was requested from, or the delivery address a
+        reminder last gave, so the email always goes somewhere. Of several
+        confirmed addresses, the one confirmed first."""
+        try:
+            threepids = await self._api._hs.get_datastores().main.user_get_threepids(
+                claimer_id
+            )
+        except Exception as e:
+            logger.error(
+                f"Could not read the claiming account's addresses: {type(e).__name__}; "
+                "sending to the requesting address"
+            )
+            _capture_exception(e)
+            return requested_email
+        confirmed = sorted(
+            (
+                (int(getattr(t, "validated_at", 0) or 0), t.address.strip())
+                for t in threepids
+                if getattr(t, "medium", None) == "email"
+                and isinstance(getattr(t, "address", None), str)
+                and t.address.strip()
+                and getattr(t, "validated_at", None)
+            ),
+        )
+        return confirmed[0][1] if confirmed else requested_email
 
     async def _published_copy(self, room_id: str) -> Optional[ClaimCopy]:
         """The CMS's published copy for this email, or None for the module's own

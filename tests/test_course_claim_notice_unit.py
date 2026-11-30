@@ -57,6 +57,9 @@ def _notifier(
     name = MagicMock(type="m.room.name")
     name.content = {"name": "Spanish 1"}
     api.get_room_state = AsyncMock(return_value={"j": join_rules, "n": name})
+    api._hs.get_datastores.return_value.main.user_get_threepids = AsyncMock(
+        return_value=[]
+    )
     store = MagicMock()
     store.reserve_notice = AsyncMock(return_value=reservation)
     store.mark_notice_sent = AsyncMock()
@@ -82,12 +85,53 @@ class TestNotify(unittest.IsolatedAsyncioTestCase):
             ROOM, CLAIMER, 1_000, NOTICE_LEASE_MS
         )
         sent = mailer.send_course_claimed.await_args.kwargs
-        # To the address the course was requested for, never the claimer's.
+        # The claiming account has no confirmed address: the requesting address.
         self.assertEqual(sent["email_address"], REQUESTED)
         self.assertEqual(sent["course_title"], "Spanish 1")
         store.mark_notice_sent.assert_awaited_once_with(ROOM, CLAIMER, 1_000)
         self.capture.assert_not_called()
         self.assertIsNone(sent["copy"])  # no CMS configured: the module's template
+
+    async def test_it_goes_to_the_claiming_accounts_first_confirmed_address(
+        self,
+    ) -> None:
+        """The links are signed for the claiming account, so the email goes to
+        that account, whoever the course was requested by."""
+        notifier, _, mailer = _notifier(NoticeReservation(REQUESTED, 1))
+        api: Any = notifier._api
+        threepids = api._hs.get_datastores.return_value.main.user_get_threepids
+        threepids.return_value = [
+            MagicMock(medium="email", address="later@school.example", validated_at=9),
+            MagicMock(medium="msisdn", address="15550100", validated_at=1),
+            MagicMock(medium="email", address="pending@school.example", validated_at=0),
+            MagicMock(
+                medium="email", address=" rivera@school.example ", validated_at=5
+            ),
+        ]
+
+        await notifier.notify(ROOM, CLAIMER)
+
+        threepids.assert_awaited_once_with(CLAIMER)
+        self.assertEqual(
+            mailer.send_course_claimed.await_args.kwargs["email_address"],
+            "rivera@school.example",
+        )
+
+    async def test_unreadable_addresses_send_to_the_requesting_address_and_are_captured(
+        self,
+    ) -> None:
+        notifier, store, mailer = _notifier(NoticeReservation(REQUESTED, 1))
+        api: Any = notifier._api
+        error = RuntimeError("db")
+        api._hs.get_datastores.return_value.main.user_get_threepids.side_effect = error
+
+        await notifier.notify(ROOM, CLAIMER)
+
+        self.assertEqual(
+            mailer.send_course_claimed.await_args.kwargs["email_address"], REQUESTED
+        )
+        store.mark_notice_sent.assert_awaited_once()
+        self.capture.assert_called_once_with(error)
 
     async def test_the_module_template_links_the_course_on_the_dashboard(self) -> None:
         notifier, _, mailer = _notifier(NoticeReservation(REQUESTED, 1))
