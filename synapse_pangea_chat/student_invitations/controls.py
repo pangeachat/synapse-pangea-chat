@@ -510,7 +510,9 @@ class Controls:
             return NOT_SPAM
         creation = config.get("creation_content") or {}
         if user_id in managed and creation.get("type") == SPACE:
-            return refused(outside(managed[user_id], OTHER_COURSES))
+            refusal = outside(managed[user_id], OTHER_COURSES)
+            if refusal is not None:
+                return refused(refusal)
         for invitee in invites:
             refusal = await self._both_ways(managed, (user_id, invitee), (DMS,))
             if refusal is not None:

@@ -522,6 +522,18 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.ok("GET", "/_synapse/client/pangea/v1/public_courses", s_token)
         third = self.course(o_token)
         self.assertEqual(self.join(third, s_token).status_code, 200)
+        # Allowed to make a course, but not to invite someone outside into it.
+        joined = self.ok("GET", "/_matrix/client/v3/joined_rooms", s_token)
+        space = self.call(
+            "POST",
+            "/_matrix/client/v3/createRoom",
+            s_token,
+            body={"creation_content": {"type": "m.space"}, "invite": [outsider]},
+        )
+        self.refused(space, "outside.dms")
+        self.assertEqual(
+            self.ok("GET", "/_matrix/client/v3/joined_rooms", s_token), joined
+        )
 
         # Someone unmanaged is unaffected.
         bystander, _ = await self.new_user("bystander")
