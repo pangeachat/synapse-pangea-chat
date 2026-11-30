@@ -676,6 +676,14 @@ class TestCourseManagementRoute(_Base):
     async def test_answer_members_and_team_routes(self):
         h = self.handlers(True)
         await h.set(TEACHER, {"room_id": ROOM, "protected": True})
+        # Asked and not yet answered: the app prompts from ``mine``.
+        self.assertEqual(
+            await h.mine(STUDENT),
+            (200, {"user": STUDENT, "graduations": [], "asked": [{"room_id": ROOM}]}),
+        )
+        self.assertEqual(
+            await h.mine(OTHER), (200, {"user": OTHER, "graduations": [], "asked": []})
+        )
         self.assertEqual(
             await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
             (200, {"status": "declined"}),
@@ -695,7 +703,8 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual(await h.manage("@ops:x", args), (200, {"managed": [STUDENT]}))
         self.assertEqual(self.controls.reconciled, [[STUDENT]])
         self.assertEqual(
-            await h.mine(STUDENT), (200, {"user": STUDENT, "graduations": []})
+            await h.mine(STUDENT),
+            (200, {"user": STUDENT, "graduations": [], "asked": []}),
         )
 
 

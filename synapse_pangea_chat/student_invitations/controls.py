@@ -37,6 +37,7 @@ from synapse.module_api import NOT_SPAM
 
 from synapse_pangea_chat.joined_via import REMOVED_BY, module_write
 from synapse_pangea_chat.moderation.courses import ChatCourses
+from synapse_pangea_chat.protected_refusal import CONTROL_FIELD
 from synapse_pangea_chat.student_invitations.protected import (
     CONTROLS,
     COURSE_MANAGEMENT,
@@ -52,8 +53,6 @@ logger = logging.getLogger(
 
 OTHER_COURSES, DMS, CALLS = CONTROLS
 OUTSIDE, IN_COURSE = DEFAULTS
-# The refusing control, as "<group>.<control>", in the error body.
-CONTROL_FIELD = "org.pangea.control"
 # The refusal when a managed party's controls cannot be read.
 UNAVAILABLE = "unavailable"
 # How often each process re-reads who is managed, for other processes' writes.

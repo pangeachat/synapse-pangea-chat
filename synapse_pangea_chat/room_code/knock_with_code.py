@@ -20,6 +20,8 @@ Bearer auth. Body ``{"access_code": "<7 chars>"}``. Answers:
   the code opens (issue #127 / client#6820).
 - 403 ``M_FORBIDDEN``: every room's admins blocked the requester; no detail,
   so the block is not revealed (blocked-join-gate).
+- 403 ``M_FORBIDDEN`` with ``org.pangea.control``: the Protected course
+  managing the account refused every room the code opens (protected_refusal).
 - 500 ``ORG.PANGEA.INVITE_FAILED`` with ``failed``: every room failed. Before
   this an all-failed code answered 200 with empty lists, which clients render
   as "code not found" (issue #197).
@@ -84,6 +86,7 @@ from synapse_pangea_chat.joined_via import (
     module_write,
     named,
 )
+from synapse_pangea_chat.protected_refusal import control_of, refusal_body
 from synapse_pangea_chat.room_code.code_index import RoomCodeMatch
 from synapse_pangea_chat.room_code.code_lookup import rooms_for_code
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
@@ -300,6 +303,9 @@ class KnockWithCode(Resource):
             # narrow window between that account taking the claim and its
             # promotion spending the code. The code is spent either way.
             spent_rooms: List[str] = []
+            # The Protected course control that refused each such room
+            # (protected_refusal): a refusal, not a failure.
+            refused_controls: List[str] = []
             for match in matches:
                 try:
                     membership = await get_user_room_membership(
@@ -459,6 +465,15 @@ class KnockWithCode(Resource):
                     else:
                         invited_rooms.append(match.room_id)
                 except Exception as e:
+                    control = control_of(e)
+                    if control is not None:
+                        logger.info(
+                            "Protected course control %s refused %s",
+                            control,
+                            match.room_id,
+                        )
+                        refused_controls.append(control)
+                        continue
                     # A failed room must not block the others, but it must
                     # not vanish either: capture it, and count it so an
                     # all-rooms-failed code doesn't answer 200-with-empty-
@@ -480,6 +495,18 @@ class KnockWithCode(Resource):
                         "error": "You are banned from the course for this code",
                         "banned": banned_rooms,
                     },
+                    send_cors=True,
+                )
+                return
+            if refused_controls and not invited_rooms and not already_joined_rooms:
+                # The course managing the account does not allow this join
+                # (Protected courses): the same refusal the controls give
+                # everywhere, naming the control, so it reads neither as a
+                # server fault nor as a wrong code.
+                respond_with_json(
+                    request,
+                    403,
+                    refusal_body(refused_controls[0]),
                     send_cors=True,
                 )
                 return

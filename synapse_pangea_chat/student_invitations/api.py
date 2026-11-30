@@ -50,6 +50,7 @@ from twisted.mail.smtp import SMTPClientError, SMTPConnectError, SMTPDeliveryErr
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
+from synapse_pangea_chat.protected_refusal import refusal_body
 from synapse_pangea_chat.student_invitations.accounts import Accounts, email_key
 from synapse_pangea_chat.student_invitations.approvals import Approvals
 from synapse_pangea_chat.student_invitations.claim import (
@@ -733,6 +734,10 @@ async def guarded(name: str, call: Callable[[], Awaitable[Result]]) -> Result:
         return await call()
     except Exception as error:
         if isinstance(error, ClaimJoinFailed):
+            if error.control is not None:
+                # silent-ok: a Protected course refused the join, answered 403 naming the control
+                logger.info("%s: refused by the control %s", name, error.control)
+                return 403, refusal_body(error.control)
             logger.warning("%s: the account could not join the course", name)
         report_failure(name, error)
         return 500, INTERNAL

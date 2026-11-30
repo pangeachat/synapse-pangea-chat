@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, Mock, patch
 
-from synapse.api.errors import Codes
+from synapse.api.errors import Codes, SynapseError
 from synapse.module_api import NOT_SPAM
 
 from synapse_pangea_chat.config import PangeaChatConfig
@@ -22,6 +22,7 @@ from synapse_pangea_chat.discussion_room.discussion_room import (
     ChoreoUnavailable,
     DiscussionRoom,
     _Refused,
+    _Reservation,
     _Version,
     _version_id,
 )
@@ -829,6 +830,44 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
         self.room_state = {(ACTIVITY_ROLES_EVENT, ""): _roles(_student(1))}
         reservation = await self._reserve()
         self.assertEqual((reservation.room_id, reservation.own), (ROOM, True))
+
+    async def test_a_protected_course_refusal_answers_403_naming_the_control(self):
+        # A Protected course managing the student refuses the join: it would
+        # refuse every room, so no other room is tried and the seat goes.
+        reservation = _Reservation(ROOM, False, False, True, False)
+        refusal = SynapseError(
+            403,
+            "Not allowed to join this room",
+            Codes.FORBIDDEN,
+            additional_fields={"org.pangea.control": "in_course.other_courses"},
+        )
+        reserve = AsyncMock(return_value=reservation)
+        join = AsyncMock(side_effect=refusal)
+        release = AsyncMock()
+        with (
+            patch.object(self.resource, "_reserve", reserve),
+            patch.object(self.resource, "_join", join),
+            patch.object(self.resource, "_release", release),
+            patch.object(discussion_room, "capture_exception") as capture,
+        ):
+            with self.assertRaises(_Refused) as refused:
+                await self.resource._place(
+                    _student(1),
+                    COURSE,
+                    ACTIVITY,
+                    _discussion_plan(),
+                    _Version(SIGNATURE),
+                    None,
+                    BOT,
+                )
+        self.assertEqual(refused.exception.status, 403)
+        self.assertEqual(refused.exception.body["errcode"], "M_FORBIDDEN")
+        self.assertEqual(
+            refused.exception.body["org.pangea.control"], "in_course.other_courses"
+        )
+        join.assert_awaited_once()
+        release.assert_awaited_once()
+        capture.assert_not_called()
 
     async def test_an_own_room_without_its_bot_is_skipped(self):
         member = _member(_student(1), "join")

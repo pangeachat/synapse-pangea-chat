@@ -107,9 +107,18 @@ class FakeJoiner:
         self.main = main
         self.joins: List[Tuple[str, str]] = []
         self.refuse: Set[str] = set()
+        # user -> the Protected course control refusing their join.
+        self.controls: Dict[str, str] = {}
 
     async def force_join(self, room_id: str, user_id: str) -> Dict[str, Any]:
         self.joins.append((room_id, user_id))
+        if user_id in self.controls:
+            return {
+                "user_id": user_id,
+                "success": False,
+                "action": "failed",
+                "org.pangea.control": self.controls[user_id],
+            }
         if user_id in self.refuse:
             return {"user_id": user_id, "success": False, "action": "failed"}
         self.main.membership[(room_id, user_id)] = "join"
@@ -567,6 +576,22 @@ class TestClaimRules(_Base):
         self.assertIn("ClaimJoinFailed", str(sentry.mock_calls))
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
         self.assertIsNone(await self.h.store.managed_record(STUDENT, ROOM))
+
+    async def test_a_protected_course_refusing_the_join_answers_403_naming_it(self):
+        # The student's own Protected course has joining other courses off:
+        # the claim answers the refusal as the controls do, not a fault.
+        (inv,) = await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        self.h.joiner.controls[STUDENT] = "outside.other_courses"
+        with patch.object(report, "sentry_sdk") as sentry:
+            status, body = await guarded(
+                "open", lambda: self.h.open(STUDENT, inv["invitation_id"])
+            )
+        self.assertEqual(status, 403)
+        self.assertEqual(body["errcode"], "M_FORBIDDEN")
+        self.assertEqual(body["org.pangea.control"], "outside.other_courses")
+        sentry.capture_exception.assert_not_called()
+        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
 
 
 class TestOpen(_Base):

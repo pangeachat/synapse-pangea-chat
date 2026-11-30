@@ -1,7 +1,8 @@
 """The Protected course routes (pangeachat/.github#799), served as the
 student invitation routes are: ``course_management/set`` and ``/members``
 (course admin), ``/answer`` (the member asked), ``/mine`` (the caller's
-managing courses, effective controls and unseen graduations),
+managing courses, effective controls, unseen graduations and the courses
+asking them),
 ``/graduate`` (course admin, one or all), ``/graduation_seen`` (the student)
 and the Pangea team's, a Synapse server admin's: ``/manage_members``
 (manages without asking) and ``/move`` (moves a student's management to
@@ -229,6 +230,10 @@ class ProtectedCourseHandlers:
     async def mine(self, caller: str) -> Result:
         status = await self._controls.status(caller)
         status["graduations"] = await self._store.unseen_graduations(caller)
+        # The courses waiting on the caller's answer, so the app can ask.
+        status["asked"] = [
+            {"room_id": room_id} for room_id in await self._store.asked_courses(caller)
+        ]
         return 200, status
 
     async def graduate(self, caller: str, body: Any) -> Result:

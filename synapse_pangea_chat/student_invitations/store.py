@@ -776,6 +776,20 @@ class StudentInvitationStore:
 
         return await self.db.runInteraction("pangea_managed_account_graduates", select)
 
+    async def asked_courses(self, user_id: str) -> List[str]:
+        """The courses whose question the student has not answered yet."""
+        await self.ensure()
+
+        def select(txn: Any) -> List[str]:
+            txn.execute(
+                "SELECT course_room_id FROM pangea_managed_account"
+                " WHERE user_id = ? AND status = 'asked' ORDER BY course_room_id",
+                (user_id,),
+            )
+            return [room_id for (room_id,) in txn.fetchall()]
+
+        return await self.db.runInteraction("pangea_managed_account_asked", select)
+
     async def unseen_graduations(self, user_id: str) -> List[Dict[str, Any]]:
         await self.ensure()
 

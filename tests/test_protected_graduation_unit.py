@@ -263,7 +263,8 @@ class TestGraduationRoutes(_Managed):
         seen = await self.p.graduation_seen(STUDENT, {"room_id": ROOM})
         self.assertEqual(seen, (200, {}))
         self.assertEqual(
-            await self.p.mine(STUDENT), (200, {"user": STUDENT, "graduations": []})
+            await self.p.mine(STUDENT),
+            (200, {"user": STUDENT, "graduations": [], "asked": []}),
         )
         self.assertEqual(
             (await self.p.graduation_seen(OTHER, {"room_id": ROOM}))[0], 404

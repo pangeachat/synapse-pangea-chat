@@ -94,6 +94,7 @@ from synapse_pangea_chat.email_invite.course_missions import (
 )
 from synapse_pangea_chat.moderation.courses import is_course
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
+from synapse_pangea_chat.protected_refusal import control_of, refusal_body
 from synapse_pangea_chat.public_courses.get_public_courses import extract_plan_id
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 from synapse_pangea_chat.room_code.instructor_access import course_admins
@@ -176,6 +177,13 @@ class _Refused(Exception):
         self.body: Dict[str, Any] = {"error": error}
         if errcode:
             self.body["errcode"] = errcode
+
+    @classmethod
+    def by_control(cls, control: str) -> "_Refused":
+        """A Protected course managing the student refused the join."""
+        refused = cls(403, "")
+        refused.body = refusal_body(control)
+        return refused
 
 
 @dataclass(frozen=True)
@@ -593,6 +601,12 @@ class DiscussionRoom(Resource):
                 await self._release(key, reservation, user_id, bot_user_id)
                 raise
             except Exception as e:
+                control = control_of(e)
+                if control is not None:
+                    # A Protected course managing the student refuses this
+                    # join, and would refuse every room of the discussion.
+                    await self._release(key, reservation, user_id, bot_user_id)
+                    raise _Refused.by_control(control) from e
                 if reservation.own:
                     # Their own room, with their awards in it: never a second seat.
                     raise

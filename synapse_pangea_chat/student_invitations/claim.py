@@ -27,6 +27,7 @@ import logging
 import time
 from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 
+from synapse_pangea_chat.protected_refusal import CONTROL_FIELD
 from synapse_pangea_chat.student_invitations.accounts import Accounts
 from synapse_pangea_chat.student_invitations.events import SYSTEM
 from synapse_pangea_chat.student_invitations.report import report_failure
@@ -67,7 +68,13 @@ class CourseAdmins(Protocol):
 
 
 class ClaimJoinFailed(Exception):
-    """The account could not be joined to the course (banned, no inviter)."""
+    """The account could not be joined to the course (banned, no inviter),
+    or a Protected course managing it refused the join: ``control`` names
+    the refusing control then (protected_refusal)."""
+
+    def __init__(self, action: str, control: Optional[str] = None) -> None:
+        super().__init__(action)
+        self.control = control
 
 
 def now_ms() -> int:
@@ -151,7 +158,9 @@ class StudentClaims:
         )
         joined = await self._joiner.force_join(room_id, user_id)
         if not joined.get("success"):
-            raise ClaimJoinFailed(joined.get("action", "failed"))
+            raise ClaimJoinFailed(
+                joined.get("action", "failed"), control=joined.get(CONTROL_FIELD)
+            )
 
         # A course admin claiming an invitation in their own course is
         # joined but never managed by it (owner amendment 2026-10-09), and a

@@ -465,6 +465,84 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         plain = self.dm(o_token, bystander)
         self.assertEqual(plain.status_code, 200, plain.text)
 
+    async def test_a_refused_way_in_names_the_control(self) -> None:
+        """Every module route that joins or invites a managed student answers
+        the controls' refusal as a 403 naming the control, not a 500 or an
+        unknown code (pangeachat/.github#799)."""
+        await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
+        teacher, t_token = await self.new_user("teacher")
+        student, s_token = await self.new_user("student")
+        _, o_token = await self.new_user("other_teacher")
+        outsider, _ = await self.new_user("outsider")
+        early, e_token = await self.new_user("early")
+        _, ops_token = await self.new_user("ops", admin=True)
+
+        course = self.course(t_token)
+        self.set_controls(course, t_token, protected=True)
+        self.invite_and_join(course, t_token, student, s_token)
+        self.becomes(
+            lambda: [
+                c["room_id"]
+                for c in self.ok("GET", P + "course_management/mine", s_token)[
+                    "courses"
+                ]
+            ],
+            [course],
+            "the student managed",
+        )
+
+        # A class code of another course: joining other courses is off.
+        other = self.course(o_token)
+        code = f"k{uuid.uuid4().hex[:5]}7"
+        self.ok(
+            "PUT",
+            self.state(other, "m.room.join_rules"),
+            o_token,
+            body={"join_rule": "knock", "access_code": code},
+        )
+        resp = self.call("POST", P + "knock_with_code", s_token, {"access_code": code})
+        self.refused(resp, "outside.other_courses")
+        self.assertEqual(resp.json()["errcode"], "M_FORBIDDEN", resp.text)
+
+        # The team's room assignment names the control per student.
+        results = self.ok(
+            "POST",
+            P + "assign_room_membership",
+            ops_token,
+            body={"room_id": other, "user_ids": [student], "force_join": True},
+        )["results"]
+        self.assertFalse(results[0]["success"], results)
+        self.assertEqual(results[0].get(CONTROL), "outside.other_courses", results)
+
+        # A direct message with someone outside the course.
+        resp = self.call(
+            "POST",
+            P + "ensure_direct_message",
+            ops_token,
+            {"user_ids": [student, outsider]},
+        )
+        self.refused(resp, "outside.dms")
+
+        # A member already in a course made Protected is asked, and ``mine``
+        # lists the course until they answer.
+        asking = self.course(t_token)
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(asking)}", e_token, body={})
+        self.set_controls(asking, t_token, protected=True)
+        mine = self.ok("GET", P + "course_management/mine", e_token)
+        self.assertEqual(mine["asked"], [{"room_id": asking}])
+        self.assertEqual(
+            self.ok("GET", P + "course_management/mine", s_token)["asked"], []
+        )
+        self.ok(
+            "POST",
+            P + "course_management/answer",
+            e_token,
+            body={"room_id": asking, "accept": False},
+        )
+        self.assertEqual(
+            self.ok("GET", P + "course_management/mine", e_token)["asked"], []
+        )
+
     async def test_graduation_end_to_end(self) -> None:
         await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
         teacher, t_token = await self.new_user("teacher")
