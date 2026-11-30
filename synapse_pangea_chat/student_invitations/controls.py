@@ -43,6 +43,7 @@ from synapse_pangea_chat.protected_refusal import (
     CONTROL_FIELD,
     THEM,
     YOU,
+    requester,
 )
 from synapse_pangea_chat.room_code.get_inviter_user import get_inviter_user
 from synapse_pangea_chat.student_invitations.protected import (
@@ -169,6 +170,23 @@ def refused(control: Optional[str], by: str = YOU) -> Answer:
 
 def answer(refusal: Optional[Refusal]) -> Answer:
     return NOT_SPAM if refusal is None else refused(*refusal)
+
+
+def refused_for(control: Optional[str], party: str) -> Answer:
+    """A refusal by ``party``'s own controls: "you" unless ``acting_for``
+    names someone else as the requester."""
+    asked = requester()
+    return refused(control, YOU if asked in (None, party) else THEM)
+
+
+def by_requester(parties: Sequence[Optional[str]]) -> Tuple[List[str], str]:
+    """The parties with the requester's controls first, and the requester:
+    the one ``acting_for`` names, else the first party (the change's own
+    sender), so a refusal both sides give is "you"."""
+    asked = requester() or parties[0]
+    present = [p for p in parties if p is not None]
+    ordered = sorted(present, key=lambda p: p != asked)
+    return ordered, str(asked)
 
 
 class Controls:
@@ -368,13 +386,14 @@ class Controls:
         pair: Tuple[str, str],
         names: Sequence[str],
     ) -> Optional[Refusal]:
-        """``pair`` is (requester, other): the requester's controls first, so
-        a refusal both sides give is "you"."""
-        for user_id, other in (pair, pair[::-1]):
+        """``pair`` is (sender, other); the requester's controls first."""
+        ordered, asked = by_requester(pair)
+        for user_id in ordered:
+            other = pair[1] if user_id == pair[0] else pair[0]
             if user_id in managed:
                 refusal = await self._with(managed[user_id], other, names)
                 if refusal is not None:
-                    return refusal, YOU if user_id == pair[0] else THEM
+                    return refusal, YOU if user_id == asked else THEM
         return None
 
     async def _calls_in_course_room(
@@ -387,15 +406,17 @@ class Controls:
         of two, the other person's too, so a classmate cannot call a student
         whose calls are off. The course's admins and the always-reachable can
         always call and be called. A group call checks the sender alone."""
-        for user_id, other in (pair, pair[::-1]):
-            if user_id is None or user_id not in managed:
+        ordered, asked = by_requester(pair)
+        for user_id in ordered:
+            other = pair[1] if user_id == pair[0] else pair[0]
+            if user_id not in managed:
                 continue
             courses = managed[user_id]
             if other is not None and await self._always_reachable(courses, other):
                 continue
             refusal = call_in_room(courses, owners)
             if refusal is not None:
-                return refusal, YOU if user_id == pair[0] else THEM
+                return refusal, YOU if user_id == asked else THEM
         return None
 
     async def _asking(self, user_id: str) -> List[str]:
@@ -411,12 +432,13 @@ class Controls:
         parties: Sequence[str],
     ) -> Answer:
         """Each managed party's being in a course room; ``parties`` start
-        with the requester."""
-        for user_id in parties:
+        with the change's sender."""
+        ordered, asked = by_requester(parties)
+        for user_id in ordered:
             if user_id in managed:
                 refusal = in_room(managed[user_id], room_id, owners)
                 if refusal is not None:
-                    return refused(refusal, YOU if user_id == parties[0] else THEM)
+                    return refused(refusal, YOU if user_id == asked else THEM)
         return NOT_SPAM
 
     # --- spam-checker callbacks ---
@@ -472,7 +494,7 @@ class Controls:
         if owners:
             refusal = in_room(courses, room_id, owners) if courses else None
             if refusal is not None:
-                return refused(refusal)
+                return refused_for(refusal, sender)
             if call:
                 return answer(
                     await self._calls_in_course_room(managed, (sender, other), owners)
@@ -481,7 +503,9 @@ class Controls:
         if other is not None:
             names = (DMS, CALLS) if call else (DMS,)
             return answer(await self._both_ways(managed, (sender, other), names))
-        return refused(call_in_room(courses, ()) if call and courses else None)
+        return refused_for(
+            call_in_room(courses, ()) if call and courses else None, sender
+        )
 
     async def _join(self, user_id: str, room_id: str) -> Answer:
         other = await self._dm_other(room_id, user_id)
@@ -516,7 +540,7 @@ class Controls:
         owners = await self._owners(room_id)
         if owners:
             return await self._present(managed, room_id, owners, [inviter])
-        return refused(with_person(managed[inviter], DMS, ()))
+        return refused_for(with_person(managed[inviter], DMS, ()), inviter)
 
     async def _create(self, user_id: str, config: dict, invites: List[str]) -> Answer:
         """A space is a course; each invitation the room is made with is
@@ -530,13 +554,13 @@ class Controls:
         if user_id in managed and creation.get("type") == SPACE:
             refusal = outside(managed[user_id], OTHER_COURSES)
             if refusal is not None:
-                return refused(refusal)
+                return refused_for(refusal, user_id)
         for invitee in invites:
             pair_refusal = await self._both_ways(managed, (user_id, invitee), (DMS,))
             if pair_refusal is not None:
                 return answer(pair_refusal)
         if emails and user_id in managed:
-            return refused(with_person(managed[user_id], DMS, ()))
+            return refused_for(with_person(managed[user_id], DMS, ()), user_id)
         return NOT_SPAM
 
     # --- the app and Browse ---

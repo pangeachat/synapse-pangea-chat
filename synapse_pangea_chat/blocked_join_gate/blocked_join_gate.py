@@ -9,7 +9,7 @@ import logging
 from contextlib import contextmanager
 from typing import Any, Iterator, Literal, Mapping, Optional, Tuple, Union
 
-from synapse.api.errors import Codes, SynapseError
+from synapse.api.errors import Codes
 from synapse.events import EventBase
 from synapse.module_api import NOT_SPAM, ModuleApi
 from synapse.types import UserID, create_requester
@@ -24,7 +24,6 @@ from synapse_pangea_chat.blocked_join_gate.is_blocked_by_room_admin import (
     is_blocked_by_room_admin,
 )
 from synapse_pangea_chat.joined_via import module_write, named
-from synapse_pangea_chat.protected_refusal import mark_parties
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.blocked_join_gate")
 
@@ -71,26 +70,6 @@ async def set_membership(
     a membership the module restores on its own (internal API: re-check on
     every Synapse upgrade). The handler adds the profile to a join or invite
     itself."""
-    try:
-        await _write_membership(
-            api, sender, target, room_id, membership, content, ratelimit=ratelimit
-        )
-    except SynapseError as error:
-        # Whose control refused, for the endpoint's caller (protected_refusal).
-        mark_parties(error, sender, target)
-        raise
-
-
-async def _write_membership(
-    api: ModuleApi,
-    sender: str,
-    target: str,
-    room_id: str,
-    membership: str,
-    content: Optional[dict],
-    *,
-    ratelimit: bool,
-) -> None:
     if ratelimit:
         await api.update_room_membership(
             sender=sender,

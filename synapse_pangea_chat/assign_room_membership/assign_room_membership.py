@@ -31,7 +31,7 @@ from synapse_pangea_chat.joined_via import VIA_CLAIM
 from synapse_pangea_chat.protected_refusal import (
     CONTROL_BY_FIELD,
     CONTROL_FIELD,
-    THEM,
+    acting_for,
     control_by,
     control_of,
 )
@@ -144,15 +144,14 @@ class AssignRoomMembership(Resource):
 
             results = []
             for user_id in canonical_user_ids:
-                result = await self._assign_user(
-                    requester=requester,
-                    room_id=room_id,
-                    user_id=user_id,
-                    force_join=force_join,
-                )
-                if CONTROL_FIELD in result:
-                    # The caller is a server admin, never managed.
-                    result[CONTROL_BY_FIELD] = THEM
+                # Judged for the admin caller, a party to neither side.
+                with acting_for(requester_id):
+                    result = await self._assign_user(
+                        requester=requester,
+                        room_id=room_id,
+                        user_id=user_id,
+                        force_join=force_join,
+                    )
                 results.append(result)
 
             respond_with_json(
@@ -303,8 +302,9 @@ class AssignRoomMembership(Resource):
             control = control_of(e)
             if control is not None:
                 result[CONTROL_FIELD] = control
-                # For the student joined (the claim's own caller, or not).
-                result[CONTROL_BY_FIELD] = control_by(e, user_id)
+                # Said for whoever ``acting_for`` names: this endpoint's
+                # caller, or the claim's requester.
+                result[CONTROL_BY_FIELD] = control_by(e)
             return result
 
     async def _invite_user_as_admin(

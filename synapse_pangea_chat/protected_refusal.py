@@ -6,7 +6,9 @@ one as the 403 it is, never as a server fault or an unknown code."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import contextvars
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, Optional
 
 from synapse.api.errors import SynapseError
 
@@ -17,9 +19,9 @@ CONTROL_FIELD = "org.pangea.control"
 CONTROL_BY_FIELD = "org.pangea.control_by"
 YOU = "you"
 THEM = "them"
-# Set on a refusal the module's own membership write met: (sender, target),
-# so an endpoint can say whose control it was for its own caller.
-PARTIES_ATTR = "pangea_parties"
+_requester: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "pangea_protected_requester", default=None
+)
 
 
 def control_of(error: BaseException) -> Optional[str]:
@@ -30,33 +32,33 @@ def control_of(error: BaseException) -> Optional[str]:
     return control if isinstance(control, str) else None
 
 
-def control_by(error: BaseException, caller: str) -> str:
-    """Whose course the refusing control belongs to, for ``caller``. The
-    refusal says it for the membership change's sender; a write the module
-    made for someone records its (sender, target), so the target, the
-    caller of a code join, hears the other side, and a caller who is
-    neither, as a server admin, hears "them"."""
+@contextmanager
+def acting_for(requester: str) -> Iterator[None]:
+    """Membership changes made inside are judged for ``requester``: whose
+    control a refusal names (``control_by``) is said for them, though the
+    module sends the change as someone else, as a course admin inviting a
+    student for their class code. A requester who is no party, as a server
+    admin, hears "them" for every control."""
+    token = _requester.set(requester)
+    try:
+        yield
+    finally:
+        _requester.reset(token)
+
+
+def requester() -> Optional[str]:
+    """The requester ``acting_for`` set, or None outside one."""
+    return _requester.get()
+
+
+def control_by(error: BaseException) -> str:
+    """Whose control the refusal named, as the controls said it."""
     said = (
         error.error_dict(None).get(CONTROL_BY_FIELD)
         if isinstance(error, SynapseError)
         else None
     )
-    said = said if said in (YOU, THEM) else YOU
-    parties = getattr(error, PARTIES_ATTR, None)
-    if parties is None:
-        return said
-    sender, target = parties
-    if caller == sender:
-        return said
-    if caller == target:
-        return THEM if said == YOU else YOU
-    return THEM
-
-
-def mark_parties(error: BaseException, sender: str, target: str) -> None:
-    """Record on a refusal which membership change met it (``control_by``)."""
-    if control_of(error) is not None:
-        setattr(error, PARTIES_ATTR, (sender, target))
+    return said if said in (YOU, THEM) else YOU
 
 
 def refusal_body(control: str, by: str) -> Dict[str, Any]:

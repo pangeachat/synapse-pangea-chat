@@ -87,6 +87,7 @@ from synapse_pangea_chat.joined_via import (
     named,
 )
 from synapse_pangea_chat.protected_refusal import (
+    acting_for,
     control_by,
     control_of,
     refusal_body,
@@ -393,17 +394,20 @@ class KnockWithCode(Resource):
                         # redundant and at worst a failure that hid the room
                         # from every list. Return it in `rooms` so the
                         # client's own /join proceeds (issue #148).
-                        await invite_user_to_room(
-                            api=self._api,
-                            user_id=requester_id,
-                            room_id=match.room_id,
-                            # An admin code or a course claim makes an admin.
-                            via=(
-                                VIA_INSTRUCTOR
-                                if match.is_admin_code or claim is not None
-                                else VIA_CODE
-                            ),
-                        )
+                        # Judged for the code's user: whose control a
+                        # refusal names is said for them (protected_refusal).
+                        with acting_for(requester_id):
+                            await invite_user_to_room(
+                                api=self._api,
+                                user_id=requester_id,
+                                room_id=match.room_id,
+                                # An admin code or a course claim makes an admin.
+                                via=(
+                                    VIA_INSTRUCTOR
+                                    if match.is_admin_code or claim is not None
+                                    else VIA_CODE
+                                ),
+                            )
 
                     if claim is not None and membership != MEMBERSHIP_JOIN:
                         with module_write():
@@ -476,7 +480,7 @@ class KnockWithCode(Resource):
                             control,
                             match.room_id,
                         )
-                        refused_controls.append((control, control_by(e, requester_id)))
+                        refused_controls.append((control, control_by(e)))
                         continue
                     # A failed room must not block the others, but it must
                     # not vanish either: capture it, and count it so an

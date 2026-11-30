@@ -610,7 +610,7 @@ class DiscussionRoom(Resource):
                     # A Protected course managing the student refuses this
                     # join, and would refuse every room of the discussion.
                     await self._release(key, reservation, user_id, bot_user_id)
-                    raise _Refused.by_control(control, control_by(e, user_id)) from e
+                    raise _Refused.by_control(control, control_by(e)) from e
                 if reservation.own:
                     # Their own room, with their awards in it: never a second seat.
                     raise
