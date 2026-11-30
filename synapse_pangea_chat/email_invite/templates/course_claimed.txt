@@ -1,6 +1,6 @@
 Get ready for class
 
-Excellent! You've made an account and seen your Pangea Chat course from the learner perspective.
+Excellent! {{ course_title }} is now yours.
 
 Now, it's time to get ready for the first day of class! Open your course in the educator dashboard to:
 - Add students
