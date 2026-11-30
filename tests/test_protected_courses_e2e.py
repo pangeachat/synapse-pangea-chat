@@ -10,13 +10,14 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import psycopg2
 import requests
 
 from tests.base_e2e import BaseSynapseE2ETest
+from tests.mock_cms_server import MockCmsServer
 from tests.mock_moderation_server import MockModerationServer
 
 P = "/_synapse/client/pangea/v1/"
@@ -31,8 +32,7 @@ LIMITS = {
 }
 
 
-CONFIG = {
-    "protected_courses_enabled": True,
+CONFIG: Dict[str, Any] = {
     "room_preview_state_event_types": [],
     "protected_courses_always_reachable": [],
 }
@@ -40,7 +40,44 @@ CONTROL = "org.pangea.control"
 
 
 class ProtectedE2E(BaseSynapseE2ETest):
-    """The requests both classes make; no tests of its own."""
+    """The requests both classes make; no tests of its own. The CMS is a
+    mock, which answers whether a teacher is a verified educator."""
+
+    cms: MockCmsServer
+    cms_url: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.cms = MockCmsServer()
+        cls.cms_url = cls.cms.start()
+        cls.addClassCleanup(cls.cms.stop)
+
+    def config(self) -> Dict[str, Any]:
+        return {
+            **CONFIG,
+            "cms_base_url": self.cms_url,
+            "cms_service_api_key": "test-api-key",
+        }
+
+    async def teacher(self, name: str = "teacher") -> Tuple[str, str]:
+        """A verified educator: an address confirmed on the account, at which
+        the CMS has a verified contact."""
+        user_id, token = await self.new_user(name)
+        address = f"{self.localpart(name)}@school.test"
+        await self.confirm_address(user_id, address)
+        self.cms.verify_educator(address)
+        return user_id, token
+
+    async def confirm_address(self, user_id: str, address: str) -> None:
+        """Synapse confirms ``address`` on the account (the admin API)."""
+        _, admin = await self.new_user(f"admin_for_{user_id[1:6]}", admin=True)
+        self.ok(
+            "PUT",
+            f"/_synapse/admin/v2/users/{quote(user_id)}",
+            admin,
+            body={"threepids": [{"medium": "email", "address": address}]},
+        )
 
     def call(
         self,
@@ -148,8 +185,10 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         return {m["user_id"]: (m["status"], m["joined_via"]) for m in members}
 
     async def test_a_protected_course_end_to_end(self) -> None:
-        await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
-        teacher, t_token = await self.new_user("teacher")
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
         early, e_token = await self.new_user("early")
         coder, c_token = await self.new_user("coder")
         asker, a_token = await self.new_user("asker")
@@ -358,8 +397,10 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.fail(f"{user} never became {want} in {room}")
 
     async def test_the_controls_end_to_end(self) -> None:
-        await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
-        teacher, t_token = await self.new_user("teacher")
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
         student, s_token = await self.new_user("student")
         mate, m_token = await self.new_user("mate")
         outsider, o_token = await self.new_user("outsider")
@@ -469,8 +510,10 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         """Every module route that joins or invites a managed student answers
         the controls' refusal as a 403 naming the control, not a 500 or an
         unknown code (pangeachat/.github#799)."""
-        await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
-        teacher, t_token = await self.new_user("teacher")
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
         student, s_token = await self.new_user("student")
         _, o_token = await self.new_user("other_teacher")
         outsider, _ = await self.new_user("outsider")
@@ -543,13 +586,52 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             self.ok("GET", P + "course_management/mine", e_token)["asked"], []
         )
 
+    async def test_only_a_verified_educator_makes_a_course_protected(self) -> None:
+        """The CMS's verified-educator record, asked by the addresses Synapse
+        confirmed, is the gate; a CMS that cannot answer is a 503, not a no."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        unverified, u_token = await self.new_user("unverified")
+        course = self.course(u_token)
+        protect = {"room_id": course, "protected": True}
+
+        # No confirmed address, then one with no verified contact: refused.
+        for step in ("no address", "unverified address"):
+            if step == "unverified address":
+                await self.confirm_address(
+                    unverified, f"{self.localpart('unverified')}@school.test"
+                )
+            resp = self.call("POST", P + "course_management/set", u_token, protect)
+            self.assertEqual(resp.status_code, 403, (step, resp.text))
+            self.assertEqual(
+                resp.json()["errcode"], "ORG.PANGEA.NOT_VERIFIED_EDUCATOR", step
+            )
+
+        # The CMS failing: a distinct answer, and nothing changed.
+        self.cms.verify_educator(f"{self.localpart('unverified')}@school.test")
+        self.cms.set_verified_status(500)
+        try:
+            resp = self.call("POST", P + "course_management/set", u_token, protect)
+        finally:
+            self.cms.set_verified_status(200)
+        self.assertEqual(resp.status_code, 503, resp.text)
+        self.assertEqual(resp.json()["errcode"], "ORG.PANGEA.VERIFICATION_UNAVAILABLE")
+        flag = self.call("GET", self.state(course, "pangea.course_management"), u_token)
+        self.assertEqual(flag.status_code, 404, flag.text)
+
+        # Verified now: the course becomes Protected.
+        self.ok("POST", P + "course_management/set", u_token, body=protect)
+
     async def test_declining_management_removes_the_member(self) -> None:
         """Being in a Protected course means being managed: a member asked
         when the course became Protected who declines is removed (kicked,
         not banned) from the course and its chats, and a later join by code
         manages them like any joiner."""
-        await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
-        teacher, t_token = await self.new_user("teacher")
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
         member, m_token = await self.new_user("member")
         server = teacher.split(":", 1)[1]
         space = self.course(t_token)
@@ -613,9 +695,11 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         )
 
     async def test_graduation_end_to_end(self) -> None:
-        await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
-        teacher, t_token = await self.new_user("teacher")
-        other_teacher, ot_token = await self.new_user("otherteacher")
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        other_teacher, ot_token = await self.teacher("otherteacher")
         student, s_token = await self.new_user("student")
         mate, m_token = await self.new_user("mate")
         outsider, o_token = await self.new_user("outsider")
@@ -774,10 +858,10 @@ class TestProtectedModerationE2E(ProtectedE2E):
             "choreo_access_token": "syt_mock_service_token",
         }
         await self.homeserver(
-            module_config={**CONFIG, "moderation": moderation},
+            module_config={**self.config(), "moderation": moderation},
             synapse_config_overrides=LIMITS,
         )
-        teacher, t_token = await self.new_user("teacher")
+        teacher, t_token = await self.teacher()
         student, s_token = await self.new_user("student")
         mate, m_token = await self.new_user("mate")
         _, o_token = await self.new_user("outsider")

@@ -43,6 +43,9 @@ from synapse_pangea_chat.student_invitations.rooms import (
 )
 from synapse_pangea_chat.student_invitations.scheduled_send import ScheduledInvites
 from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
+from synapse_pangea_chat.student_invitations.verified_educators import (
+    VerifiedEducators,
+)
 
 __all__ = ["StudentInvitations", "register_student_invitations"]
 
@@ -98,7 +101,7 @@ def register_student_invitations(
         admins,
         accounts,
         claims.unmanaged,
-        config.protected_courses_enabled,
+        VerifiedEducators(api, config).is_verified,
         controls,
         Graduation(api, admins, controls),
     )

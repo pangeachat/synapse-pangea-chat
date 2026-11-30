@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 from unittest.mock import patch
 
 from synapse_pangea_chat.joined_via import JOINED_VIA, module_write
+from synapse_pangea_chat.student_invitations import protected_api
 from synapse_pangea_chat.student_invitations.controls import Controls
 from synapse_pangea_chat.student_invitations.protected import (
     COURSE_MANAGEMENT,
@@ -25,6 +26,9 @@ from synapse_pangea_chat.student_invitations.protected import (
 )
 from synapse_pangea_chat.student_invitations.protected_api import (
     ProtectedCourseHandlers,
+)
+from synapse_pangea_chat.student_invitations.verified_educators import (
+    VerificationUnavailable,
 )
 from tests.test_seat_invitations_unit import (
     INVITED,
@@ -581,14 +585,24 @@ class TestCourseManagementRoute(_Base):
         self.fake = FakeApi(self.h)
         self.controls = FakeControls()
 
-    def handlers(self, enabled: bool) -> ProtectedCourseHandlers:
+    def handlers(self, verified: Any) -> ProtectedCourseHandlers:
+        """``verified``: True or False for every caller, or an exception the
+        verified-educator check raises."""
+        self.asked_verified: List[str] = []
+
+        async def is_verified(user_id: str) -> bool:
+            self.asked_verified.append(user_id)
+            if isinstance(verified, BaseException):
+                raise verified
+            return bool(verified)
+
         return ProtectedCourseHandlers(
             self.fake,
             self.store,
             self.h.admins,
             self.h.accounts,
             self.h.claims.unmanaged,
-            enabled,
+            is_verified,
             cast(Controls, self.controls),
             cast(Any, None),
         )
@@ -603,18 +617,45 @@ class TestCourseManagementRoute(_Base):
         )
         self.assertEqual((status, self.controls.reconciled), (200, []))
 
-    async def test_dormant_nobody_can_make_a_course_protected(self):
+    async def test_only_a_verified_educator_makes_a_course_protected(self):
         status, body = await self.handlers(False).set(
             TEACHER, {"room_id": ROOM, "protected": True}
         )
         self.assertEqual(
             (status, body["errcode"]), (403, "ORG.PANGEA.NOT_VERIFIED_EDUCATOR")
         )
+        self.assertEqual(self.asked_verified, [TEACHER])
+        self.assertEqual((self.fake.sent, self.fake.unlisted), ([], []))
+        # A CMS that cannot answer is not a no: the teacher is told to retry,
+        # and nothing is written.
+        with patch.object(protected_api, "report_failure") as report:
+            status, body = await self.handlers(
+                VerificationUnavailable("CMS answered 500")
+            ).set(TEACHER, {"room_id": ROOM, "protected": True})
+        self.assertEqual(
+            (status, body["errcode"]), (503, "ORG.PANGEA.VERIFICATION_UNAVAILABLE")
+        )
+        report.assert_called_once()
         self.assertEqual((self.fake.sent, self.fake.unlisted), ([], []))
         status, _ = await self.handlers(True).set(
             STUDENT, {"room_id": ROOM, "protected": True}
         )
         self.assertEqual(status, 403)
+
+    async def test_a_protected_course_keeps_working_without_asking_again(self):
+        # Only turning a course Protected is gated: its controls change for
+        # an admin whatever the check would answer now.
+        self.assertEqual(
+            (
+                await self.handlers(True).set(
+                    TEACHER, {"room_id": ROOM, "protected": True}
+                )
+            )[0],
+            200,
+        )
+        h = self.handlers(VerificationUnavailable("down"))
+        status, _ = await h.set(TEACHER, {"room_id": ROOM, "outside": {"dms": True}})
+        self.assertEqual((status, self.asked_verified), (200, []))
 
     async def test_private_then_knock_then_the_flag_then_members_are_asked(self):
         h = self.handlers(True)

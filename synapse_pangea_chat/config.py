@@ -243,9 +243,10 @@ class PangeaChatConfig:
     blocked_join_gate_enabled: bool = True
 
     # --- protected courses (#799) ---
-    # Stands in for the verified-educator check (#793) until it exists: off,
-    # no course can be made Protected.
-    protected_courses_enabled: bool = False
+    # Only a verified educator makes a course Protected, asked of the CMS
+    # (student_invitations/verified_educators.py). The ``protected_courses_enabled``
+    # key that stood in for that check is retired: an old config naming it
+    # still boots, since unknown top-level keys are ignored.
     # Accounts a managed student can always message and call: Pangea's bot
     # and support.
     protected_courses_always_reachable: List[str] = attr.Factory(list)

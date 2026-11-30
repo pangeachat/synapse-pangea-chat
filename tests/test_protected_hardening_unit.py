@@ -441,7 +441,7 @@ class _RouteBase(_Base):
             self.h.admins,
             self.h.accounts,
             self.h.claims.unmanaged,
-            True,
+            verified_educator,
             cast(Controls, self.controls),
             cast(Any, self.graduation),
         )
@@ -635,7 +635,7 @@ class TestGraduationRetryRepairs(_Base):
             self.h.admins,
             self.h.accounts,
             self.h.claims.unmanaged,
-            True,
+            verified_educator,
             cast(Controls, FakeControls()),
             graduation,
         )
@@ -773,3 +773,8 @@ class TestGraduationWriteIsConditional(_Base):
         assert record is not None
         self.assertEqual((record["status"], record["graduated_by"]), ("moved", None))
         self.assertNotIn("graduated", [row[2] for row in await self.ledger()])
+
+
+async def verified_educator(user_id: str) -> bool:
+    """Every caller is a verified educator (the check is tested on its own)."""
+    return True

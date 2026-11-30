@@ -38,11 +38,15 @@ from synapse_pangea_chat.student_invitations.protected import (
     management,
     protected_since,
 )
+from synapse_pangea_chat.student_invitations.report import report_failure
 from synapse_pangea_chat.student_invitations.store import (
     ASKED,
     DECLINED,
     MANAGED,
     StudentInvitationStore,
+)
+from synapse_pangea_chat.student_invitations.verified_educators import (
+    VerificationUnavailable,
 )
 
 MAX_MEMBERS = 500
@@ -55,14 +59,15 @@ NOT_VERIFIED = (
         "errcode": "ORG.PANGEA.NOT_VERIFIED_EDUCATOR",
     },
 )
-
-
-async def is_verified_educator(user_id: str, enabled: bool) -> bool:
-    """Whether ``user_id`` may make a course Protected: a verified educator
-    (pangeachat/.github#793). That record does not exist yet, so until it
-    does, the ``protected_courses_enabled`` config flag, off by default,
-    stands in for it, and no course can be made Protected."""
-    return enabled
+# The verified-educator record could not be read: not a no, so the teacher
+# is told to try again rather than that they are not verified.
+VERIFICATION_UNAVAILABLE = (
+    503,
+    {
+        "error": "Could not check educator verification, try again",
+        "errcode": "ORG.PANGEA.VERIFICATION_UNAVAILABLE",
+    },
+)
 
 
 def _wanted(current: dict, body: dict) -> Optional[dict]:
@@ -91,7 +96,7 @@ class ProtectedCourseHandlers:
         admins: CourseAdmins,
         accounts: Accounts,
         unmanaged: Callable[[str, str], Awaitable[bool]],
-        enabled: bool,
+        verified: Callable[[str], Awaitable[bool]],
         controls: Controls,
         graduation: Graduation,
     ) -> None:
@@ -101,7 +106,8 @@ class ProtectedCourseHandlers:
         self._admins = admins
         self._accounts = accounts
         self._unmanaged = unmanaged
-        self._enabled = enabled
+        # Whether an account is a verified educator (verified_educators.py).
+        self._verified = verified
         self._controls = controls
         self._graduation = graduation
         self._locks = Linearizer("pangea_course_management", clock=api._hs.get_clock())
@@ -133,8 +139,14 @@ class ProtectedCourseHandlers:
         if current["protected"] and not wanted["protected"]:
             return _conflict("ORG.PANGEA.PROTECTED_STAYS", "A course stays Protected")
         turning_on = wanted["protected"] and not current["protected"]
-        if turning_on and not await is_verified_educator(caller, self._enabled):
-            return NOT_VERIFIED
+        if turning_on:
+            try:
+                verified = await self._verified(caller)
+            except VerificationUnavailable as error:
+                report_failure("verified educator check", error, room=room_id)
+                return VERIFICATION_UNAVAILABLE
+            if not verified:
+                return NOT_VERIFIED
         if wanted["protected"]:
             await self._api.public_room_list_manager.remove_room_from_public_room_list(
                 room_id

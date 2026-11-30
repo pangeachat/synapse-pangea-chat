@@ -228,7 +228,7 @@ class TestGraduationRoutes(_Managed):
             self.h.admins,
             self.h.accounts,
             self.h.claims.unmanaged,
-            True,
+            verified_educator,
             cast(Controls, self.controls),
             cast(Any, self.graduation),
         )
@@ -286,3 +286,8 @@ class TestGraduationRoutes(_Managed):
             self.h.admins.protected = protected
             self.assertEqual((await self.p.move(OPS, back))[0], 409)
         self.assertEqual(await self.store.managing_courses([OTHER]), {OTHER: [ROOM]})
+
+
+async def verified_educator(user_id: str) -> bool:
+    """Every caller is a verified educator (the check is tested on its own)."""
+    return True
