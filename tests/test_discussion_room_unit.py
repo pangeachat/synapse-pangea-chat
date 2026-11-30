@@ -833,8 +833,10 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_protected_course_refusal_answers_403_naming_the_control(self):
         # A Protected course managing the student refuses the join: it would
-        # refuse every room, so no other room is tried and the seat goes.
+        # refuse every room, so no other room is tried and the seat this
+        # request wrote is written out of the room's roles.
         reservation = _Reservation(ROOM, False, False, True, False)
+        self.room_state = {(ACTIVITY_ROLES_EVENT, ""): _roles(_student(1), _student(2))}
         refusal = SynapseError(
             403,
             "Not allowed to join this room",
@@ -843,11 +845,9 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
         )
         reserve = AsyncMock(return_value=reservation)
         join = AsyncMock(side_effect=refusal)
-        release = AsyncMock()
         with (
             patch.object(self.resource, "_reserve", reserve),
             patch.object(self.resource, "_join", join),
-            patch.object(self.resource, "_release", release),
             patch.object(discussion_room, "capture_exception") as capture,
         ):
             with self.assertRaises(_Refused) as refused:
@@ -866,7 +866,11 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
             refused.exception.body["org.pangea.control"], "in_course.other_courses"
         )
         join.assert_awaited_once()
-        release.assert_awaited_once()
+        # The roles written back hold the other student's seat, not theirs.
+        self.resource._send_roles.assert_awaited_once()
+        room_id, content, _ = self.resource._send_roles.await_args.args
+        self.assertEqual(room_id, ROOM)
+        self.assertEqual(seat_holders(content), {_student(2)})
         capture.assert_not_called()
 
     async def test_an_own_room_without_its_bot_is_skipped(self):

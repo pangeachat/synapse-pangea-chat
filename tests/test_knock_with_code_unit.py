@@ -244,6 +244,41 @@ class TestKnockWithCodeResponses(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["org.pangea.control"], "outside.other_courses")
         capture.assert_not_called()
 
+    async def test_a_genuine_failure_beside_a_refusal_is_still_a_server_error(
+        self,
+    ) -> None:
+        # One room refused by the Protected controls, the other failing for a
+        # real fault: the fault must surface (knock-with-code: "When every
+        # course fails, the answer is a server error").
+        matches = [
+            RoomCodeMatch(room_id=ROOM_1, is_admin_code=False),
+            RoomCodeMatch(room_id=ROOM_2, is_admin_code=False),
+        ]
+        refusal = SynapseError(
+            403,
+            "Invites have been disabled on this server",
+            Codes.FORBIDDEN,
+            additional_fields={"org.pangea.control": "outside.other_courses"},
+        )
+
+        async def invite(api, user_id, room_id, via=None):
+            raise refusal if room_id == ROOM_1 else RuntimeError("boom")
+
+        for order in (matches, matches[::-1]):
+            self.respond.reset_mock()
+            with (
+                patch(
+                    f"{LOOKUP}.get_rooms_with_access_code",
+                    AsyncMock(return_value=order),
+                ),
+                patch(f"{MODULE}.invite_user_to_room", AsyncMock(side_effect=invite)),
+            ):
+                await _handler()._async_render_POST(MagicMock())
+            status, body = self._response()
+            self.assertEqual(status, 500, order)
+            self.assertEqual(body["errcode"], "ORG.PANGEA.INVITE_FAILED")
+            self.assertEqual(body["failed"], [ROOM_2])
+
     async def test_a_refusal_with_no_control_is_still_a_failed_room(self) -> None:
         matches = [RoomCodeMatch(room_id=ROOM_1, is_admin_code=False)]
         refusal = SynapseError(403, "Forbidden", Codes.FORBIDDEN)

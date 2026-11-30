@@ -498,18 +498,6 @@ class KnockWithCode(Resource):
                     send_cors=True,
                 )
                 return
-            if refused_controls and not invited_rooms and not already_joined_rooms:
-                # The course managing the account does not allow this join
-                # (Protected courses): the same refusal the controls give
-                # everywhere, naming the control, so it reads neither as a
-                # server fault nor as a wrong code.
-                respond_with_json(
-                    request,
-                    403,
-                    refusal_body(refused_controls[0]),
-                    send_cors=True,
-                )
-                return
             if failed_rooms and not invited_rooms and not already_joined_rooms:
                 # The code was valid but every invite failed — a server-side
                 # problem (no eligible inviter, rate limiting, ...), not a
@@ -522,6 +510,20 @@ class KnockWithCode(Resource):
                         "error": "Failed to invite to any room matching the code",
                         "failed": failed_rooms,
                     },
+                    send_cors=True,
+                )
+                return
+            if refused_controls and not invited_rooms and not already_joined_rooms:
+                # After the failures: a genuine fault in another room is a
+                # server error, not hidden behind the refusal.
+                # The course managing the account does not allow this join
+                # (Protected courses): the same refusal the controls give
+                # everywhere, naming the control, so it reads neither as a
+                # server fault nor as a wrong code.
+                respond_with_json(
+                    request,
+                    403,
+                    refusal_body(refused_controls[0]),
                     send_cors=True,
                 )
                 return
