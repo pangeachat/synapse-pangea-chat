@@ -391,7 +391,7 @@ class CourseClaimMailer:
         }
         await self._send(
             email_address=email_address,
-            subject=f"{_subject_title(course_title)} is ready",
+            subject="Get ready for class",
             app_name=self._app_name,
             html=self._claimed_html.render(**template_vars),
             text=self._claimed_text.render(**template_vars),
