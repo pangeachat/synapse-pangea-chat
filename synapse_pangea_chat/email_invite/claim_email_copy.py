@@ -27,14 +27,20 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
 
 import attr
+from synapse.logging.context import make_deferred_yieldable, run_in_background
 from synapse.module_api import ModuleApi
+from synapse.util.async_helpers import timeout_deferred
 
 from synapse_pangea_chat.cms_http import cms_request, service_headers
 from synapse_pangea_chat.config import PangeaChatConfig
 
 COPY_KEY = "course_invite/class_link"
+#: One deadline for the whole read, the request and its body together.
 TIMEOUT_SECONDS = 10
-MAX_BYTES = 512_000
+MAX_BYTES = 256_000
+#: The most this email's copy may hold. The copy is laid out on the reactor, so
+#: its size is bounded before anything scans it.
+MAX_PART_CHARS = {"subject": 200, "html": 64_000, "text": 32_000}
 
 COURSE_TITLE = "course_title"
 CTA_URL = "cta_url"
@@ -43,9 +49,9 @@ CTA2_URL = "cta2_url"
 KNOWN_PLACEHOLDERS = frozenset({COURSE_TITLE, CTA_URL, CTA2_URL})
 _PLACEHOLDER = re.compile(r"\{([A-Za-z0-9_]+)\}")
 #: A call to action as the copy library writes it: one link in a ``cta-block``.
-_CTA_BLOCK = re.compile(
-    r'<div class="cta-block">\s*<a href="([^"]*)"[^>]*>(.*?)</a>\s*</div>', re.S
-)
+_CTA_OPEN = '<div class="cta-block">'
+_CTA_CLOSE = "</div>"
+_CTA_LINK = re.compile(r'\s*<a href="([^"]*)"[^>]*>([^<]*(?:<(?!/a>)[^<]*)*)</a>\s*')
 
 
 class ClaimCopyUnusable(Exception):
@@ -83,14 +89,26 @@ def fill(template: str, values: Dict[str, str], *, escape: bool) -> str:
 
 def html_parts(html: str) -> List[Dict[str, str]]:
     """The copy's HTML, already filled, as the pieces the brand layout renders:
-    passages of the copy's own HTML, and each call to action as a button."""
+    passages of the copy's own HTML, and each call to action as a button. One
+    pass over the text; a block that is not one link is left as the copy's HTML."""
     parts: List[Dict[str, str]] = []
     position = 0
-    for match in _CTA_BLOCK.finditer(html):
-        if match.start() > position:
-            parts.append({"html": html[position : match.start()]})
-        parts.append({"url": match.group(1), "label": match.group(2).strip()})
-        position = match.end()
+    while True:
+        start = html.find(_CTA_OPEN, position)
+        end = html.find(_CTA_CLOSE, start) if start != -1 else -1
+        if end == -1:
+            break
+        link = _CTA_LINK.fullmatch(html, start + len(_CTA_OPEN), end)
+        if link is None:
+            # Not a lone link: keep it as written and look on from its end.
+            end += len(_CTA_CLOSE)
+            parts.append({"html": html[position:end]})
+            position = end
+            continue
+        if start > position:
+            parts.append({"html": html[position:start]})
+        parts.append({"url": link.group(1), "label": link.group(2).strip()})
+        position = end + len(_CTA_CLOSE)
     if position < len(html):
         parts.append({"html": html[position:]})
     return parts
@@ -105,6 +123,12 @@ def usable(email: Any) -> ClaimCopy:
         part = email.get(name)
         if not isinstance(part, str) or not part.strip():
             raise ClaimCopyUnusable("incomplete_email_copy")
+        if len(part) > MAX_PART_CHARS[name]:
+            raise ClaimCopyUnusable("copy_too_long")
+        if "{{" in part or "}}" in part:
+            # The slot form of a caller-rendered email, not the copy library's:
+            # filling it would leave a brace around every link.
+            raise ClaimCopyUnusable("double_braces")
         parts[name] = part
     for name in ("html", "text"):
         if CTA_URL not in placeholders(parts[name]):
@@ -122,7 +146,7 @@ def usable(email: Any) -> ClaimCopy:
 class ClaimEmailCopy:
     def __init__(self, api: ModuleApi, config: PangeaChatConfig) -> None:
         self._http = api.http_client
-        self._reactor = api._hs.get_reactor()
+        self._clock = api._hs.get_clock()
         self._configured = bool(config.cms_base_url and config.cms_service_api_key)
         query = urlencode(
             {
@@ -144,14 +168,21 @@ class ClaimEmailCopy:
             # silent-ok: no CMS is configured, so there is no copy to read
             return None
         try:
-            code, raw = await cms_request(
-                self._http,
-                "GET",
-                self._url,
-                self._headers,
-                max_bytes=MAX_BYTES,
-                timeout_seconds=TIMEOUT_SECONDS,
-                reactor=self._reactor,
+            # One deadline over the request and its body: ``cms_request`` alone bounds
+            # only the body, behind the HTTP client's own longer wait for the headers.
+            code, raw = await make_deferred_yieldable(
+                timeout_deferred(
+                    deferred=run_in_background(
+                        cms_request,
+                        self._http,
+                        "GET",
+                        self._url,
+                        self._headers,
+                        max_bytes=MAX_BYTES,
+                    ),
+                    timeout=TIMEOUT_SECONDS,
+                    clock=self._clock,
+                )
             )
         except Exception as error:  # noqa: BLE001
             raise ClaimCopyUnusable(

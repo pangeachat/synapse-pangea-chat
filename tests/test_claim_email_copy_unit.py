@@ -49,7 +49,15 @@ class TestRead(unittest.IsolatedAsyncioTestCase):
             side_effect=answer if isinstance(answer, Exception) else None,
             return_value=answer,
         )
-        with patch.object(claim_email_copy, "cms_request", request):
+        self.deadlines: list[float] = []
+
+        def no_wait(*, deferred: Any, timeout: float, clock: Any) -> Any:
+            self.deadlines.append(timeout)
+            return deferred
+
+        with patch.object(claim_email_copy, "cms_request", request), patch.object(
+            claim_email_copy, "timeout_deferred", side_effect=no_wait
+        ):
             self.request = request
             return await _reader(**config).read()
 
@@ -67,8 +75,9 @@ class TestRead(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(query["where[key][equals]"], ["course_invite/class_link"])
         # A document that only has a draft is never the email.
         self.assertEqual(query["where[_status][equals]"], ["published"])
-        self.assertEqual(kwargs["timeout_seconds"], TIMEOUT_SECONDS)
-        self.assertIsNotNone(kwargs["reactor"])
+        # One deadline over the request and its body, not the body alone.
+        self.assertEqual(self.deadlines, [TIMEOUT_SECONDS])
+        self.assertNotIn("timeout_seconds", kwargs)
 
     def test_the_read_is_bounded_well_inside_the_notices_lease(self) -> None:
         self.assertLess(TIMEOUT_SECONDS * 1000 * 10, NOTICE_LEASE_MS)
@@ -108,6 +117,11 @@ class TestUsable(unittest.TestCase):
             ({"text": "{course_title}"}, "no_dashboard_link"),
             ({"html": EMAIL["html"] + "{first_name}"}, "unknown_placeholder"),
             ({"subject": "{cta_url}"}, "link_in_subject"),
+            # A caller-rendered email's slot form would leave braces round the link.
+            ({"html": '<a href="{{cta_url}}">x</a>'}, "double_braces"),
+            ({"text": "Open: {cta_url} }}"}, "double_braces"),
+            ({"html": EMAIL["html"] + "x" * 64_000}, "copy_too_long"),
+            ({"subject": "s" * 201}, "copy_too_long"),
         )
         for change, reason in cases:
             with self.subTest(change=change), self.assertRaises(
@@ -125,8 +139,8 @@ class TestFill(unittest.TestCase):
     def test_values_are_literal_and_escaped_only_for_html(self) -> None:
         values = {"course_title": "A <b> & {cta_url}", "cta_url": "https://x/?a=1&b=2"}
         self.assertEqual(
-            fill("{course_title} {cta_url} {other} {{x}}", values, escape=False),
-            "A <b> & {cta_url} https://x/?a=1&b=2 {other} {{x}}",
+            fill("{course_title} {cta_url} {other}", values, escape=False),
+            "A <b> & {cta_url} https://x/?a=1&b=2 {other}",
         )
         self.assertEqual(
             fill('<a href="{cta_url}">{course_title}</a>', values, escape=True),
@@ -144,6 +158,34 @@ class TestFill(unittest.TestCase):
             ],
         )
         self.assertEqual(html_parts("<p>only</p>"), [{"html": "<p>only</p>"}])
+
+    def test_a_block_that_is_not_one_link_stays_the_copys_own_html(self) -> None:
+        block = '<div class="cta-block"><p>no link</p></div>'
+        button = '<div class="cta-block"><a href="u">Go</a></div>'
+        self.assertEqual(
+            html_parts(block + button + '<div class="cta-block"><a href="x">open'),
+            [
+                {"html": block},
+                {"url": "u", "label": "Go"},
+                {"html": '<div class="cta-block"><a href="x">open'},
+            ],
+        )
+
+    def test_malformed_copy_at_its_size_limit_is_laid_out_quickly(self) -> None:
+        """The layout runs on the reactor, so its cost must not grow with the
+        square of the copy: unclosed blocks at the size limit stay cheap."""
+        import time
+
+        limit = claim_email_copy.MAX_PART_CHARS["html"]
+        for unit in (
+            '<div class="cta-block"><a href="x">',
+            '<div class="cta-block"><a href="x">y<b></div>',
+            '<div class="cta-block">',
+        ):
+            html = unit * (limit // len(unit))
+            started = time.perf_counter()
+            html_parts(html)
+            self.assertLess(time.perf_counter() - started, 0.5, unit)
 
 
 if __name__ == "__main__":
