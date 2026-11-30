@@ -172,7 +172,7 @@ class TestCourseClaimE2E(BaseSynapseE2ETest):
 
         # The module's own share kit (#936): the course on the dashboard, signed,
         # and no class link, code or QR code.
-        claimed = self.sink.wait_for(self.requested, "Spanish 1 is ready")
+        claimed = self.sink.wait_for(self.requested, "Get ready for class")
         self.assertIsNotNone(claimed)
         assert claimed is not None
         claimed_text = body_text(claimed)

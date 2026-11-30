@@ -119,10 +119,12 @@ class TestClaimEmailTemplates(unittest.TestCase):
                     dashboard_url="https://hs.example/n?t=dash",
                     support_url="https://hs.example/n?t=help",
                 )
-                self.assertIn("Spanish 1 is ready", out)
+                self.assertIn("Get ready for class", out)
+                self.assertIn("seen your Pangea Chat course from the learner perspective", out)
                 self.assertIn("Add students", out)
-                self.assertIn("Review Pangea Chat Safety features", out)
-                self.assertIn("Buy student seats to Pangea Pro", out)
+                self.assertIn("(Optional) Review the Pangea Chat safety features", out)
+                self.assertIn("(Optional) Tweak your curriculum", out)
+                self.assertIn("(Optional) Buy student seats to Pangea Pro", out)
                 self.assertIn("https://hs.example/n?t=dash", out)
                 self.assertIn("https://hs.example/n?t=help", out)
                 self.assertNotIn("cid:", out)
@@ -372,7 +374,7 @@ class TestShareKitQrCode(unittest.IsolatedAsyncioTestCase):
             cta_url="https://hs.example/n?t=dash",
             cta2_url="https://hs.example/n?t=help",
         )
-        self.assertEqual(message["Subject"], "Spanish 1 is ready")
+        self.assertEqual(message["Subject"], "Get ready for class")
         types = [part.get_content_type() for part in message.walk()]
         self.assertNotIn("image/png", types)
         html = message.get_payload()[1].get_payload(decode=True).decode()
