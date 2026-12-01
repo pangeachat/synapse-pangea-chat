@@ -221,16 +221,31 @@ def token_destination(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"k": "app"}
 
 
-def dashboard_url(admin_dash_base_url: str, course_room_id: Optional[str]) -> str:
+def dashboard_url(
+    admin_dash_base_url: str,
+    course_room_id: Optional[str],
+    server_name: Optional[str] = None,
+) -> str:
     """The teacher dashboard: a course's overview, else the course list (from which a
-    single-course teacher is taken into their course). The room id is one path segment
-    with its dots escaped as ``%2E``, the dashboard's own form (admin-dash
-    ``src/lib/route-id.ts``): an unescaped dot makes its static export reload the page.
+    single-course teacher is taken into their course). The dashboard's own link form
+    (admin-dash ``src/lib/route-id.ts``): a room on this homeserver (``server_name``)
+    is linked by its local id alone, ``/courses/<local>/``, and the dashboard adds
+    ``!`` and ``:<server name>`` back; any other room id is the full id. Either way it
+    is one path segment with its dots escaped as ``%2E``: an unescaped dot makes the
+    dashboard's static export reload the page.
+
+    The short form needs a dashboard that reads it: deploy this only where that
+    dashboard is already live, since an older one reads the bare local id as the id.
     """
     base = admin_dash_base_url.rstrip("/")
     if not course_room_id:
         return f"{base}/courses"
-    return f"{base}/courses/{quote(course_room_id, safe='').replace('.', '%2E')}/"
+    segment = course_room_id
+    if server_name and course_room_id.startswith("!"):
+        local, sep, server = course_room_id[1:].partition(":")
+        if local and sep and server == server_name:
+            segment = local
+    return f"{base}/courses/{quote(segment, safe='').replace('.', '%2E')}/"
 
 
 def destination_url(
@@ -238,6 +253,7 @@ def destination_url(
     destination: Dict[str, Any],
     external_link_hosts: Iterable[str],
     admin_dash_base_url: Optional[str] = None,
+    server_name: Optional[str] = None,
 ) -> str:
     """The URL a click on a destination lands on. The workspace URL grammar is
     the client's (routing.instructions.md): ``app`` is the World map root;
@@ -245,7 +261,8 @@ def destination_url(
     ``?roomid=`` when a session exists); ``?c=`` is the course context and
     ``left=course`` opens its card; ``?right=`` opens a settings page;
     ``workspace`` is the app base plus the signed path. ``dashboard`` opens the
-    educator dashboard's course page, or its course list without a course.
+    educator dashboard's course page (by local id alone for a course on
+    ``server_name``), or its course list without a course.
     ``external`` is re-checked against the allowed hosts here, at the click.
     Anything that does not resolve lands on the World map."""
     base = app_base_url.rstrip("/")
@@ -253,7 +270,9 @@ def destination_url(
     if kind == "dashboard" and admin_dash_base_url:
         course = destination.get("c")
         return dashboard_url(
-            admin_dash_base_url, course if isinstance(course, str) else None
+            admin_dash_base_url,
+            course if isinstance(course, str) else None,
+            server_name,
         )
     if kind == "activity":
         return app_url(
