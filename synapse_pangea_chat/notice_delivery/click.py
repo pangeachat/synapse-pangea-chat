@@ -103,6 +103,7 @@ class NoticeClick(Resource):
                 token_destination(payload),
                 self._config.notice_external_link_hosts,
                 self._config.admin_dash_base_url,
+                self._api.server_name,
             )
             if not self._open_limiter.is_rate_limited(str(token)):
                 await self.record_open(payload)
