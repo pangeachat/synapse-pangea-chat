@@ -4,6 +4,7 @@ import re
 from typing import Any, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
+from synapse.api.constants import EventTypes
 from synapse.events import EventBase
 from synapse.module_api import ModuleApi
 
@@ -96,7 +97,9 @@ from synapse_pangea_chat.room_preview import (
     PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE,
     PANGEA_ACTIVITY_ROLE_STATE_EVENT_TYPE,
     PANGEA_COURSE_MANAGEMENT_STATE_EVENT_TYPE,
+    PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE,
     PANGEA_COURSE_PLAN_STATE_EVENT_TYPE,
+    PANGEA_TEACHER_MODE_STATE_EVENT_TYPE,
     RoomPreview,
     invalidate_room_cache,
 )
@@ -851,7 +854,12 @@ class PangeaChat:
         if not event.is_state():
             return
 
-        if event.type not in self._config.set_room_preview_state_event_types:
+        # The power levels decide whether a course's Can-Do list is previewed
+        # (room_preview/get_room_preview.py), returned or not.
+        if (
+            event.type not in self._config.set_room_preview_state_event_types
+            and event.type != EventTypes.PowerLevels
+        ):
             return
 
         room_id = event.room_id
@@ -940,6 +948,8 @@ class PangeaChat:
             PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE,
             PANGEA_ACTIVITY_ROLE_STATE_EVENT_TYPE,
             PANGEA_COURSE_MANAGEMENT_STATE_EVENT_TYPE,
+            PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE,
+            PANGEA_TEACHER_MODE_STATE_EVENT_TYPE,
         ]
         all_event_types = list(set(room_preview_state_event_types + pangea_types))
 
