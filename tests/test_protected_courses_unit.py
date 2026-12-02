@@ -904,3 +904,58 @@ class TestLedgerMigrationOnSqlite(unittest.TestCase):
                 for r in db.execute("PRAGMA index_list(pangea_managed_account_event)")
             ],
         )
+
+
+class TestCourseLevelRowRule(unittest.TestCase):
+    """A control change has no student and no join method; every other row has
+    both. A row with only one of them is refused before any write."""
+
+    def test_only_a_control_change_is_course_level_and_never_half_so(self) -> None:
+        from synapse_pangea_chat.student_invitations.managed_events import (
+            record_managed_event,
+        )
+
+        class Txn:
+            def __init__(self) -> None:
+                self.writes = 0
+
+            def execute(self, sql: str, args: Any = ()) -> None:
+                self.writes += 1
+
+        refused = [
+            ("left", None, "code"),
+            ("left", "@s:x", None),
+            ("left", None, None),
+            ("control_changed", "@s:x", "code"),
+            ("control_changed", None, "code"),
+            ("control_changed", "@s:x", None),
+        ]
+        for action, user_id, via in refused:
+            txn = Txn()
+            with self.subTest(action=action, user_id=user_id, via=via):
+                with self.assertRaises(ValueError):
+                    record_managed_event(
+                        txn,
+                        room_id=ROOM,
+                        user_id=user_id,
+                        actor=TEACHER,
+                        action=action,
+                        via=via,
+                        now_ms=1,
+                    )
+                self.assertEqual(txn.writes, 0)
+        for action, user_id, via in [
+            ("left", "@s:x", "code"),
+            ("control_changed", None, None),
+        ]:
+            txn = Txn()
+            record_managed_event(
+                txn,
+                room_id=ROOM,
+                user_id=user_id,
+                actor=TEACHER,
+                action=action,
+                via=via,
+                now_ms=1,
+            )
+            self.assertEqual(txn.writes, 1)

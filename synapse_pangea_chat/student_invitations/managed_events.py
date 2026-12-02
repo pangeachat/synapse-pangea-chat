@@ -107,8 +107,12 @@ def record_managed_event(
     both."""
     if action not in MANAGED_ACTIONS:
         raise ValueError("unknown managed-account event action")
-    if (action == CONTROL_CHANGED) != (user_id is None and via is None):
-        raise ValueError("only a control change is a course-level row")
+    course_level = action == CONTROL_CHANGED
+    if (user_id is None) != course_level or (via is None) != course_level:
+        raise ValueError(
+            "a control change has no student and no join method; every other"
+            " row has both"
+        )
     if via is not None and via not in VIAS:
         raise ValueError("unknown managed-account join method")
     event_id = new_event_id()
