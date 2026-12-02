@@ -31,8 +31,10 @@ from synapse_pangea_chat.student_invitations.graduation import Graduation
 from synapse_pangea_chat.student_invitations.protected import (
     CONTROLS,
     COURSE_MANAGEMENT,
+    COURSE_SETTINGS,
     DEFAULTS,
     KNOCK,
+    REQUIRE_ANALYTICS,
     how_joined,
     management,
     protected_since,
@@ -128,7 +130,12 @@ class ProtectedCourseHandlers:
 
     async def _set(self, room_id: str, caller: str, body: Any) -> Result:
         state = await self._api.get_room_state(
-            room_id, [(COURSE_MANAGEMENT, ""), ("m.room.join_rules", "")]
+            room_id,
+            [
+                (COURSE_MANAGEMENT, ""),
+                ("m.room.join_rules", ""),
+                (COURSE_SETTINGS, ""),
+            ],
         )
         event = state.get((COURSE_MANAGEMENT, ""))
         current = management(event.content if event is not None else None)
@@ -158,6 +165,20 @@ class ProtectedCourseHandlers:
                         "sender": caller,
                         "state_key": "",
                         "content": {**content, "join_rule": KNOCK},
+                    }
+                )
+            settings = state.get((COURSE_SETTINGS, ""))
+            content = unfreeze(settings.content) if settings is not None else {}
+            if content.get(REQUIRE_ANALYTICS) is not True:
+                # Its students' analytics are shared with its admins on
+                # joining, as the course toggle does, never asked for.
+                await self._api.create_and_send_event_into_room(
+                    {
+                        "type": COURSE_SETTINGS,
+                        "room_id": room_id,
+                        "sender": caller,
+                        "state_key": "",
+                        "content": {**content, REQUIRE_ANALYTICS: True},
                     }
                 )
         if wanted != current:

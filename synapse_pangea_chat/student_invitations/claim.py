@@ -105,6 +105,9 @@ class StudentClaims:
         # Runs after a claim of a Protected course, with the claimant: its
         # controls apply to the rooms they are already in.
         self.claimed: Callable[[str], None] = lambda _: None
+        # Runs after a claim of a Protected course, with the course and the
+        # claimant: a graduate managed again gets back what graduation took.
+        self.regained: Callable[[str, str], None] = lambda _room, _user: None
 
     async def claim(
         self,
@@ -197,6 +200,7 @@ class StudentClaims:
             await self._recheck_managed(claimed)
             if not is_admin and await self._admins.is_protected(room_id):
                 self.claimed(user_id)
+                self.regained(room_id, user_id)
         return outcome, claimed if claimed is not None else row
 
     async def needs_consent(self, row: Dict[str, Any], user_id: str) -> bool:

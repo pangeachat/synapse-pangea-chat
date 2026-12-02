@@ -201,6 +201,7 @@ _RECORD_SELECT = "SELECT " + ", ".join(RECORD_COLUMNS) + " FROM pangea_managed_a
 MANAGED = "managed"
 ASKED = "asked"
 DECLINED = "declined"
+GRADUATED = "graduated"
 EVENTS_PAGE = 100
 
 # (lti_issuer, lti_context_id, lti_user_id): a Canvas identity.

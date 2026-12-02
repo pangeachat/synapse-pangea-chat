@@ -95,6 +95,8 @@ def register_student_invitations(
         mailer=mailer,
     )
     h = handlers
+    graduation = Graduation(api, admins, controls, store)
+    claims.regained = graduation.regained
     p = ProtectedCourseHandlers(
         api,
         store,
@@ -103,7 +105,7 @@ def register_student_invitations(
         claims.unmanaged,
         VerifiedEducators(api, config).is_verified,
         controls,
-        Graduation(api, admins, controls),
+        graduation,
     )
     routes: Dict[str, Tuple[str, str, str, Callable[..., Any]]] = {
         # route name: (path, method, kind, handler)
@@ -292,6 +294,7 @@ def register_student_invitations(
             store,
             claims.unmanaged,
             controls.reconcile_later,
+            graduation.regained,
         )
         api.register_third_party_rules_callbacks(on_new_event=started.on_new_event)
     ScheduledInvites(api, store, rooms, mailer).start()

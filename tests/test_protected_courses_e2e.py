@@ -170,6 +170,20 @@ class ProtectedE2E(BaseSynapseE2ETest):
 
 
 class TestProtectedCoursesE2E(ProtectedE2E):
+    def share_analytics(
+        self, course: str, analytics: str, token: str, teacher: str
+    ) -> None:
+        joined = self.ok(
+            "POST",
+            "/_synapse/client/pangea/v1/grant_instructor_analytics_access",
+            token,
+            body={"mx_course_id": course, "mx_analytics_room_id": analytics},
+        )
+        self.assertEqual(
+            (joined["instructors_joined"], joined["errors"]),
+            ([{"user_id": teacher, "action": "joined"}], []),
+        )
+
     def ledger(self, room: str, token: str) -> list:
         events = self.ok(
             "GET",
@@ -881,17 +895,27 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         course = self.course(t_token)
         chat = self.chat(course, t_token, server)
         self.set_controls(course, t_token, protected=True)
+        # A Protected course shares its students' analytics on joining, and
+        # no admin turns that off.
+        settings = self.state(course, "pangea.course_settings")
+        self.assertEqual(
+            self.ok("GET", settings, t_token), {"require_analytics_access": True}
+        )
+        resp = self.call(
+            "PUT", settings, t_token, body={"require_analytics_access": False}
+        )
+        self.assertEqual(resp.status_code, 403, resp.text)
         for user, token in ((student, s_token), (mate, m_token)):
             self.invite_and_join(course, t_token, user, token)
         self.ok("POST", f"/_matrix/client/v3/join/{quote(chat)}", s_token, body={})
-        # The student shares analytics with the teacher.
+        # The student's app shares analytics with the teacher, unasked.
         analytics = self.ok(
             "POST",
             "/_matrix/client/v3/createRoom",
             s_token,
-            body={"creation_content": {"type": "p.analytics"}, "invite": [teacher]},
+            body={"creation_content": {"type": "p.analytics"}},
         )["room_id"]
-        self.ok("POST", f"/_matrix/client/v3/join/{quote(analytics)}", t_token, body={})
+        self.share_analytics(course, analytics, s_token, teacher)
         self.refused(self.dm(s_token, outsider), "outside.dms")
 
         # Only a course admin graduates.
@@ -947,6 +971,14 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "the rejoined student's record",
         )
         self.refused(self.dm(s_token, outsider), "outside.dms")
+        # They send in the course's chat again, and share analytics again.
+        for _ in range(100):
+            if self.send(chat, s_token).status_code == 200:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the student managed again still cannot send in the chat")
+        self.share_analytics(course, analytics, s_token, teacher)
 
         # Managed by a second Protected course too; graduating the whole class
         # of the first leaves the second's controls in place.

@@ -633,7 +633,7 @@ class TestGraduationRetryRepairs(_Base):
             run_as_background_process=lambda _, f, *a: jobs.append(f(*a)),
         )
         graduation = Graduation(
-            api, self.h.admins, SimpleNamespace(reconcile=AsyncMock())
+            api, self.h.admins, SimpleNamespace(reconcile=AsyncMock()), self.store
         )
         graduation._courses = cast(
             Any,
@@ -695,7 +695,7 @@ class TestUnshareKeepsALaterShare(_Base):
             get_room_state=room_state,
             update_room_membership=leave,
         )
-        graduation = Graduation(api, self.h.admins, None)
+        graduation = Graduation(api, self.h.admins, None, self.store)
         await graduation._unshare(CHAT, STUDENT, ROOM, 100)
         self.assertEqual(left, [old_admin])
 
@@ -749,11 +749,16 @@ class TestPowerLevelsSerialized(_Base):
             is_mine=lambda _: True,
         )
         self.h.main.get_room_max_stream_ordering = lambda: 0
-        graduation = Graduation(api, self.h.admins, None)
+        graduation = Graduation(api, self.h.admins, None, self.store)
         graduation._levels = cast(Any, AsyncioLocks())
-        first = asyncio.ensure_future(graduation._read_only(ROOM, STUDENT))
+        for user in (STUDENT, OTHER):
+            await self.store.start_managed(
+                ROOM, user, actor="system", via="code", joined_at_ms=1, now_ms=2
+            )
+        await self.store.graduate(ROOM, None, TEACHER, 3)
+        first = asyncio.ensure_future(graduation._read_only(ROOM, STUDENT, ROOM))
         await settle()
-        second = asyncio.ensure_future(graduation._read_only(ROOM, OTHER))
+        second = asyncio.ensure_future(graduation._read_only(ROOM, OTHER, ROOM))
         await settle()
         gate.set()
         await asyncio.gather(first, second)

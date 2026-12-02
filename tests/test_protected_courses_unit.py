@@ -180,6 +180,42 @@ class TestRules(_Base):
             e = event("m.room.redaction", {}, state_key=None, redacts=target)
             self.assertEqual(await self.allowed(e, protected), ok, target)
 
+    async def test_a_protected_course_always_requires_analytics_access(self):
+        settings = "pangea.course_settings"
+        for content, protected, ok in (
+            ({"require_analytics_access": False}, True, False),
+            ({}, True, False),
+            ({"require_analytics_access": "yes"}, True, False),
+            ({"require_analytics_access": True, "central": True}, True, True),
+            ({"require_analytics_access": False}, False, True),
+        ):
+            e = event(settings, content)
+            self.assertEqual(await self.allowed(e, protected), ok, (content, protected))
+            # Not even the module turns it off.
+            with module_write():
+                self.assertEqual(await self.allowed(e, protected), ok)
+        self.events.add(
+            event(settings, {"require_analytics_access": True}, event_id="$s")
+        )
+        redaction = event("m.room.redaction", {}, state_key=None, redacts="$s")
+        self.assertFalse(await self.allowed(redaction, True))
+        self.assertTrue(await self.allowed(redaction, False))
+
+    async def test_a_course_is_protected_only_once_it_requires_analytics(self):
+        flag = event(COURSE_MANAGEMENT, PROTECTED)
+        settings = ("pangea.course_settings", "")
+        for content, ok in (
+            (None, False),
+            ({"require_analytics_access": False}, False),
+            ({"require_analytics_access": True}, True),
+        ):
+            given = state(False)
+            if content is not None:
+                given[settings] = event(settings[0], content)
+            with module_write():
+                allowed, _ = await self.rules.check_event_allowed(flag, given)
+            self.assertEqual(allowed, ok, content)
+
     async def test_a_protected_course_is_never_listed(self):
         check = self.rules.check_visibility_can_be_modified
         self.assertFalse(await check(ROOM, state(True), "public"))
@@ -217,8 +253,13 @@ class TestJoinRecords(_Base):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
         self.started: List[str] = []
+        self.regained: List[Tuple[str, str]] = []
         self.callback = ManagedMembership(
-            self.h.api, self.store, self.h.claims.unmanaged, self.started.extend
+            self.h.api,
+            self.store,
+            self.h.claims.unmanaged,
+            self.started.extend,
+            lambda room, user: self.regained.append((room, user)),
         )
         self.events.add(
             member(STUDENT, "invite", event_id="$code", content={JOINED_VIA: "code"})
@@ -242,6 +283,8 @@ class TestJoinRecords(_Base):
         )
         # Starting management applies the controls to the student's rooms.
         self.assertEqual(self.started, [STUDENT])
+        # Starting management gives back anything graduation took.
+        self.assertEqual(self.regained, [(ROOM, STUDENT)])
         # So does a power level change, which can make a student an admin.
         levels = event("m.room.power_levels", {"users": {STUDENT: 100}})
         await self.callback.on_new_event(levels, state(True))
@@ -538,6 +581,24 @@ class TestExistingAccountConsent(_Base):
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "joined")
         self.assertEqual(claimed, [])
 
+    async def test_a_claim_gives_back_what_graduation_took(self) -> None:
+        regained: List[Tuple[str, str]] = []
+        self.h.claims.regained = lambda room, user: regained.append((room, user))
+        (inv,) = await self.h.add("someone@else.example")
+        outcome, _ = await self.h.claims.claim(inv["invitation_id"], STUDENT)
+        self.assertEqual((outcome, regained), ("not_eligible", []))
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=1
+        )
+        await self.store.graduate(ROOM, [STUDENT], TEACHER, 2)
+        await self.h.add(INVITED)
+        self.created[STUDENT] = 10**12  # not asked
+        await self.h.claims.claim_matching_for(STUDENT)
+        record = await self.store.managed_record(STUDENT, ROOM)
+        assert record is not None
+        self.assertEqual(record["status"], "managed")
+        self.assertEqual(regained, [(ROOM, STUDENT)])
+
     async def test_the_students_own_canvas_identity_is_not_asked(self):
         identity = ("https://canvas.example", "ctx", "u1")
         await self.store.import_canvas(
@@ -571,6 +632,10 @@ class FakeApi:
         self.room_state: Dict[Tuple[str, str], Any] = {
             ("m.room.join_rules", ""): event(
                 "m.room.join_rules", {"join_rule": "public", "access_code": "c1"}
+            ),
+            ("pangea.course_settings", ""): event(
+                "pangea.course_settings",
+                {"require_analytics_access": False, "central": True},
             ),
             ("m.room.member", TEACHER): member(TEACHER, "join"),
             ("m.room.member", STUDENT): member(STUDENT, "join", ts=3),
@@ -701,10 +766,19 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["asked"], [STUDENT])
         self.assertEqual(self.fake.unlisted, [ROOM])
-        (rules, rules_by_module), (flag, flag_by_module) = self.fake.sent
+        (rules, _), (settings, _), (flag, flag_by_module) = self.fake.sent
         self.assertEqual(
             (rules["type"], rules["content"], rules["sender"]),
             ("m.room.join_rules", {"join_rule": "knock", "access_code": "c1"}, TEACHER),
+        )
+        # Analytics are shared on joining, over the course's other settings.
+        self.assertEqual(
+            (settings["type"], settings["content"], settings["sender"]),
+            (
+                "pangea.course_settings",
+                {"require_analytics_access": True, "central": True},
+                TEACHER,
+            ),
         )
         self.assertEqual((flag["type"], flag_by_module), (COURSE_MANAGEMENT, True))
         self.assertEqual(management(flag["content"]), flag["content"])
@@ -728,7 +802,7 @@ class TestCourseManagementRoute(_Base):
             (await self.ledger())[-1],
             (None, TEACHER, "control_changed", None, "in_course.calls=off"),
         )
-        self.assertEqual(len(self.fake.sent), 3)  # knock is not rewritten
+        self.assertEqual(len(self.fake.sent), 4)  # nor knock nor settings rewritten
         # Only a change to joining courses moves students between rooms.
         self.assertEqual(self.controls.reconciled, [])
         await h.set(TEACHER, {"room_id": ROOM, "outside": {"other_courses": True}})
