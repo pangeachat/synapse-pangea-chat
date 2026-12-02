@@ -142,9 +142,28 @@ class CallsTest(unittest.TestCase):
             "com.famedly.call.member",
             "org.matrix.msc3401.call.member",
             "org.matrix.msc3401.call",
+            # MatrixRTC: the ring the app sends, its decline, and their
+            # stable and earlier names.
+            "org.matrix.msc4075.rtc.notification",
+            "org.matrix.msc4075.call.notify",
+            "m.rtc.notification",
+            "m.call.notify",
+            "org.matrix.msc4310.rtc.decline",
+            "m.rtc.decline",
+            "org.matrix.msc4143.rtc.member",
+            "m.rtc.member",
+            "io.element.call.encryption_keys",
         ):
             self.assertTrue(is_call(kind), kind)
-        for kind in ("m.room.message", "m.reaction", "m.callout", "pangea.call"):
+        # ``pangea.call`` is the record of a call that ended, not a call.
+        for kind in (
+            "m.room.message",
+            "m.reaction",
+            "m.callout",
+            "pangea.call",
+            "m.rtcx",
+            "org.matrix.msc4143.rtc_foci",
+        ):
             self.assertFalse(is_call(kind), kind)
 
 

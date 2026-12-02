@@ -65,11 +65,21 @@ OUTSIDE, IN_COURSE = DEFAULTS
 UNAVAILABLE = "unavailable"
 # How often each process re-reads who is managed, for other processes' writes.
 REFRESH_MS = 60_000
+# Every event of a call, by namespace: the VoIP and group-call events the
+# Matrix SDK sends, and MatrixRTC's, which the app's ring and decline are
+# (MSC4075 notification, MSC4310 decline, MSC4143 membership, each under its
+# stable ``m.rtc.`` name too, and Element Call's keys). A ring is what starts a
+# call, so the calls control has to see it whatever name it travels under.
 CALL_PREFIXES = (
     "m.call.",
     "org.matrix.call.",
     "com.famedly.call.",
     "org.matrix.msc3401.call",
+    "m.rtc.",
+    "org.matrix.msc4075.",
+    "org.matrix.msc4310.",
+    "org.matrix.msc4143.rtc.",
+    "io.element.call.",
 )
 SPACE = "m.space"
 # The reason on the removal after a member declines management.

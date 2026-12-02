@@ -524,6 +524,15 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "POST", f"/_matrix/client/v3/join/{quote(mate_dm_id)}", s_token, body={}
         )
         self.assertEqual(self.send(mate_dm_id, m_token).status_code, 200)
+        # A MatrixRTC ring is a call, refused both ways while calls are off;
+        # a message beside it is not.
+        ring = "org.matrix.msc4075.rtc.notification"
+        self.set_controls(course, t_token, in_course={"calls": False})
+        self.refused(self.send(mate_dm_id, s_token, ring), "in_course.calls")
+        self.refused(self.send(mate_dm_id, m_token, ring), "in_course.calls")
+        self.assertEqual(self.send(mate_dm_id, s_token).status_code, 200)
+        self.set_controls(course, t_token, in_course={"calls": True})
+        self.assertEqual(self.send(mate_dm_id, s_token, ring).status_code, 200)
         self.set_controls(course, t_token, in_course={"dms": False})
         self.refused(self.send(mate_dm_id, m_token), "in_course.dms")
         self.refused(self.send(mate_dm_id, s_token), "in_course.dms")
