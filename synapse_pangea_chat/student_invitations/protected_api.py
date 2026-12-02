@@ -28,7 +28,6 @@ from synapse_pangea_chat.student_invitations.api import (
 from synapse_pangea_chat.student_invitations.claim import CourseAdmins, now_ms
 from synapse_pangea_chat.student_invitations.controls import OTHER_COURSES, Controls
 from synapse_pangea_chat.student_invitations.graduation import Graduation
-from synapse_pangea_chat.student_invitations.managed_events import CONTROL_CHANGED
 from synapse_pangea_chat.student_invitations.protected import (
     CONTROLS,
     COURSE_MANAGEMENT,
@@ -179,9 +178,7 @@ class ProtectedCourseHandlers:
             if wanted[group][name] != current[group][name]
         ]
         if changes:
-            await self._store.record_managed(
-                room_id, CONTROL_CHANGED, caller, now_ms(), details=changes
-            )
+            await self._store.record_control_change(room_id, caller, now_ms(), changes)
         moved = any(
             wanted[g][OTHER_COURSES] != current[g][OTHER_COURSES] for g in DEFAULTS
         )

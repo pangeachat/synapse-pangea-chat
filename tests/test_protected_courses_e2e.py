@@ -327,7 +327,8 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         )
         self.assertNotIn(teacher, self.records(room, t_token))
 
-        # A control change: one row per managed student.
+        # A control change: one course-level row, however many are managed.
+        before = [r for r in self.ledger(room, t_token) if r[1] == "control_changed"]
         self.ok(
             "POST",
             P + "course_management/set",
@@ -335,7 +336,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             body={"room_id": room, "outside": {"calls": True}},
         )
         changed = [r for r in self.ledger(room, t_token) if r[1] == "control_changed"]
-        self.assertEqual(len(changed), 3)
+        self.assertEqual(changed[len(before) :], [(None, "control_changed", None)])
 
         # The preview carries the flag, never the controls.
         preview = self.ok(

@@ -6,7 +6,9 @@
 record actually starts), is asked or declines, has a control changed, or
 leaves, is removed or banned, rejoins, graduates or is moved. A row holds the course, the student,
 who acted (a Matrix id, or ``system``), the action, how the student joined
-the course, the time, and a ``detail`` for a control change. It is read only by a course admin of that course,
+the course, the time, and a ``detail`` for a control change. A control change
+is the course's, not a student's: its row has no student and no join method.
+It is read only by a course admin of that course,
 on its own route, and never appears in Seats Activity.
 """
 
@@ -23,8 +25,9 @@ MANAGEMENT_STARTED = "management_started"
 # means being managed (protected_api.py ``answer``).
 MANAGEMENT_ASKED = "management_asked"
 MANAGEMENT_DECLINED = "management_declined"
-# One row per managed student for each control a course admin changes;
-# ``detail`` names it, e.g. ``outside.dms=on``.
+# One course-level row (no student, no join method) for each control a course
+# admin changes, however many students are managed; ``detail`` names it, e.g.
+# ``outside.dms=on``.
 CONTROL_CHANGED = "control_changed"
 # A managed student's membership: leaving keeps management (#799).
 LEFT = "left"
@@ -77,10 +80,10 @@ MANAGED_EVENT_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS pangea_managed_account_event (
         event_id TEXT PRIMARY KEY,
         room_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
+        user_id TEXT,
         actor TEXT NOT NULL,
         action TEXT NOT NULL,
-        via TEXT NOT NULL,
+        via TEXT,
         ts_ms BIGINT NOT NULL,
         detail TEXT)""",
     """CREATE INDEX IF NOT EXISTS pangea_managed_account_event_room
@@ -92,17 +95,21 @@ def record_managed_event(
     txn: Any,
     *,
     room_id: str,
-    user_id: str,
+    user_id: Optional[str],
     actor: str,
     action: str,
-    via: str,
+    via: Optional[str],
     now_ms: int,
     detail: Optional[str] = None,
 ) -> str:
-    """Append one event inside the caller's transaction; returns its id."""
+    """Append one event inside the caller's transaction; returns its id. A
+    control change has no student and no join method; every other row has
+    both."""
     if action not in MANAGED_ACTIONS:
         raise ValueError("unknown managed-account event action")
-    if via not in VIAS:
+    if (action == CONTROL_CHANGED) != (user_id is None and via is None):
+        raise ValueError("only a control change is a course-level row")
+    if via is not None and via not in VIAS:
         raise ValueError("unknown managed-account join method")
     event_id = new_event_id()
     txn.execute(

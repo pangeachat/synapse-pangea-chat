@@ -497,7 +497,7 @@ class TestSetupRepeatable(_RouteBase):
         self.assertEqual(self.controls.reconciled, [[STUDENT]])
         self.assertEqual(
             (await self.ledger())[-1][2:],
-            ("control_changed", "unknown", "outside.other_courses=on"),
+            ("control_changed", None, "outside.other_courses=on"),
         )
 
     async def test_a_later_change_asks_no_one_managed_since(self) -> None:

@@ -109,7 +109,9 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         self.events = EventsMain(self.h.main)
         self.store = self.h.store
 
-    async def ledger(self) -> List[Tuple[str, str, str, str, Optional[str]]]:
+    async def ledger(
+        self,
+    ) -> List[Tuple[Optional[str], str, str, Optional[str], Optional[str]]]:
         rows = await self.h.managed_events()
         return [
             (e["user_id"], e["actor"], e["action"], e["via"], e["detail"])
@@ -362,13 +364,8 @@ class TestAskingExistingMembers(_Base):
         self.assertEqual(
             await self.store.ask(ROOM, [(STUDENT, "x", 1)], TEACHER, 11), []
         )
-        # Controls change: no row for a member who is only asked.
-        self.assertEqual(
-            await self.store.record_managed(
-                ROOM, "control_changed", TEACHER, 12, details=["outside.dms=on"]
-            ),
-            0,
-        )
+        # Controls change with nobody managed yet: still one course-level row.
+        await self.store.record_control_change(ROOM, TEACHER, 12, ["outside.dms=on"])
         answer = self.store.answer
         self.assertEqual(
             await answer(ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=20),
@@ -405,11 +402,9 @@ class TestAskingExistingMembers(_Base):
                 THIRD: ("asked", "unknown", 5),
             },
         )
-        self.assertEqual(
-            await self.store.record_managed(
-                ROOM, "control_changed", TEACHER, 30, details=["outside.dms=on"]
-            ),
-            2,
+        # Two managed students now: one change is still one course-level row.
+        await self.store.record_control_change(
+            ROOM, TEACHER, 30, ["outside.dms=on", "in_course.calls=off"]
         )
         self.assertEqual(
             await self.ledger(),
@@ -417,11 +412,12 @@ class TestAskingExistingMembers(_Base):
                 (STUDENT, TEACHER, "management_asked", "code", None),
                 (OTHER, TEACHER, "management_asked", "invite", None),
                 (THIRD, TEACHER, "management_asked", "unknown", None),
+                (None, TEACHER, "control_changed", None, "outside.dms=on"),
                 (STUDENT, STUDENT, "management_started", "code", None),
                 (OTHER, OTHER, "management_declined", "invite", None),
                 (OTHER, "@ops:x", "management_started", "invite", None),
-                (OTHER, TEACHER, "control_changed", "invite", "outside.dms=on"),
-                (STUDENT, TEACHER, "control_changed", "code", "outside.dms=on"),
+                (None, TEACHER, "control_changed", None, "outside.dms=on"),
+                (None, TEACHER, "control_changed", None, "in_course.calls=off"),
             ],
         )
 
@@ -713,12 +709,15 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual((flag["type"], flag_by_module), (COURSE_MANAGEMENT, True))
         self.assertEqual(management(flag["content"]), flag["content"])
         self.assertTrue(flag["content"]["outside"]["dms"])
-        # No managed student yet, so the control change writes no row.
+        # No managed student yet: the control change is still one course-level row.
         self.assertEqual(
             await self.ledger(),
-            [(STUDENT, TEACHER, "management_asked", "unknown", None)],
+            [
+                (None, TEACHER, "control_changed", None, "outside.dms=on"),
+                (STUDENT, TEACHER, "management_asked", "unknown", None),
+            ],
         )
-        # A control change in the Protected course: one row per managed student
+        # A control change with a managed student: still one course-level row
         # (who answered after the course became Protected at 100, so is not asked again).
         await self.store.answer(ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=1000)
         status, body = await h.set(
@@ -727,7 +726,7 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual((status, body["asked"]), (200, []))
         self.assertEqual(
             (await self.ledger())[-1],
-            (STUDENT, TEACHER, "control_changed", "unknown", "in_course.calls=off"),
+            (None, TEACHER, "control_changed", None, "in_course.calls=off"),
         )
         self.assertEqual(len(self.fake.sent), 3)  # knock is not rewritten
         # Only a change to joining courses moves students between rooms.
@@ -846,3 +845,62 @@ class FakeControls:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLedgerMigrationOnSqlite(unittest.TestCase):
+    """The ledger as first built named a student and a join method on every
+    row; a control change's course-level row has neither. SQLite (the local
+    stack's database) cannot drop NOT NULL in place, so the table is rebuilt
+    once, keeping its rows; ``test_seat_invitations_e2e`` covers Postgres."""
+
+    def test_the_ledger_takes_a_course_level_row_and_keeps_its_rows(self) -> None:
+        import sqlite3
+
+        from synapse_pangea_chat.student_invitations.store import SCHEMA, migrate
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute(
+            "CREATE TABLE pangea_managed_account_event (event_id TEXT PRIMARY KEY,"
+            " room_id TEXT NOT NULL, user_id TEXT NOT NULL, actor TEXT NOT NULL,"
+            " action TEXT NOT NULL, via TEXT NOT NULL, ts_ms BIGINT NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO pangea_managed_account_event VALUES"
+            " ('e1', 'r', 'u', 't', 'left', 'code', 5)"
+        )
+        for sql in SCHEMA:
+            db.execute(sql)
+
+        class Txn:
+            def __init__(self) -> None:
+                self.cursor = db.cursor()
+
+            def execute(self, sql: str, args: Any = ()) -> None:
+                self.cursor.execute(sql, args)
+
+            def fetchall(self) -> List[Any]:
+                return self.cursor.fetchall()
+
+        migrate(Txn())
+        migrate(Txn())
+        db.execute(
+            "INSERT INTO pangea_managed_account_event VALUES"
+            " ('e2', 'r', NULL, 't', 'control_changed', NULL, 6, 'outside.dms=on')"
+        )
+        self.assertEqual(
+            db.execute(
+                "SELECT * FROM pangea_managed_account_event ORDER BY event_id"
+            ).fetchall(),
+            [
+                ("e1", "r", "u", "t", "left", "code", 5, None),
+                ("e2", "r", None, "t", "control_changed", None, 6, "outside.dms=on"),
+            ],
+        )
+        self.assertIn(
+            "pangea_managed_account_event_room",
+            [
+                r[1]
+                for r in db.execute("PRAGMA index_list(pangea_managed_account_event)")
+            ],
+        )
