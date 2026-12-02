@@ -41,6 +41,11 @@ modules:
       public_courses_cms_cache_ttl_seconds: 5 # default: 5s — short burst cache; refreshes quickly
       central_course_admin_user_ids: [] # default: [] (trusts @support:<server name>)
 
+      # --- Protected Courses ---
+      protected_courses_always_reachable: # default: [] (a managed student reaches only their course's admins past the controls)
+        - "@bot:example.com"
+        - "@support:example.com"
+
       # --- Room Preview ---
       room_preview_state_event_types: # additional state event types to expose
         - "p.room_summary"
