@@ -15,6 +15,7 @@ cannot be read raises, and the request fails: never allowed by default.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import (
     Any,
@@ -85,6 +86,14 @@ CALL_PREFIXES = (
     "io.element.call.",
 )
 SPACE = "m.space"
+# The private Synapse method that writes a cache invalidation into the caches
+# replication stream inside a given transaction, and the parameters this
+# module passes it. Checked at startup (``check_invalidation_stream``) so a
+# Synapse upgrade that removes or changes it stops the server instead of
+# leaving other processes' caches silently stale.
+STREAM_INVALIDATION = "_send_invalidation_to_replication"
+STREAM_INVALIDATION_PARAMS = ("txn", "cache_name", "keys")
+SYNAPSE_VERIFIED = "1.159.0"
 # The reason on the removal after a member declines management.
 DECLINED_REASON = "Declined to have the account managed by this Protected course"
 
@@ -202,6 +211,26 @@ def by_requester(parties: Sequence[Optional[str]]) -> Tuple[List[str], str]:
     return ordered, str(asked)
 
 
+def check_invalidation_stream(main: Any) -> None:
+    """Raise unless Synapse's datastore still has ``STREAM_INVALIDATION``
+    taking ``STREAM_INVALIDATION_PARAMS``."""
+    send = getattr(main, STREAM_INVALIDATION, None)
+    problem = None
+    if not callable(send):
+        problem = "is missing"
+    else:
+        params = tuple(inspect.signature(send).parameters)
+        if params[: len(STREAM_INVALIDATION_PARAMS)] != STREAM_INVALIDATION_PARAMS:
+            problem = f"takes {params}, not {STREAM_INVALIDATION_PARAMS}"
+    if problem is not None:
+        raise RuntimeError(
+            f"Protected course controls: Synapse's datastore method "
+            f"{STREAM_INVALIDATION} {problem}. It was verified against "
+            f"matrix-synapse {SYNAPSE_VERIFIED}; without it a managed-record "
+            f"write would not reach other processes' caches."
+        )
+
+
 class Controls:
     """The spam-checker callbacks, the caller's status, and ``reconcile``,
     which takes a student out of the course rooms the controls refuse and
@@ -240,6 +269,7 @@ class Controls:
         self._retry_scheduled = False
 
     def register(self) -> None:
+        check_invalidation_stream(self._main)
         self._api.register_spam_checker_callbacks(
             check_event_for_spam=self.check_event_for_spam,
             user_may_join_room=self.user_may_join_room,
@@ -284,12 +314,19 @@ class Controls:
         name = f"{cache.__module__}.{cache.__name__}"
         for user_id in sorted(set(user_ids)):
             txn.call_after(cache.invalidate, (user_id,))
+            # Private, not ModuleApi.invalidate_cache: that runs its own
+            # transaction after this one, so a failure between the two would
+            # commit the write and leave other processes' caches stale with
+            # nothing to correct them. Checked at startup (register).
             self._main._send_invalidation_to_replication(txn, name, (user_id,))
 
     async def on_new_event(self, event: Any, state: Any) -> None:
         """A course's ``pangea.course_management`` event changed, so whether
         it is Protected may have: every user is read again. Rare, and cheaper
-        than reading who that course has records for."""
+        than reading who that course has records for. Runs on every worker,
+        not only the persisting one: Synapse's replication client
+        (replication/tcp/client.py) passes each event-stream row to
+        ``Notifier.notify_new_room_events``, which calls ``on_new_event``."""
         if event.type == COURSE_MANAGEMENT:
             self._managed_cache.invalidate_all()
 

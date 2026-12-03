@@ -15,7 +15,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from synapse_pangea_chat.student_invitations.controls import Controls
+from synapse_pangea_chat.student_invitations.controls import (
+    Controls,
+    check_invalidation_stream,
+)
 from synapse_pangea_chat.student_invitations.protected import COURSE_MANAGEMENT
 from synapse_pangea_chat.student_invitations.store import (
     CLAIMED,
@@ -144,6 +147,30 @@ class ManagedCacheTest(IsolatedAsyncioTestCase):
         self.assertEqual(self.api.loops, [])
         self.assertEqual(self.api.cached, [self.controls.managed_lookup])
         self.assertIn("on_new_event", self.api.registered)
+
+    async def test_startup_fails_loudly_without_the_invalidation_stream(self) -> None:
+        # A Synapse upgrade that drops or changes the private method stops
+        # the server, rather than leaving other processes' caches stale.
+        check_invalidation_stream(self.main)
+
+        class Renamed:
+            pass
+
+        class Changed:
+            def _send_invalidation_to_replication(self, txn: Any, keys: Any) -> None:
+                pass
+
+        for main, problem in ((Renamed(), "is missing"), (Changed(), "takes")):
+            with self.assertRaises(RuntimeError) as raised:
+                check_invalidation_stream(main)
+            message = str(raised.exception)
+            self.assertIn("_send_invalidation_to_replication", message)
+            self.assertIn(problem, message)
+            self.assertIn("1.159.0", message)
+        self.controls._main = Renamed()
+        with self.assertRaises(RuntimeError):
+            self.controls.register()
+        self.assertEqual(self.api.registered, {})
 
     async def test_a_lookup_is_read_once_until_something_changes(self) -> None:
         await self.start()

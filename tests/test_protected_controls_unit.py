@@ -316,15 +316,31 @@ class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
         with patch(REPORT) as report:
             self.assertEqual(await self.actions(U, V), ["NOT_SPAM"] * 5)
         self.assertTrue(report.called)
-        self.store.calls.clear()
         with patch(REPORT):
             status = await self.controls.status(U)
         self.assertEqual(status["courses"], [])
-        # A failed read is not kept: with no timer to correct it, keeping it
-        # would leave a managed student unenforced until their next write.
+
+    async def test_a_failed_read_is_not_kept(self) -> None:
+        # With no timer to correct it, a kept failure would leave a managed
+        # student unenforced until their next write. While the read fails, a
+        # party not yet known to be managed is allowed (reported), and every
+        # request reads again rather than reusing the failure.
+        self.store.broken = True
+        with patch(REPORT) as report:
+            self.assertEqual(await self.actions("@s:hs", U), ["NOT_SPAM"] * 5)
+            self.assertEqual(report.call_count, 5)
+        self.assertGreaterEqual(self.store.calls.count("managing_courses"), 5)
+        self.store.calls.clear()
+        with patch(REPORT):
+            await self.controls.status("@s:hs")
         self.assertEqual(self.store.calls, ["managing_courses"])
+        # The store back: the very next request knows the student and
+        # enforces; their controls failing to read now refuses.
         self.store.broken = False
         self.assertTrue(await self.controls.is_managed("@s:hs"))
+        self.store.broken = True
+        with patch(REPORT):
+            self.assertEqual(await self.actions("@s:hs", U), [UNAVAILABLE_ANSWER] * 5)
 
     async def test_a_managed_party_is_refused_when_the_store_fails(self) -> None:
         self.assertTrue(await self.controls.is_managed("@s:hs"))
