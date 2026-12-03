@@ -208,6 +208,12 @@ class _TransactionDouble:
     ) -> None:
         self._cursor = connection.cursor()
         self._on_statement = on_statement
+        self.after_callbacks: List[Tuple[Callable[..., Any], Tuple[Any, ...]]] = []
+
+    def call_after(self, callback: Callable[..., Any], *args: Any) -> None:
+        """`LoggingTransaction.call_after`: run once the transaction has
+        committed, never when it fails."""
+        self.after_callbacks.append((callback, args))
 
     def execute(self, sql: str, args: Any = ()) -> None:
         # The hook sees the ARGUMENTS as well as the statement, which is what
@@ -307,6 +313,8 @@ class DbPoolDouble:
         txn = _TransactionDouble(self.connection, self.on_statement)
         result = func(txn, *args, **kwargs)
         self.connection.commit()
+        for callback, callback_args in txn.after_callbacks:
+            callback(*callback_args)
         return result
 
     async def simple_upsert(

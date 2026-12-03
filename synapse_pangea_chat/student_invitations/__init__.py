@@ -43,6 +43,9 @@ from synapse_pangea_chat.student_invitations.rooms import (
 )
 from synapse_pangea_chat.student_invitations.scheduled_send import ScheduledInvites
 from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
+from synapse_pangea_chat.student_invitations.verified_educators import (
+    VerifiedEducators,
+)
 
 __all__ = ["StudentInvitations", "register_student_invitations"]
 
@@ -92,15 +95,17 @@ def register_student_invitations(
         mailer=mailer,
     )
     h = handlers
+    graduation = Graduation(api, admins, controls, store)
+    claims.regained = graduation.regained
     p = ProtectedCourseHandlers(
         api,
         store,
         admins,
         accounts,
         claims.unmanaged,
-        config.protected_courses_enabled,
+        VerifiedEducators(api, config).is_verified,
         controls,
-        Graduation(api, admins, controls),
+        graduation,
     )
     routes: Dict[str, Tuple[str, str, str, Callable[..., Any]]] = {
         # route name: (path, method, kind, handler)
@@ -202,6 +207,12 @@ def register_student_invitations(
             "student",
             p.mine,
         ),
+        "course_management_verified": (
+            "course_management/verified",
+            "GET",
+            "student",
+            p.verified,
+        ),
         "course_management_answer": (
             "course_management/answer",
             "POST",
@@ -283,6 +294,7 @@ def register_student_invitations(
             store,
             claims.unmanaged,
             controls.reconcile_later,
+            graduation.regained,
         )
         api.register_third_party_rules_callbacks(on_new_event=started.on_new_event)
     ScheduledInvites(api, store, rooms, mailer).start()

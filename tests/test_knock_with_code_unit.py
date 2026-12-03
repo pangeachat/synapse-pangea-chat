@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from synapse.api.errors import Codes, SynapseError
+
 from synapse_pangea_chat.config import PangeaChatConfig
 from synapse_pangea_chat.email_invite.course_claims import CourseClaim
 from synapse_pangea_chat.room_code.get_rooms_with_access_code import RoomCodeMatch
@@ -214,6 +216,83 @@ class TestKnockWithCodeResponses(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 403)
         self.assertEqual(body, {"errcode": "M_FORBIDDEN", "error": "Forbidden"})
         invite.assert_not_called()
+
+    async def test_a_protected_course_refusal_answers_403_with_its_control(
+        self,
+    ) -> None:
+        # A managed student whose course has joining other courses off: the
+        # Protected courses spam check refuses the invite as Synapse raises
+        # it, and the answer names the control rather than a server fault.
+        matches = [RoomCodeMatch(room_id=ROOM_1, is_admin_code=False)]
+        refusal = SynapseError(
+            403,
+            "Invites have been disabled on this server",
+            Codes.FORBIDDEN,
+            additional_fields={"org.pangea.control": "outside.other_courses"},
+        )
+        with (
+            patch(
+                f"{LOOKUP}.get_rooms_with_access_code", AsyncMock(return_value=matches)
+            ),
+            patch(f"{MODULE}.invite_user_to_room", AsyncMock(side_effect=refusal)),
+            patch(f"{MODULE}._capture_exception") as capture,
+        ):
+            await _handler()._async_render_POST(MagicMock())
+        status, body = self._response()
+        self.assertEqual(status, 403)
+        self.assertEqual(body["errcode"], "M_FORBIDDEN")
+        self.assertEqual(body["org.pangea.control"], "outside.other_courses")
+        self.assertIn(body["org.pangea.control_by"], ("you", "them"))
+        capture.assert_not_called()
+
+    async def test_a_genuine_failure_beside_a_refusal_is_still_a_server_error(
+        self,
+    ) -> None:
+        # One room refused by the Protected controls, the other failing for a
+        # real fault: the fault must surface (knock-with-code: "When every
+        # course fails, the answer is a server error").
+        matches = [
+            RoomCodeMatch(room_id=ROOM_1, is_admin_code=False),
+            RoomCodeMatch(room_id=ROOM_2, is_admin_code=False),
+        ]
+        refusal = SynapseError(
+            403,
+            "Invites have been disabled on this server",
+            Codes.FORBIDDEN,
+            additional_fields={"org.pangea.control": "outside.other_courses"},
+        )
+
+        async def invite(api, user_id, room_id, via=None):
+            raise refusal if room_id == ROOM_1 else RuntimeError("boom")
+
+        for order in (matches, matches[::-1]):
+            self.respond.reset_mock()
+            with (
+                patch(
+                    f"{LOOKUP}.get_rooms_with_access_code",
+                    AsyncMock(return_value=order),
+                ),
+                patch(f"{MODULE}.invite_user_to_room", AsyncMock(side_effect=invite)),
+            ):
+                await _handler()._async_render_POST(MagicMock())
+            status, body = self._response()
+            self.assertEqual(status, 500, order)
+            self.assertEqual(body["errcode"], "ORG.PANGEA.INVITE_FAILED")
+            self.assertEqual(body["failed"], [ROOM_2])
+
+    async def test_a_refusal_with_no_control_is_still_a_failed_room(self) -> None:
+        matches = [RoomCodeMatch(room_id=ROOM_1, is_admin_code=False)]
+        refusal = SynapseError(403, "Forbidden", Codes.FORBIDDEN)
+        with (
+            patch(
+                f"{LOOKUP}.get_rooms_with_access_code", AsyncMock(return_value=matches)
+            ),
+            patch(f"{MODULE}.invite_user_to_room", AsyncMock(side_effect=refusal)),
+        ):
+            await _handler()._async_render_POST(MagicMock())
+        status, body = self._response()
+        self.assertEqual(status, 500)
+        self.assertEqual(body["errcode"], "ORG.PANGEA.INVITE_FAILED")
 
 
 class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):

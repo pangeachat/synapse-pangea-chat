@@ -1,7 +1,8 @@
 """The Protected course routes (pangeachat/.github#799), served as the
 student invitation routes are: ``course_management/set`` and ``/members``
 (course admin), ``/answer`` (the member asked), ``/mine`` (the caller's
-managing courses, effective controls and unseen graduations),
+managing courses, effective controls, unseen graduations and the courses
+asking them), ``/verified`` (whether the caller is a verified educator),
 ``/graduate`` (course admin, one or all), ``/graduation_seen`` (the student)
 and the Pangea team's, a Synapse server admin's: ``/manage_members``
 (manages without asking) and ``/move`` (moves a student's management to
@@ -27,21 +28,26 @@ from synapse_pangea_chat.student_invitations.api import (
 from synapse_pangea_chat.student_invitations.claim import CourseAdmins, now_ms
 from synapse_pangea_chat.student_invitations.controls import OTHER_COURSES, Controls
 from synapse_pangea_chat.student_invitations.graduation import Graduation
-from synapse_pangea_chat.student_invitations.managed_events import CONTROL_CHANGED
 from synapse_pangea_chat.student_invitations.protected import (
     CONTROLS,
     COURSE_MANAGEMENT,
+    COURSE_SETTINGS,
     DEFAULTS,
     KNOCK,
+    REQUIRE_ANALYTICS,
     how_joined,
     management,
     protected_since,
 )
+from synapse_pangea_chat.student_invitations.report import report_failure
 from synapse_pangea_chat.student_invitations.store import (
     ASKED,
     DECLINED,
     MANAGED,
     StudentInvitationStore,
+)
+from synapse_pangea_chat.student_invitations.verified_educators import (
+    VerificationUnavailable,
 )
 
 MAX_MEMBERS = 500
@@ -54,14 +60,15 @@ NOT_VERIFIED = (
         "errcode": "ORG.PANGEA.NOT_VERIFIED_EDUCATOR",
     },
 )
-
-
-async def is_verified_educator(user_id: str, enabled: bool) -> bool:
-    """Whether ``user_id`` may make a course Protected: a verified educator
-    (pangeachat/.github#793). That record does not exist yet, so until it
-    does, the ``protected_courses_enabled`` config flag, off by default,
-    stands in for it, and no course can be made Protected."""
-    return enabled
+# The verified-educator record could not be read: not a no, so the teacher
+# is told to try again rather than that they are not verified.
+VERIFICATION_UNAVAILABLE = (
+    503,
+    {
+        "error": "Could not check educator verification, try again",
+        "errcode": "ORG.PANGEA.VERIFICATION_UNAVAILABLE",
+    },
+)
 
 
 def _wanted(current: dict, body: dict) -> Optional[dict]:
@@ -90,7 +97,7 @@ class ProtectedCourseHandlers:
         admins: CourseAdmins,
         accounts: Accounts,
         unmanaged: Callable[[str, str], Awaitable[bool]],
-        enabled: bool,
+        verified: Callable[[str], Awaitable[bool]],
         controls: Controls,
         graduation: Graduation,
     ) -> None:
@@ -100,7 +107,8 @@ class ProtectedCourseHandlers:
         self._admins = admins
         self._accounts = accounts
         self._unmanaged = unmanaged
-        self._enabled = enabled
+        # Whether an account is a verified educator (verified_educators.py).
+        self._verified = verified
         self._controls = controls
         self._graduation = graduation
         self._locks = Linearizer("pangea_course_management", clock=api._hs.get_clock())
@@ -122,7 +130,12 @@ class ProtectedCourseHandlers:
 
     async def _set(self, room_id: str, caller: str, body: Any) -> Result:
         state = await self._api.get_room_state(
-            room_id, [(COURSE_MANAGEMENT, ""), ("m.room.join_rules", "")]
+            room_id,
+            [
+                (COURSE_MANAGEMENT, ""),
+                ("m.room.join_rules", ""),
+                (COURSE_SETTINGS, ""),
+            ],
         )
         event = state.get((COURSE_MANAGEMENT, ""))
         current = management(event.content if event is not None else None)
@@ -132,8 +145,12 @@ class ProtectedCourseHandlers:
         if current["protected"] and not wanted["protected"]:
             return _conflict("ORG.PANGEA.PROTECTED_STAYS", "A course stays Protected")
         turning_on = wanted["protected"] and not current["protected"]
-        if turning_on and not await is_verified_educator(caller, self._enabled):
-            return NOT_VERIFIED
+        if turning_on:
+            verified = await self._is_verified(caller, room_id)
+            if verified is None:
+                return VERIFICATION_UNAVAILABLE
+            if not verified:
+                return NOT_VERIFIED
         if wanted["protected"]:
             await self._api.public_room_list_manager.remove_room_from_public_room_list(
                 room_id
@@ -148,6 +165,20 @@ class ProtectedCourseHandlers:
                         "sender": caller,
                         "state_key": "",
                         "content": {**content, "join_rule": KNOCK},
+                    }
+                )
+            settings = state.get((COURSE_SETTINGS, ""))
+            content = unfreeze(settings.content) if settings is not None else {}
+            if content.get(REQUIRE_ANALYTICS) is not True:
+                # Its students' analytics are shared with its admins on
+                # joining, as the course toggle does, never asked for.
+                await self._api.create_and_send_event_into_room(
+                    {
+                        "type": COURSE_SETTINGS,
+                        "room_id": room_id,
+                        "sender": caller,
+                        "state_key": "",
+                        "content": {**content, REQUIRE_ANALYTICS: True},
                     }
                 )
         if wanted != current:
@@ -168,9 +199,7 @@ class ProtectedCourseHandlers:
             if wanted[group][name] != current[group][name]
         ]
         if changes:
-            await self._store.record_managed(
-                room_id, CONTROL_CHANGED, caller, now_ms(), details=changes
-            )
+            await self._store.record_control_change(room_id, caller, now_ms(), changes)
         moved = any(
             wanted[g][OTHER_COURSES] != current[g][OTHER_COURSES] for g in DEFAULTS
         )
@@ -185,6 +214,23 @@ class ProtectedCourseHandlers:
         # retry finishes a setup that failed after the flag.
         asked = await self._ask(room_id, caller) if wanted["protected"] else []
         return 200, {"management": wanted, "asked": asked}
+
+    async def _is_verified(self, caller: str, room_id: str = "") -> Optional[bool]:
+        """Whether the caller is a verified educator; None, reported, when
+        the record cannot be read."""
+        try:
+            return await self._verified(caller)
+        except VerificationUnavailable as error:
+            report_failure("verified educator check", error, room=room_id)
+            return None
+
+    async def verified(self, caller: str) -> Result:
+        """Whether the caller may make a course Protected, so the app shows
+        the choice only to a verified educator."""
+        verified = await self._is_verified(caller)
+        if verified is None:
+            return VERIFICATION_UNAVAILABLE
+        return 200, {"verified": verified}
 
     async def _ask(self, room_id: str, caller: str) -> List[str]:
         """Ask each member already in the course when it became Protected
@@ -217,18 +263,37 @@ class ProtectedCourseHandlers:
         room_id = self._room(body)
         if room_id is None or not isinstance(body.get("accept"), bool):
             return _bad("'room_id' and 'accept' are required")
+        accept = body["accept"]
+        # A decline may be repeated, so one whose removal failed finishes it.
         status = await self._store.answer(
-            room_id, caller, accept=body["accept"], actor=caller, now_ms=now_ms()
+            room_id,
+            caller,
+            accept=accept,
+            actor=caller,
+            now_ms=now_ms(),
+            from_statuses=(ASKED,) if accept else (ASKED, DECLINED),
         )
         if status is None:
             return 404, NOT_FOUND
         if status == MANAGED:
             self._controls.reconcile_later([caller])
+        elif status == DECLINED and not await self._unmanaged(room_id, caller):
+            # Being in a Protected course means being managed (owner,
+            # 2026-11-30): declining removes the member from the course and
+            # its rooms, recorded once they are out; a later join by code or
+            # link manages them. A course admin is never managed, so their
+            # decline is only recorded.
+            await self._controls.remove_from_course(caller, room_id)
+            await self._store.record_removal(room_id, caller, now_ms())
         return 200, {"status": status}
 
     async def mine(self, caller: str) -> Result:
         status = await self._controls.status(caller)
         status["graduations"] = await self._store.unseen_graduations(caller)
+        # The courses waiting on the caller's answer, so the app can ask.
+        status["asked"] = [
+            {"room_id": room_id} for room_id in await self._store.asked_courses(caller)
+        ]
         return 200, status
 
     async def graduate(self, caller: str, body: Any) -> Result:

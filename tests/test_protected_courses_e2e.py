@@ -10,13 +10,14 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import psycopg2
 import requests
 
 from tests.base_e2e import BaseSynapseE2ETest
+from tests.mock_cms_server import MockCmsServer
 from tests.mock_moderation_server import MockModerationServer
 
 P = "/_synapse/client/pangea/v1/"
@@ -31,16 +32,53 @@ LIMITS = {
 }
 
 
-CONFIG = {
-    "protected_courses_enabled": True,
+CONFIG: Dict[str, Any] = {
     "room_preview_state_event_types": [],
     "protected_courses_always_reachable": [],
 }
 CONTROL = "org.pangea.control"
+CONTROL_BY = "org.pangea.control_by"
 
 
 class ProtectedE2E(BaseSynapseE2ETest):
-    """The requests both classes make; no tests of its own."""
+    """The requests both classes make; no tests of its own. The CMS is a
+    mock, which answers whether a teacher is a verified educator."""
+
+    cms: MockCmsServer
+    cms_url: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.cms = MockCmsServer()
+        cls.cms_url = cls.cms.start()
+        cls.addClassCleanup(cls.cms.stop)
+
+    def config(self) -> Dict[str, Any]:
+        return {
+            **CONFIG,
+            "cms_base_url": self.cms_url,
+            "cms_service_api_key": "test-api-key",
+        }
+
+    async def teacher(self, name: str = "teacher") -> Tuple[str, str]:
+        """A verified educator: an address confirmed on the account, at which
+        the CMS has a verified contact."""
+        user_id, token = await self.new_user(name)
+        address = f"{self.localpart(name)}@school.test"
+        await self.confirm_address(user_id, address)
+        self.cms.verify_educator(address)
+        return user_id, token
+
+    async def confirm_address(self, user_id: str, address: str) -> None:
+        """Synapse confirms ``address`` on the account (the admin API)."""
+        _, admin = await self.new_user(f"admin_for_{user_id[1:6]}", admin=True)
+        self.ok(
+            "PUT",
+            f"/_synapse/admin/v2/users/{quote(user_id)}",
+            admin,
+            body={"threepids": [{"medium": "email", "address": address}]},
+        )
 
     def call(
         self,
@@ -132,6 +170,20 @@ class ProtectedE2E(BaseSynapseE2ETest):
 
 
 class TestProtectedCoursesE2E(ProtectedE2E):
+    def share_analytics(
+        self, course: str, analytics: str, token: str, teacher: str
+    ) -> None:
+        joined = self.ok(
+            "POST",
+            "/_synapse/client/pangea/v1/grant_instructor_analytics_access",
+            token,
+            body={"mx_course_id": course, "mx_analytics_room_id": analytics},
+        )
+        self.assertEqual(
+            (joined["instructors_joined"], joined["errors"]),
+            ([{"user_id": teacher, "action": "joined"}], []),
+        )
+
     def ledger(self, room: str, token: str) -> list:
         events = self.ok(
             "GET",
@@ -148,8 +200,10 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         return {m["user_id"]: (m["status"], m["joined_via"]) for m in members}
 
     async def test_a_protected_course_end_to_end(self) -> None:
-        await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
-        teacher, t_token = await self.new_user("teacher")
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
         early, e_token = await self.new_user("early")
         coder, c_token = await self.new_user("coder")
         asker, a_token = await self.new_user("asker")
@@ -287,7 +341,8 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         )
         self.assertNotIn(teacher, self.records(room, t_token))
 
-        # A control change: one row per managed student.
+        # A control change: one course-level row, however many are managed.
+        before = [r for r in self.ledger(room, t_token) if r[1] == "control_changed"]
         self.ok(
             "POST",
             P + "course_management/set",
@@ -295,7 +350,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             body={"room_id": room, "outside": {"calls": True}},
         )
         changed = [r for r in self.ledger(room, t_token) if r[1] == "control_changed"]
-        self.assertEqual(len(changed), 3)
+        self.assertEqual(changed[len(before) :], [(None, "control_changed", None)])
 
         # The preview carries the flag, never the controls.
         preview = self.ok(
@@ -314,9 +369,12 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "POST", f"/_matrix/client/v3/join/{quote(room)}", token, body={}
         )
 
-    def refused(self, resp: requests.Response, control: str) -> None:
+    def refused(self, resp: requests.Response, control: str, by: str = "you") -> None:
+        """Refused by ``control``, which belongs to the requester's own
+        managing course (``by`` "you") or the other party's ("them")."""
         self.assertEqual(resp.status_code, 403, resp.text)
         self.assertEqual(resp.json().get(CONTROL), control, resp.text)
+        self.assertEqual(resp.json().get(CONTROL_BY), by, resp.text)
 
     def dm(self, token: str, other: str) -> requests.Response:
         return self.call(
@@ -358,8 +416,10 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.fail(f"{user} never became {want} in {room}")
 
     async def test_the_controls_end_to_end(self) -> None:
-        await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
-        teacher, t_token = await self.new_user("teacher")
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
         student, s_token = await self.new_user("student")
         mate, m_token = await self.new_user("mate")
         outsider, o_token = await self.new_user("outsider")
@@ -405,25 +465,48 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.assertTrue(mine["controls"]["in_course"]["dms"])
 
         # A DM with someone outside: refused both ways.
-        self.refused(self.dm(o_token, student), "outside.dms")
+        self.refused(self.dm(o_token, student), "outside.dms", by="them")
         self.refused(self.dm(s_token, outsider), "outside.dms")
-        # A group room is no DM, whatever order its invitations go out in.
+        # No invitation reaches past the control, either way, in any room no
+        # course owns: the student's own group, a room of their own, or a room
+        # an outsider made.
+        joined = self.ok("GET", "/_matrix/client/v3/joined_rooms", s_token)
         group = self.call(
             "POST",
             "/_matrix/client/v3/createRoom",
             s_token,
-            body={"invite": [outsider, mate]},
+            body={"invite": [mate, outsider]},
         )
-        self.assertEqual(group.status_code, 200, group.text)
-        # An invitation into an empty room is checked at its join, both ways.
-        lone = self.ok("POST", "/_matrix/client/v3/createRoom", s_token, body={})
-        self.ok(
+        self.refused(group, "outside.dms")
+        # Refused whole, before the room exists, not left half made.
+        self.assertEqual(
+            self.ok("GET", "/_matrix/client/v3/joined_rooms", s_token), joined
+        )
+        own = self.ok("POST", "/_matrix/client/v3/createRoom", s_token, body={})
+        invite = f"/_matrix/client/v3/rooms/{quote(own['room_id'])}/invite"
+        self.ok("POST", invite, s_token, body={"user_id": mate})
+        self.refused(
+            self.call("POST", invite, s_token, {"user_id": outsider}), "outside.dms"
+        )
+        theirs = self.ok("POST", "/_matrix/client/v3/createRoom", o_token, body={})
+        self.refused(
+            self.call(
+                "POST",
+                f"/_matrix/client/v3/rooms/{quote(theirs['room_id'])}/invite",
+                o_token,
+                {"user_id": student},
+            ),
+            "outside.dms",
+            by="them",
+        )
+        # A classmate's group is allowed.
+        classmates = self.call(
             "POST",
-            f"/_matrix/client/v3/rooms/{quote(lone['room_id'])}/invite",
+            "/_matrix/client/v3/createRoom",
             s_token,
-            body={"user_id": outsider},
+            body={"invite": [mate, teacher]},
         )
-        self.refused(self.join(lone["room_id"], o_token), "outside.dms")
+        self.assertEqual(classmates.status_code, 200, classmates.text)
         # The course admin is always reachable.
         admin_dm = self.dm(t_token, student)
         self.assertEqual(admin_dm.status_code, 200, admin_dm.text)
@@ -441,6 +524,15 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "POST", f"/_matrix/client/v3/join/{quote(mate_dm_id)}", s_token, body={}
         )
         self.assertEqual(self.send(mate_dm_id, m_token).status_code, 200)
+        # A MatrixRTC ring is a call, refused both ways while calls are off;
+        # a message beside it is not.
+        ring = "org.matrix.msc4075.rtc.notification"
+        self.set_controls(course, t_token, in_course={"calls": False})
+        self.refused(self.send(mate_dm_id, s_token, ring), "in_course.calls")
+        self.refused(self.send(mate_dm_id, m_token, ring), "in_course.calls")
+        self.assertEqual(self.send(mate_dm_id, s_token).status_code, 200)
+        self.set_controls(course, t_token, in_course={"calls": True})
+        self.assertEqual(self.send(mate_dm_id, s_token, ring).status_code, 200)
         self.set_controls(course, t_token, in_course={"dms": False})
         self.refused(self.send(mate_dm_id, m_token), "in_course.dms")
         self.refused(self.send(mate_dm_id, s_token), "in_course.dms")
@@ -459,16 +551,352 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.ok("GET", "/_synapse/client/pangea/v1/public_courses", s_token)
         third = self.course(o_token)
         self.assertEqual(self.join(third, s_token).status_code, 200)
+        # Allowed to make a course, but not to invite someone outside into it.
+        joined = self.ok("GET", "/_matrix/client/v3/joined_rooms", s_token)
+        space = self.call(
+            "POST",
+            "/_matrix/client/v3/createRoom",
+            s_token,
+            body={"creation_content": {"type": "m.space"}, "invite": [outsider]},
+        )
+        self.refused(space, "outside.dms")
+        self.assertEqual(
+            self.ok("GET", "/_matrix/client/v3/joined_rooms", s_token), joined
+        )
 
         # Someone unmanaged is unaffected.
         bystander, _ = await self.new_user("bystander")
         plain = self.dm(o_token, bystander)
         self.assertEqual(plain.status_code, 200, plain.text)
 
+    async def test_a_refused_way_in_names_the_control(self) -> None:
+        """Every module route that joins or invites a managed student answers
+        the controls' refusal as a 403 naming the control, not a 500 or an
+        unknown code (pangeachat/.github#799)."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        student, s_token = await self.new_user("student")
+        _, o_token = await self.new_user("other_teacher")
+        outsider, _ = await self.new_user("outsider")
+        early, e_token = await self.new_user("early")
+        _, ops_token = await self.new_user("ops", admin=True)
+
+        course = self.course(t_token)
+        self.set_controls(course, t_token, protected=True)
+        self.invite_and_join(course, t_token, student, s_token)
+        self.becomes(
+            lambda: [
+                c["room_id"]
+                for c in self.ok("GET", P + "course_management/mine", s_token)[
+                    "courses"
+                ]
+            ],
+            [course],
+            "the student managed",
+        )
+
+        # A class code of another course: joining other courses is off.
+        other = self.course(o_token)
+        code = f"k{uuid.uuid4().hex[:5]}7"
+        self.ok(
+            "PUT",
+            self.state(other, "m.room.join_rules"),
+            o_token,
+            body={"join_rule": "knock", "access_code": code},
+        )
+        resp = self.call("POST", P + "knock_with_code", s_token, {"access_code": code})
+        self.refused(resp, "outside.other_courses")
+        self.assertEqual(resp.json()["errcode"], "M_FORBIDDEN", resp.text)
+
+        # The team's room assignment names the control per student.
+        results = self.ok(
+            "POST",
+            P + "assign_room_membership",
+            ops_token,
+            body={"room_id": other, "user_ids": [student], "force_join": True},
+        )["results"]
+        self.assertFalse(results[0]["success"], results)
+        self.assertEqual(results[0].get(CONTROL), "outside.other_courses", results)
+        self.assertEqual(results[0].get(CONTROL_BY), "them", results)
+
+        # A direct message with someone outside the course.
+        resp = self.call(
+            "POST",
+            P + "ensure_direct_message",
+            ops_token,
+            {"user_ids": [student, outsider]},
+        )
+        # The team's caller is never managed: the control is the student's.
+        self.refused(resp, "outside.dms", by="them")
+
+        # A member already in a course made Protected is asked, and ``mine``
+        # lists the course until they answer.
+        asking = self.course(t_token)
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(asking)}", e_token, body={})
+        self.set_controls(asking, t_token, protected=True)
+        mine = self.ok("GET", P + "course_management/mine", e_token)
+        self.assertEqual(mine["asked"], [{"room_id": asking}])
+        self.assertEqual(
+            self.ok("GET", P + "course_management/mine", s_token)["asked"], []
+        )
+        self.ok(
+            "POST",
+            P + "course_management/answer",
+            e_token,
+            body={"room_id": asking, "accept": False},
+        )
+        self.assertEqual(
+            self.ok("GET", P + "course_management/mine", e_token)["asked"], []
+        )
+
+    async def test_only_a_verified_educator_makes_a_course_protected(self) -> None:
+        """The CMS's verified-educator record, asked by the addresses Synapse
+        confirmed, is the gate; a CMS that cannot answer is a 503, not a no."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        unverified, u_token = await self.new_user("unverified")
+        course = self.course(u_token)
+        protect = {"room_id": course, "protected": True}
+
+        # No confirmed address, then one with no verified contact: refused.
+        for step in ("no address", "unverified address"):
+            if step == "unverified address":
+                await self.confirm_address(
+                    unverified, f"{self.localpart('unverified')}@school.test"
+                )
+            resp = self.call("POST", P + "course_management/set", u_token, protect)
+            self.assertEqual(resp.status_code, 403, (step, resp.text))
+            self.assertEqual(
+                resp.json()["errcode"], "ORG.PANGEA.NOT_VERIFIED_EDUCATOR", step
+            )
+
+        # The CMS failing: a distinct answer, and nothing changed.
+        self.cms.verify_educator(f"{self.localpart('unverified')}@school.test")
+        self.cms.set_verified_status(500)
+        try:
+            resp = self.call("POST", P + "course_management/set", u_token, protect)
+        finally:
+            self.cms.set_verified_status(200)
+        self.assertEqual(resp.status_code, 503, resp.text)
+        self.assertEqual(resp.json()["errcode"], "ORG.PANGEA.VERIFICATION_UNAVAILABLE")
+        flag = self.call("GET", self.state(course, "pangea.course_management"), u_token)
+        self.assertEqual(flag.status_code, 404, flag.text)
+
+        # The app asks the same check before offering Protected.
+        self.cms.set_verified_status(500)
+        try:
+            resp = self.call("GET", P + "course_management/verified", u_token)
+        finally:
+            self.cms.set_verified_status(200)
+        self.assertEqual(resp.status_code, 503, resp.text)
+        self.assertEqual(resp.json()["errcode"], "ORG.PANGEA.VERIFICATION_UNAVAILABLE")
+        self.assertEqual(
+            self.ok("GET", P + "course_management/verified", u_token),
+            {"verified": True},
+        )
+        _, n_token = await self.new_user("nobody")
+        self.assertEqual(
+            self.ok("GET", P + "course_management/verified", n_token),
+            {"verified": False},
+        )
+
+        # Verified now: the course becomes Protected.
+        self.ok("POST", P + "course_management/set", u_token, body=protect)
+
+    async def test_declining_management_removes_the_member(self) -> None:
+        """Being in a Protected course means being managed: a member asked
+        when the course became Protected who declines is removed (kicked,
+        not banned) from the course and its chats, and a later join by code
+        manages them like any joiner."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        member, m_token = await self.new_user("member")
+        server = teacher.split(":", 1)[1]
+        space = self.course(t_token)
+        chat = self.chat(space, t_token, server)
+        for room in (space, chat):
+            self.ok("POST", f"/_matrix/client/v3/join/{quote(room)}", m_token, body={})
+        code = f"d{uuid.uuid4().hex[:5]}7"
+        self.ok(
+            "PUT",
+            self.state(space, "m.room.join_rules"),
+            t_token,
+            body={"join_rule": "public", "access_code": code},
+        )
+        body = self.ok(
+            "POST",
+            P + "course_management/set",
+            t_token,
+            body={"room_id": space, "protected": True},
+        )
+        self.assertEqual(body["asked"], [member])
+
+        self.assertEqual(
+            self.ok(
+                "POST",
+                P + "course_management/answer",
+                m_token,
+                body={"room_id": space, "accept": False},
+            ),
+            {"status": "declined"},
+        )
+        for room in (space, chat):
+            event = self.ok("GET", self.state(room, "m.room.member", member), t_token)
+            self.assertEqual(event["membership"], "leave", room)
+        # Kicked by someone else, not left of their own accord, and not banned.
+        events = self.ok(
+            "GET", f"/_matrix/client/v3/rooms/{quote(space)}/state", t_token
+        )
+        (leave,) = [
+            e
+            for e in events
+            if e["type"] == "m.room.member" and e["state_key"] == member
+        ]
+        self.assertEqual(leave["sender"], teacher)
+        self.becomes(
+            lambda: [r[:2] for r in self.ledger(space, t_token) if r[0] == member],
+            [
+                (member, "management_asked"),
+                (member, "management_declined"),
+                (member, "removed"),
+            ],
+            "the ledger",
+        )
+
+        # A later join by the class code manages them.
+        self.ok("POST", P + "knock_with_code", m_token, body={"access_code": code})
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(space)}", m_token, body={})
+        self.becomes(
+            lambda: self.records(space, t_token).get(member),
+            ("managed", "code"),
+            "managed on rejoin",
+        )
+
+    def stays_joined(self, rooms: List[str], user: str, token: str) -> None:
+        """Still joined after the background reconcile has had time to run."""
+        for _ in range(8):
+            for room in rooms:
+                got = self.ok("GET", self.state(room, "m.room.member", user), token)
+                self.assertEqual(got.get("membership"), "join", (room, got))
+            time.sleep(0.5)
+
+    async def test_a_student_managed_by_two_courses_stays_in_both(self) -> None:
+        """A course that manages or is asking the student is never another
+        course to its sibling: accepting one never takes them out of the
+        other (more restrictive wins applies to the controls only)."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        second, s2_token = await self.teacher("second")
+        student, s_token = await self.new_user("student")
+        server = teacher.split(":", 1)[1]
+        rooms = []
+        for token in (t_token, s2_token):
+            space = self.course(token)
+            chat = self.chat(space, token, server)
+            for room in (space, chat):
+                self.ok(
+                    "POST", f"/_matrix/client/v3/join/{quote(room)}", s_token, body={}
+                )
+            rooms.append((space, chat, token))
+        for space, _, token in rooms:
+            body = self.ok(
+                "POST",
+                P + "course_management/set",
+                token,
+                body={"room_id": space, "protected": True},
+            )
+            self.assertEqual(body["asked"], [student])
+        for index, (space, _, _) in enumerate(rooms):
+            self.ok(
+                "POST",
+                P + "course_management/answer",
+                s_token,
+                body={"room_id": space, "accept": True},
+            )
+            # Accepting the first leaves them in the second, which is asking.
+            for room_space, room_chat, room_token in rooms:
+                self.stays_joined([room_space, room_chat], student, room_token)
+            if index == 0:
+                # A pending ask lifts no outside control: the first course's
+                # "other courses off" still holds in the second's rooms.
+                self.refused(self.send(rooms[1][1], s_token), "outside.other_courses")
+        # Managed by both: each course's rooms are their own.
+        for _, chat, _ in rooms:
+            self.assertEqual(self.send(chat, s_token).status_code, 200)
+        mine = self.ok("GET", P + "course_management/mine", s_token)
+        self.assertEqual(
+            sorted(c["room_id"] for c in mine["courses"]),
+            sorted(space for space, _, _ in rooms),
+        )
+
+    async def test_a_restore_after_graduation_does_not_manage_again(self) -> None:
+        """Graduating from A ends A's management for good: when B's control
+        takes the student out of A's rooms and later lets them back, the
+        module's restore is not a join, so A never manages them again."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        a_teacher, a_token = await self.teacher("ateacher")
+        _, b_token = await self.teacher("bteacher")
+        student, s_token = await self.new_user("student")
+        server = a_teacher.split(":", 1)[1]
+        a_space = self.course(a_token)
+        a_chat = self.chat(a_space, a_token, server)
+        b_space = self.course(b_token)
+        # A lets the student into other courses, so B can take them in.
+        self.set_controls(
+            a_space, a_token, protected=True, outside={"other_courses": True}
+        )
+        self.invite_and_join(a_space, a_token, student, s_token)
+        self.set_controls(b_space, b_token, protected=True)
+        self.invite_and_join(b_space, b_token, student, s_token)
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(a_chat)}", s_token, body={})
+        self.becomes(
+            lambda: sorted(
+                c["room_id"]
+                for c in self.ok("GET", P + "course_management/mine", s_token)[
+                    "courses"
+                ]
+            ),
+            sorted([a_space, b_space]),
+            "managed by both",
+        )
+
+        # Graduated from A: A's rooms are another course to B, whose control
+        # (other courses off) takes the student out of them.
+        self.ok(
+            "POST",
+            P + "course_management/graduate",
+            a_token,
+            body={"room_id": a_space, "user_ids": [student]},
+        )
+        self.membership_becomes(a_chat, student, a_token, "leave")
+        self.membership_becomes(a_space, student, a_token, "leave")
+
+        # B lets other courses in: back in A's rooms, still graduated.
+        self.set_controls(b_space, b_token, outside={"other_courses": True})
+        self.membership_becomes(a_space, student, a_token, "join")
+        self.membership_becomes(a_chat, student, a_token, "join")
+        time.sleep(2)
+        self.assertEqual(self.records(a_space, a_token)[student][0], "graduated")
+        actions = [r[1] for r in self.ledger(a_space, a_token) if r[0] == student]
+        self.assertEqual(actions[-1], "graduated", actions)
+        mine = self.ok("GET", P + "course_management/mine", s_token)
+        self.assertEqual([c["room_id"] for c in mine["courses"]], [b_space])
+
     async def test_graduation_end_to_end(self) -> None:
-        await self.homeserver(module_config=CONFIG, synapse_config_overrides=LIMITS)
-        teacher, t_token = await self.new_user("teacher")
-        other_teacher, ot_token = await self.new_user("otherteacher")
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        other_teacher, ot_token = await self.teacher("otherteacher")
         student, s_token = await self.new_user("student")
         mate, m_token = await self.new_user("mate")
         outsider, o_token = await self.new_user("outsider")
@@ -476,17 +904,27 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         course = self.course(t_token)
         chat = self.chat(course, t_token, server)
         self.set_controls(course, t_token, protected=True)
+        # A Protected course shares its students' analytics on joining, and
+        # no admin turns that off.
+        settings = self.state(course, "pangea.course_settings")
+        self.assertEqual(
+            self.ok("GET", settings, t_token), {"require_analytics_access": True}
+        )
+        resp = self.call(
+            "PUT", settings, t_token, body={"require_analytics_access": False}
+        )
+        self.assertEqual(resp.status_code, 403, resp.text)
         for user, token in ((student, s_token), (mate, m_token)):
             self.invite_and_join(course, t_token, user, token)
         self.ok("POST", f"/_matrix/client/v3/join/{quote(chat)}", s_token, body={})
-        # The student shares analytics with the teacher.
+        # The student's app shares analytics with the teacher, unasked.
         analytics = self.ok(
             "POST",
             "/_matrix/client/v3/createRoom",
             s_token,
-            body={"creation_content": {"type": "p.analytics"}, "invite": [teacher]},
+            body={"creation_content": {"type": "p.analytics"}},
         )["room_id"]
-        self.ok("POST", f"/_matrix/client/v3/join/{quote(analytics)}", t_token, body={})
+        self.share_analytics(course, analytics, s_token, teacher)
         self.refused(self.dm(s_token, outsider), "outside.dms")
 
         # Only a course admin graduates.
@@ -542,6 +980,14 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "the rejoined student's record",
         )
         self.refused(self.dm(s_token, outsider), "outside.dms")
+        # They send in the course's chat again, and share analytics again.
+        for _ in range(100):
+            if self.send(chat, s_token).status_code == 200:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the student managed again still cannot send in the chat")
+        self.share_analytics(course, analytics, s_token, teacher)
 
         # Managed by a second Protected course too; graduating the whole class
         # of the first leaves the second's controls in place.
@@ -627,10 +1073,10 @@ class TestProtectedModerationE2E(ProtectedE2E):
             "choreo_access_token": "syt_mock_service_token",
         }
         await self.homeserver(
-            module_config={**CONFIG, "moderation": moderation},
+            module_config={**self.config(), "moderation": moderation},
             synapse_config_overrides=LIMITS,
         )
-        teacher, t_token = await self.new_user("teacher")
+        teacher, t_token = await self.teacher()
         student, s_token = await self.new_user("student")
         mate, m_token = await self.new_user("mate")
         _, o_token = await self.new_user("outsider")

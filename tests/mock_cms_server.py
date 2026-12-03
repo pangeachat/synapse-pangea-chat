@@ -72,6 +72,8 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
             self._handle_create_export()
         elif parsed.path == "/api/contacts/refusal":
             self._handle_contact_refusal()
+        elif parsed.path == "/api/contacts/verified":
+            self._handle_contact_verified()
         else:
             self._send_json(404, {"error": "Not found"})
 
@@ -171,6 +173,24 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
             suppressed = suppressed or contact["suppressed"]
         self._send_json(200, {"refused": refused, "suppressed": suppressed})
 
+    # --- contacts/verified: is a verified educator at any of these addresses ---
+
+    def _handle_contact_verified(self) -> None:
+        state: _MockCmsState = self.server._state  # type: ignore[attr-defined]
+        body = self._read_json_body()
+        emails = [str(e).strip().lower() for e in body.get("emails") or []]
+        state.verified_asks.append(emails)
+        if state.verified_status != 200:
+            self._send_json(state.verified_status, {"error": "unavailable"})
+            return
+        if not emails or len(emails) > 20:
+            self._send_json(400, {"error": "emails_required"})
+            return
+        hit = any(email in state.verified_emails for email in emails)
+        self._send_json(
+            200, {"verified": hit, "granted_at": "2026-11-01" if hit else None}
+        )
+
     # --- user-exports handlers ---
 
     def _handle_create_export(self) -> None:
@@ -234,6 +254,9 @@ class _MockCmsState:
         self.contact_refusals: Dict[str, Dict[str, Any]] = {}
         self.refusal_asks: List[Tuple[str, Dict[str, Any]]] = []
         self.refusal_status = 200
+        self.verified_emails: set = set()
+        self.verified_asks: List[List[str]] = []
+        self.verified_status = 200
         self._activities_by_id: Dict[str, List[Dict[str, Any]]] = {}
         self._activity_faults: Dict[str, Tuple[Optional[int], float]] = {}
         self._quests_by_id: Dict[str, Dict[str, Any]] = {}
@@ -414,6 +437,14 @@ class MockCmsServer:
             "categories": set(categories),
             "suppressed": suppressed,
         }
+
+    def verify_educator(self, address: str) -> None:
+        """A contact at ``address`` is a verified educator."""
+        self._state.verified_emails.add(address.strip().lower())
+
+    def set_verified_status(self, status: int) -> None:
+        """Answer every verified ask with ``status``: a CMS that is failing."""
+        self._state.verified_status = status
 
     def set_refusal_status(self, status: int) -> None:
         """Answer every refusal ask with ``status``: a CMS that is failing."""

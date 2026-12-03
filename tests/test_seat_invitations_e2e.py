@@ -884,6 +884,11 @@ class TestSchemaMigrationOnPostgres(unittest.TestCase):
                     "CREATE TABLE pangea_seat_invitation (id TEXT PRIMARY KEY,"
                     " state TEXT NOT NULL)",
                     "INSERT INTO pangea_seat_invitation VALUES ('i', 'invited')",
+                    # The ledger as first built: every row named a student.
+                    "CREATE TABLE pangea_managed_account_event (event_id TEXT"
+                    " PRIMARY KEY, room_id TEXT NOT NULL, user_id TEXT NOT NULL,"
+                    " actor TEXT NOT NULL, action TEXT NOT NULL, via TEXT NOT NULL,"
+                    " ts_ms BIGINT NOT NULL, detail TEXT)",
                 ):
                     cur.execute(sql)
                 for _ in range(2):
@@ -933,5 +938,13 @@ class TestSchemaMigrationOnPostgres(unittest.TestCase):
                 self.assertEqual(
                     cur.fetchall(), [("u", "r", 7, "managed") + (None,) * 5]
                 )
+                # A control change is a course-level row: no student, no join.
+                cur.execute(
+                    "SELECT column_name, is_nullable FROM information_schema.columns"
+                    " WHERE table_schema = current_schema()"
+                    " AND table_name = 'pangea_managed_account_event'"
+                    " AND column_name IN ('user_id', 'via') ORDER BY column_name"
+                )
+                self.assertEqual(cur.fetchall(), [("user_id", "YES"), ("via", "YES")])
             finally:
                 conn.close()

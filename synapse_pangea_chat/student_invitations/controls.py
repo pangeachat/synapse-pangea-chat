@@ -15,12 +15,12 @@ cannot be read raises, and the request fails: never allowed by default.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import (
     Any,
     Collection,
     Dict,
-    FrozenSet,
     Iterable,
     List,
     Literal,
@@ -30,13 +30,24 @@ from typing import (
     Set,
     Tuple,
     Union,
+    cast,
 )
 
 from synapse.api.errors import Codes
 from synapse.module_api import NOT_SPAM
+from synapse.util.caches.descriptors import CachedFunction, cached
 
-from synapse_pangea_chat.joined_via import REMOVED_BY, module_write
+from synapse_pangea_chat.blocked_join_gate import set_membership
+from synapse_pangea_chat.joined_via import REMOVED_BY, VIA_RESTORED, module_write
 from synapse_pangea_chat.moderation.courses import ChatCourses
+from synapse_pangea_chat.protected_refusal import (
+    CONTROL_BY_FIELD,
+    CONTROL_FIELD,
+    THEM,
+    YOU,
+    requester,
+)
+from synapse_pangea_chat.room_code.get_inviter_user import get_inviter_user
 from synapse_pangea_chat.student_invitations.protected import (
     CONTROLS,
     COURSE_MANAGEMENT,
@@ -52,19 +63,39 @@ logger = logging.getLogger(
 
 OTHER_COURSES, DMS, CALLS = CONTROLS
 OUTSIDE, IN_COURSE = DEFAULTS
-# The refusing control, as "<group>.<control>", in the error body.
-CONTROL_FIELD = "org.pangea.control"
 # The refusal when a managed party's controls cannot be read.
 UNAVAILABLE = "unavailable"
-# How often each process re-reads who is managed, for other processes' writes.
-REFRESH_MS = 60_000
+# Who is managed, per user, kept on each process until a write changes it.
+MANAGED_CACHE_ENTRIES = 100_000
+# How long after a failed reconcile the students it failed for are tried again.
+RETRY_MS = 60_000
+# Every event of a call, by namespace: the VoIP and group-call events the
+# Matrix SDK sends, and MatrixRTC's, which the app's ring and decline are
+# (MSC4075 notification, MSC4310 decline, MSC4143 membership, each under its
+# stable ``m.rtc.`` name too, and Element Call's keys). A ring is what starts a
+# call, so the calls control has to see it whatever name it travels under.
 CALL_PREFIXES = (
     "m.call.",
     "org.matrix.call.",
     "com.famedly.call.",
     "org.matrix.msc3401.call",
+    "m.rtc.",
+    "org.matrix.msc4075.",
+    "org.matrix.msc4310.",
+    "org.matrix.msc4143.rtc.",
+    "io.element.call.",
 )
 SPACE = "m.space"
+# The private Synapse method that writes a cache invalidation into the caches
+# replication stream inside a given transaction, and the parameters this
+# module passes it. Checked at startup (``check_invalidation_stream``) so a
+# Synapse upgrade that removes or changes it stops the server instead of
+# leaving other processes' caches silently stale.
+STREAM_INVALIDATION = "_send_invalidation_to_replication"
+STREAM_INVALIDATION_PARAMS = ("txn", "cache_name", "keys")
+SYNAPSE_VERIFIED = "1.159.0"
+# The reason on the removal after a member declines management.
+DECLINED_REASON = "Declined to have the account managed by this Protected course"
 
 Answer = Union[Literal["NOT_SPAM"], Tuple[Codes, dict]]
 
@@ -95,14 +126,29 @@ def _first(courses: Sequence[Managing], inside: Any, name: str) -> Optional[str]
 
 
 def in_room(
-    courses: Sequence[Managing], room_id: str, owners: Collection[str]
+    courses: Sequence[Managing],
+    room_id: str,
+    owners: Collection[str],
+    own: Collection[str] = (),
 ) -> Optional[str]:
     """Joining, or being and sending in, a room the courses ``owners`` own:
     inside a managing course when it owns the room, and always allowed in
-    that course's own space."""
+    that course's own space.
+
+    A room every owner of which manages the student is never another course
+    to a sibling managing course: only its owners' in-course controls apply,
+    so being managed by two courses never takes the student out of either.
+    A room shared with any course that does not manage them stays another
+    course to the rest, or a shared room would lift their outside controls.
+    ``own`` (the removal path only) adds the courses asking the student, so
+    a pending ask never takes them out of that course's own rooms; it lifts
+    no outside control for joining, sending or inviting."""
     if not owners:
         return None
     others = [course for course in courses if course.room_id != room_id]
+    mine = {course.room_id for course in courses} | set(own)
+    if all(owner in mine for owner in owners):
+        others = [course for course in others if course.room_id in owners]
     return _first(others, lambda c: c.room_id in owners, OTHER_COURSES)
 
 
@@ -134,10 +180,55 @@ def is_call(event_type: str) -> bool:
     return event_type.startswith(CALL_PREFIXES)
 
 
-def refused(control: Optional[str]) -> Answer:
+# A refusal and whose course's control it is (``YOU`` the requester's).
+Refusal = Tuple[str, str]
+
+
+def refused(control: Optional[str], by: str = YOU) -> Answer:
     if control is None:
         return NOT_SPAM
-    return Codes.FORBIDDEN, {CONTROL_FIELD: control}
+    return Codes.FORBIDDEN, {CONTROL_FIELD: control, CONTROL_BY_FIELD: by}
+
+
+def answer(refusal: Optional[Refusal]) -> Answer:
+    return NOT_SPAM if refusal is None else refused(*refusal)
+
+
+def refused_for(control: Optional[str], party: str) -> Answer:
+    """A refusal by ``party``'s own controls: "you" unless ``acting_for``
+    names someone else as the requester."""
+    asked = requester()
+    return refused(control, YOU if asked in (None, party) else THEM)
+
+
+def by_requester(parties: Sequence[Optional[str]]) -> Tuple[List[str], str]:
+    """The parties with the requester's controls first, and the requester:
+    the one ``acting_for`` names, else the first party (the change's own
+    sender), so a refusal both sides give is "you"."""
+    asked = requester() or parties[0]
+    present = [p for p in parties if p is not None]
+    ordered = sorted(present, key=lambda p: p != asked)
+    return ordered, str(asked)
+
+
+def check_invalidation_stream(main: Any) -> None:
+    """Raise unless Synapse's datastore still has ``STREAM_INVALIDATION``
+    taking ``STREAM_INVALIDATION_PARAMS``."""
+    send = getattr(main, STREAM_INVALIDATION, None)
+    problem = None
+    if not callable(send):
+        problem = "is missing"
+    else:
+        params = tuple(inspect.signature(send).parameters)
+        if params[: len(STREAM_INVALIDATION_PARAMS)] != STREAM_INVALIDATION_PARAMS:
+            problem = f"takes {params}, not {STREAM_INVALIDATION_PARAMS}"
+    if problem is not None:
+        raise RuntimeError(
+            f"Protected course controls: Synapse's datastore method "
+            f"{STREAM_INVALIDATION} {problem}. It was verified against "
+            f"matrix-synapse {SYNAPSE_VERIFIED}; without it a managed-record "
+            f"write would not reach other processes' caches."
+        )
 
 
 class Controls:
@@ -154,22 +245,31 @@ class Controls:
         reachable: Collection[str],
     ) -> None:
         self._api = api
+        # Synapse's ``@cached`` needs both on the instance it caches for.
+        self.server_name = api.server_name
+        self.clock = api._hs.get_clock()
         self._main = api._hs.get_datastores().main
         self._store = store
         self._admins = admins
         self._joiner = joiner
         self._reachable = frozenset(reachable)
         self._courses = ChatCourses.from_homeserver(api._hs)
-        # Who a Protected course manages, read once per process, then kept up
-        # by the module's own writes and a periodic refresh. An action no
+        # Whether a Protected course manages a user (``managed_lookup``) is read
+        # once per user per process and kept until something changes it:
+        # every write to a managed record drops that user, in the write's own
+        # transaction, here and on every other process; a change to a
+        # course's ``pangea.course_management`` event drops everyone
+        # (``on_new_event``). Nothing re-reads it on a timer. An action no
         # managed user is party to never reads anything else of the module's.
-        self._managed: Optional[FrozenSet[str]] = None
-        # Students a reconcile failed for, reconciled again on the next
-        # refresh tick. In memory: a restart loses them until another
-        # reconcile.
+        store.watch_managed(self._managed_changed)
+        # Students a reconcile failed for, reconciled again ``RETRY_MS``
+        # later; nothing is scheduled while none failed. In memory: a restart
+        # loses them until another reconcile.
         self._retry: Set[str] = set()
+        self._retry_scheduled = False
 
     def register(self) -> None:
+        check_invalidation_stream(self._main)
         self._api.register_spam_checker_callbacks(
             check_event_for_spam=self.check_event_for_spam,
             user_may_join_room=self.user_may_join_room,
@@ -177,57 +277,92 @@ class Controls:
             user_may_send_3pid_invite=self.user_may_send_3pid_invite,
             user_may_create_room=self.user_may_create_room,
         )
-        self._api.looping_background_call(
-            self._refresh_or_report, REFRESH_MS, run_on_all_instances=True
-        )
+        # Every process, so each can be told of another's writes.
+        self._api.register_cached_function(self._managed_cache)
+        # Runs on every process that sees the event, the persisting one and
+        # each worker reading the event stream.
+        self._api.register_third_party_rules_callbacks(on_new_event=self.on_new_event)
 
     # --- who is managed ---
 
-    async def refresh(self) -> None:
-        rows = await self._store.managed_rows()
-        protected = set()
-        for room_id in {room_id for _, room_id in rows}:
+    async def is_managed(self, user_id: str) -> bool:
+        """A Protected course manages ``user_id``. Read on first use on each
+        process; a failed read raises and is not kept, so the next request
+        reads again."""
+        return bool(await self._managed_cache(user_id))
+
+    @cached(max_entries=MANAGED_CACHE_ENTRIES)
+    async def managed_lookup(self, user_id: str) -> bool:
+        rows = await self._store.managing_courses([user_id])
+        for room_id in rows.get(user_id, []):
             state = await self._api.get_room_state(room_id, [(COURSE_MANAGEMENT, "")])
             if is_protected(state):
-                protected.add(room_id)
-        self._managed = frozenset(u for u, room_id in rows if room_id in protected)
+                return True
+        return False
 
-    async def _refresh_or_report(self) -> None:
-        if self._retry:
-            retry, self._retry = self._retry, set()
-            self.reconcile_later(retry)
-        try:
-            await self.refresh()
-        except Exception as error:
-            # silent-ok: the last set read stays in use; reported
-            report_failure("protected controls refresh", error)
+    @property
+    def _managed_cache(self) -> CachedFunction[Any]:
+        # cast: mypy reads Synapse's @cached descriptor as the unbound function.
+        return cast(CachedFunction[Any], self.managed_lookup)
 
-    async def known(self) -> FrozenSet[str]:
-        """The set; a failed first read leaves it empty until the next
-        refresh, so requests do not each retry it."""
-        if self._managed is None:
-            try:
-                await self.refresh()
-            finally:
-                if self._managed is None:
-                    self._managed = frozenset()
-        return self._managed
+    def _managed_changed(self, txn: Any, user_ids: Sequence[str]) -> None:
+        """Inside a store transaction that may change whether these users
+        are managed: drop them here once it commits and, through Synapse's
+        cache stream written in the same transaction, on every other process,
+        so the write and the invalidation never land apart."""
+        cache = self._managed_cache
+        name = f"{cache.__module__}.{cache.__name__}"
+        for user_id in sorted(set(user_ids)):
+            txn.call_after(cache.invalidate, (user_id,))
+            # Private, not ModuleApi.invalidate_cache: that runs its own
+            # transaction after this one, so a failure between the two would
+            # commit the write and leave other processes' caches stale with
+            # nothing to correct them. Checked at startup (register).
+            self._main._send_invalidation_to_replication(txn, name, (user_id,))
+
+    async def on_new_event(self, event: Any, state: Any) -> None:
+        """A course's ``pangea.course_management`` event changed, so whether
+        it is Protected may have: every user is read again. Rare, and cheaper
+        than reading who that course has records for. Runs on every worker,
+        not only the persisting one: Synapse's replication client
+        (replication/tcp/client.py) passes each event-stream row to
+        ``Notifier.notify_new_room_events``, which calls ``on_new_event``."""
+        if event.type == COURSE_MANAGEMENT:
+            self._managed_cache.invalidate_all()
 
     async def _involves(self, users: Iterable[Optional[str]]) -> bool:
-        known = await self.known()
-        return any(user in known for user in users if user)
+        """Any of ``users`` is managed. A party whose read fails never hides
+        another party known to be managed; with none, the failure raises."""
+        failure: Optional[Exception] = None
+        for user in dict.fromkeys(u for u in users if u):
+            try:
+                if await self.is_managed(user):
+                    return True
+            except Exception as error:
+                # silent-ok: raised below unless another party is managed
+                failure = error
+        if failure is not None:
+            raise failure
+        return False
 
     async def _in_small_room(self, user_id: str, room_id: str) -> bool:
         """``user_id`` or, in a room of two joined members at most (a DM),
-        the other is managed. Synapse's cached joined members, read only once
-        someone is managed."""
-        known = await self.known()
-        if not known:
-            return False
-        if user_id in known:
-            return True
+        the other is managed. Synapse's cached joined members, read only when
+        ``user_id`` is not known to be managed, so a failed read of them never
+        hides a managed sender."""
+        failure: Optional[Exception] = None
+        try:
+            if await self.is_managed(user_id):
+                return True
+        except Exception as error:
+            # silent-ok: raised below unless the other member is managed
+            failure = error
         joined = await self._main.get_users_in_room(room_id)
-        return len(joined) <= 2 and any(user in known for user in joined)
+        if len(joined) <= 2 and await self._involves(u for u in joined if u != user_id):
+            return True
+        if failure is not None:
+            raise failure
+        return False
 
     async def _guard(self, what: str, involved: Any, decide: Any) -> Answer:
         """``decide()`` only for an action a managed user is party to: before
@@ -272,9 +407,8 @@ class Controls:
     async def protected_courses(self, user_id: str) -> Tuple[str, ...]:
         """The Protected courses managing ``user_id``, whose Safety pages
         list what moderation flags from them in any chat. Read from the
-        records, not the per-process set: Tier 2 runs on the background
-        instance, which can learn of a new managed student up to a refresh
-        late. Raises when the records cannot be read; the recorder logs it."""
+        records themselves, not the per-process cache. Raises when the
+        records cannot be read; the recorder logs it."""
         courses = (await self.managing([user_id])).get(user_id, [])
         return tuple(course.room_id for course in courses)
 
@@ -336,12 +470,15 @@ class Controls:
         managed: Dict[str, List[Managing]],
         pair: Tuple[str, str],
         names: Sequence[str],
-    ) -> Optional[str]:
-        for user_id, other in (pair, pair[::-1]):
+    ) -> Optional[Refusal]:
+        """``pair`` is (sender, other); the requester's controls first."""
+        ordered, asked = by_requester(pair)
+        for user_id in ordered:
+            other = pair[1] if user_id == pair[0] else pair[0]
             if user_id in managed:
                 refusal = await self._with(managed[user_id], other, names)
                 if refusal is not None:
-                    return refusal
+                    return refusal, YOU if user_id == asked else THEM
         return None
 
     async def _calls_in_course_room(
@@ -349,35 +486,44 @@ class Controls:
         managed: Dict[str, List[Managing]],
         pair: Tuple[str, Optional[str]],
         owners: Collection[str],
-    ) -> Optional[str]:
+    ) -> Optional[Refusal]:
         """A call in a course room: the sender's calls control and, in a room
         of two, the other person's too, so a classmate cannot call a student
         whose calls are off. The course's admins and the always-reachable can
         always call and be called. A group call checks the sender alone."""
-        for user_id, other in (pair, pair[::-1]):
-            if user_id is None or user_id not in managed:
+        ordered, asked = by_requester(pair)
+        for user_id in ordered:
+            other = pair[1] if user_id == pair[0] else pair[0]
+            if user_id not in managed:
                 continue
             courses = managed[user_id]
             if other is not None and await self._always_reachable(courses, other):
                 continue
             refusal = call_in_room(courses, owners)
             if refusal is not None:
-                return refusal
+                return refusal, YOU if user_id == asked else THEM
         return None
 
-    @staticmethod
-    def _present(
+    async def _asking(self, user_id: str) -> List[str]:
+        """The Protected courses asking ``user_id``, not yet answered, whose
+        own rooms the removal path leaves them in (``in_room``)."""
+        return await self._store.asked_courses(user_id)
+
+    async def _present(
+        self,
         managed: Dict[str, List[Managing]],
         room_id: str,
         owners: Collection[str],
-        parties: Iterable[str],
+        parties: Sequence[str],
     ) -> Answer:
-        """Each managed party's being in a course room."""
-        for user_id in parties:
+        """Each managed party's being in a course room; ``parties`` start
+        with the change's sender."""
+        ordered, asked = by_requester(parties)
+        for user_id in ordered:
             if user_id in managed:
                 refusal = in_room(managed[user_id], room_id, owners)
                 if refusal is not None:
-                    return refused(refusal)
+                    return refused(refusal, YOU if user_id == asked else THEM)
         return NOT_SPAM
 
     # --- spam-checker callbacks ---
@@ -412,7 +558,7 @@ class Controls:
         invites = [u for u in config.get("invite") or [] if isinstance(u, str)]
         return await self._guard(
             "create",
-            self._involves([user_id] + invites[:1]),
+            self._involves([user_id] + invites),
             lambda: self._create(user_id, config, invites),
         )
 
@@ -432,15 +578,19 @@ class Controls:
         courses = managed.get(sender)
         if owners:
             refusal = in_room(courses, room_id, owners) if courses else None
-            if refusal is None and call:
-                refusal = await self._calls_in_course_room(
-                    managed, (sender, other), owners
+            if refusal is not None:
+                return refused_for(refusal, sender)
+            if call:
+                return answer(
+                    await self._calls_in_course_room(managed, (sender, other), owners)
                 )
-            return refused(refusal)
+            return NOT_SPAM
         if other is not None:
             names = (DMS, CALLS) if call else (DMS,)
-            return refused(await self._both_ways(managed, (sender, other), names))
-        return refused(call_in_room(courses, ()) if call and courses else None)
+            return answer(await self._both_ways(managed, (sender, other), names))
+        return refused_for(
+            call_in_room(courses, ()) if call and courses else None, sender
+        )
 
     async def _join(self, user_id: str, room_id: str) -> Answer:
         other = await self._dm_other(room_id, user_id)
@@ -449,10 +599,10 @@ class Controls:
             return NOT_SPAM
         owners = await self._owners(room_id)
         if owners:
-            return self._present(managed, room_id, owners, [user_id])
+            return await self._present(managed, room_id, owners, [user_id])
         if other is None:
             return NOT_SPAM
-        return refused(await self._both_ways(managed, (user_id, other), (DMS,)))
+        return answer(await self._both_ways(managed, (user_id, other), (DMS,)))
 
     async def _invite(self, inviter: str, invitee: str, room_id: str) -> Answer:
         managed = await self.managing([inviter, invitee])
@@ -460,14 +610,12 @@ class Controls:
             return NOT_SPAM
         owners = await self._owners(room_id)
         if owners:
-            return self._present(managed, room_id, owners, [invitee, inviter])
-        members = await self._members(room_id)
-        # A room with only its creator: ``user_may_create_room`` judged its
-        # invitations as a whole, which go out one at a time; a later join or
-        # send in a DM is checked either way.
-        if members == {inviter} or members | {invitee} != {inviter, invitee}:
-            return NOT_SPAM
-        return refused(await self._both_ways(managed, (inviter, invitee), (DMS,)))
+            return await self._present(managed, room_id, owners, [inviter, invitee])
+        # In any room no course owns, an invitation between a managed student
+        # and someone outside their courses needs the direct-messages control,
+        # both ways (managed-accounts: someone outside "cannot message, invite
+        # or call the student either"); a classmate needs the in-course one.
+        return answer(await self._both_ways(managed, (inviter, invitee), (DMS,)))
 
     async def _invite_email(self, inviter: str, room_id: str) -> Answer:
         """An email invitation no account answers yet: someone outside."""
@@ -476,28 +624,29 @@ class Controls:
             return NOT_SPAM
         owners = await self._owners(room_id)
         if owners:
-            return self._present(managed, room_id, owners, [inviter])
-        if await self._members(room_id) != {inviter}:
-            return NOT_SPAM
-        return refused(with_person(managed[inviter], DMS, ()))
+            return await self._present(managed, room_id, owners, [inviter])
+        return refused_for(with_person(managed[inviter], DMS, ()), inviter)
 
     async def _create(self, user_id: str, config: dict, invites: List[str]) -> Answer:
-        """A space is a course; a room made with one invitation is a DM."""
+        """A space is a course; each invitation the room is made with is
+        judged as ``_invite`` judges it, so the room is refused whole rather
+        than made with some invitations missing."""
         emails = config.get("invite_3pid") or []
-        managed = await self.managing([user_id] + invites[:1])
+        managed = await self.managing([user_id] + invites)
         if not managed:
             return NOT_SPAM
         creation = config.get("creation_content") or {}
         if user_id in managed and creation.get("type") == SPACE:
-            return refused(outside(managed[user_id], OTHER_COURSES))
-        if len(invites) + len(emails) != 1:
-            return NOT_SPAM
-        if invites:
-            pair = (user_id, invites[0])
-            return refused(await self._both_ways(managed, pair, (DMS,)))
-        if user_id not in managed:
-            return NOT_SPAM
-        return refused(with_person(managed[user_id], DMS, ()))
+            refusal = outside(managed[user_id], OTHER_COURSES)
+            if refusal is not None:
+                return refused_for(refusal, user_id)
+        for invitee in invites:
+            pair_refusal = await self._both_ways(managed, (user_id, invitee), (DMS,))
+            if pair_refusal is not None:
+                return answer(pair_refusal)
+        if emails and user_id in managed:
+            return refused_for(with_person(managed[user_id], DMS, ()), user_id)
+        return NOT_SPAM
 
     # --- the app and Browse ---
 
@@ -534,39 +683,76 @@ class Controls:
 
     # --- taking out and putting back ---
 
+    async def remove_from_course(self, user_id: str, course_id: str) -> int:
+        """Kick ``user_id`` (not ban) from the rooms of ``course_id`` they are
+        joined to, its space last, as a joined admin of each room: a member
+        who declined management (``answer``). Unmarked, so ``reconcile``
+        never puts them back; a later join by code or link manages them.
+        Returns the rooms they were removed from; raises on a failure, so a
+        retried decline finishes it."""
+        rooms = sorted(await self._main.get_rooms_for_user(user_id))
+        removed = 0
+        for room_id in sorted(rooms, key=lambda room: room == course_id):
+            if course_id not in await self._owners(room_id):
+                continue
+            remover = await get_inviter_user(self._api, room_id)
+            if remover is None:
+                raise RuntimeError(f"no admin can remove a member from {room_id}")
+            await set_membership(
+                self._api,
+                remover.to_string(),
+                user_id,
+                room_id,
+                "leave",
+                {"reason": DECLINED_REASON},
+                ratelimit=False,
+            )
+            removed += 1
+        return removed
+
     def reconcile_later(self, user_ids: Iterable[str]) -> None:
-        """Called wherever management starts or changes, so it also adds the
-        students to the set (a student not managed after all only costs the
-        full check)."""
-        users = list(user_ids)
-        if self._managed is not None:
-            self._managed |= frozenset(users)
+        """Called wherever management starts or changes. The write that
+        changed it already dropped the students from ``is_managed``."""
         self._api.run_as_background_process(
-            "pangea_protected_reconcile", self._reconcile_all, users
+            "pangea_protected_reconcile", self._reconcile_all, list(user_ids)
         )
+
+    def _retry_later(self, user_id: str) -> None:
+        """Reconcile ``user_id`` again ``RETRY_MS`` from now, with every
+        other student that fails before then."""
+        self._retry.add(user_id)
+        if not self._retry_scheduled:
+            self._retry_scheduled = True
+            self._api.delayed_background_call(
+                RETRY_MS, self._retry_failed, desc="pangea_protected_reconcile_retry"
+            )
+
+    async def _retry_failed(self) -> None:
+        self._retry_scheduled = False
+        retry, self._retry = self._retry, set()
+        if retry:
+            self.reconcile_later(sorted(retry))
 
     async def _reconcile_all(self, user_ids: List[str]) -> None:
         for user_id in user_ids:
             try:
                 await self.reconcile(user_id)
             except Exception as error:
-                self._retry.add(user_id)
+                self._retry_later(user_id)
                 report_failure("protected controls reconcile", error, user=user_id)
 
     async def reconcile(self, user_id: str) -> None:
         """Leave the course rooms the controls refuse, marked ``REMOVED_BY``;
         rejoin the marked ones they allow (and every one once the student is
-        no longer managed, as at graduation, which also drops them from the
-        set)."""
+        no longer managed, as at graduation)."""
         courses = (await self.managing([user_id])).get(user_id, [])
-        if not courses and self._managed is not None:
-            self._managed -= {user_id}
+        asking = await self._asking(user_id)
         for room_id in sorted(await self._main.get_rooms_for_user(user_id)):
             try:
-                await self._take_out(courses, user_id, room_id)
+                await self._take_out(courses, user_id, room_id, asking)
             except Exception as error:
-                # silent-ok: the other rooms go on; reported, and retried on the next refresh tick
-                self._retry.add(user_id)
+                # silent-ok: the other rooms go on; reported, and retried RETRY_MS later
+                self._retry_later(user_id)
                 report_failure(
                     "protected controls leave", error, room=room_id, user=user_id
                 )
@@ -575,18 +761,22 @@ class Controls:
         )
         for room in left:
             try:
-                await self._put_back(courses, user_id, room)
+                await self._put_back(courses, user_id, room, asking)
             except Exception as error:
-                # silent-ok: the other rooms go on; reported, and retried on the next refresh tick
-                self._retry.add(user_id)
+                # silent-ok: the other rooms go on; reported, and retried RETRY_MS later
+                self._retry_later(user_id)
                 report_failure(
                     "protected controls restore", error, room=room.room_id, user=user_id
                 )
 
     async def _take_out(
-        self, courses: Sequence[Managing], user_id: str, room_id: str
+        self,
+        courses: Sequence[Managing],
+        user_id: str,
+        room_id: str,
+        asking: Collection[str],
     ) -> None:
-        control = in_room(courses, room_id, await self._owners(room_id))
+        control = in_room(courses, room_id, await self._owners(room_id), asking)
         if control is not None:
             with module_write():
                 await self._api.update_room_membership(
@@ -594,7 +784,11 @@ class Controls:
                 )
 
     async def _put_back(
-        self, courses: Sequence[Managing], user_id: str, room: Any
+        self,
+        courses: Sequence[Managing],
+        user_id: str,
+        room: Any,
+        asking: Collection[str],
     ) -> None:
         """Rejoin a room the controls took the student out of, once they
         allow it. Not rate limited: the module restores what it removed, and
@@ -603,9 +797,9 @@ class Controls:
         if event is None or REMOVED_BY not in event.content:
             return
         owners = await self._owners(room.room_id)
-        if in_room(courses, room.room_id, owners) is None:
+        if in_room(courses, room.room_id, owners, asking) is None:
             result = await self._joiner.force_join(
-                room.room_id, user_id, via=None, ratelimit=False
+                room.room_id, user_id, via=VIA_RESTORED, ratelimit=False
             )
             if not result.get("success"):
                 raise RuntimeError(f"restore into {room.room_id} failed")

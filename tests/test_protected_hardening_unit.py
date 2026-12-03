@@ -77,6 +77,30 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
+class _Delayed:
+    """``ModuleApi.delayed_background_call``: records each call, run by
+    ``run``."""
+
+    def __init__(self) -> None:
+        self.calls: List[Any] = []
+
+    def __call__(self, msec: float, f: Any, *args: Any, desc: Any = None) -> None:
+        self.calls.append((f, args))
+
+    async def run(self) -> None:
+        calls, self.calls = self.calls, []
+        for f, args in calls:
+            await f(*args)
+
+
+def hs(main: Any) -> Any:
+    return SimpleNamespace(
+        get_datastores=lambda: SimpleNamespace(main=main),
+        get_storage_controllers=lambda: None,
+        get_clock=lambda: SimpleNamespace(time=lambda: 0.0),
+    )
+
+
 # --- 1. calls in a course room of two apply both ways ---
 
 
@@ -91,10 +115,9 @@ class _PairApi:
             get_local_current_membership_for_user_in_room=self._membership,
             get_event=AsyncMock(return_value=None),
         )
-        self._hs = SimpleNamespace(
-            get_datastores=lambda: SimpleNamespace(main=self.main),
-            get_storage_controllers=lambda: None,
-        )
+        self.server_name = "x"
+        self._hs = hs(self.main)
+        self.delayed_background_call = _Delayed()
 
     async def _joined(self, room_id: str) -> List[str]:
         return list(self.members)
@@ -114,11 +137,14 @@ class _PairApi:
 
 
 class _PairStore:
-    async def managed_rows(self) -> List[Tuple[str, str]]:
-        return [(STUDENT, ROOM)]
+    def watch_managed(self, watcher: Any) -> None:
+        pass
 
     async def managing_courses(self, user_ids: Any) -> Dict[str, List[str]]:
         return {STUDENT: [ROOM]} if STUDENT in user_ids else {}
+
+    async def asked_courses(self, user_id: str) -> List[str]:
+        return []
 
 
 class _PairAdmins:
@@ -145,14 +171,23 @@ def send(sender: str, type: str = "m.call.invite") -> Any:
     return SimpleNamespace(sender=sender, room_id=CHAT, type=type, redacts=None)
 
 
-CALLS_OFF = (Codes.FORBIDDEN, {"org.pangea.control": "in_course.calls"})
+def calls_off(by: str) -> Any:
+    return (
+        Codes.FORBIDDEN,
+        {"org.pangea.control": "in_course.calls", "org.pangea.control_by": by},
+    )
 
 
 class TestCallsBothWaysInACourseRoomOfTwo(IsolatedAsyncioTestCase):
     async def test_a_classmates_call_to_the_student_is_refused(self) -> None:
         controls = pair_controls((STUDENT, OTHER))
-        self.assertEqual(await controls.check_event_for_spam(send(OTHER)), CALLS_OFF)
-        self.assertEqual(await controls.check_event_for_spam(send(STUDENT)), CALLS_OFF)
+        # The classmate is refused by the student's course: "them".
+        self.assertEqual(
+            await controls.check_event_for_spam(send(OTHER)), calls_off("them")
+        )
+        self.assertEqual(
+            await controls.check_event_for_spam(send(STUDENT)), calls_off("you")
+        )
         # Only calls: a message in the course room is the room's to allow.
         message = send(OTHER, "m.room.message")
         self.assertEqual(await controls.check_event_for_spam(message), "NOT_SPAM")
@@ -192,10 +227,7 @@ class TestRestoreIsolatedPerRoom(IsolatedAsyncioTestCase):
             ),
         )
         api = SimpleNamespace(
-            _hs=SimpleNamespace(
-                get_datastores=lambda: SimpleNamespace(main=main),
-                get_storage_controllers=lambda: None,
-            )
+            server_name="x", _hs=hs(main), delayed_background_call=_Delayed()
         )
         joiner = _RestoreJoiner()
         with patch(CHAT_COURSES):
@@ -239,7 +271,7 @@ class _FlakyJoiner:
 
 
 class TestFailedRestoreRetriedOnTheNextTick(IsolatedAsyncioTestCase):
-    async def test_the_next_refresh_retries_until_it_succeeds(self) -> None:
+    async def test_a_failed_restore_is_retried_until_it_succeeds(self) -> None:
         main = SimpleNamespace(
             get_rooms_for_user=AsyncMock(return_value=set()),
             get_rooms_for_local_user_where_membership_is=AsyncMock(
@@ -250,11 +282,11 @@ class TestFailedRestoreRetriedOnTheNextTick(IsolatedAsyncioTestCase):
             ),
         )
         jobs: List[Any] = []
+        delayed = _Delayed()
         api = SimpleNamespace(
-            _hs=SimpleNamespace(
-                get_datastores=lambda: SimpleNamespace(main=main),
-                get_storage_controllers=lambda: None,
-            ),
+            server_name="x",
+            _hs=hs(main),
+            delayed_background_call=delayed,
             run_as_background_process=lambda _, f, *a: jobs.append(f(*a)),
             get_room_state=AsyncMock(return_value={}),
         )
@@ -264,16 +296,19 @@ class TestFailedRestoreRetriedOnTheNextTick(IsolatedAsyncioTestCase):
         controls._courses = cast(Any, _Owned())
 
         async def tick() -> None:
-            await controls._refresh_or_report()
+            await delayed.run()
             await asyncio.gather(*jobs)
             jobs.clear()
 
         with patch(CONTROLS_REPORT):
             await controls.reconcile(OTHER)
         self.assertEqual(joiner.joined, [])
+        # The failure schedules one retry; nothing runs on a timer otherwise.
+        self.assertEqual(len(delayed.calls), 1)
         await tick()
         self.assertEqual(joiner.joined, ["!a:x"])
-        # A success clears it: the following tick reconciles no one.
+        # A success clears it: no further retry is scheduled.
+        self.assertEqual(delayed.calls, [])
         await tick()
         self.assertEqual(joiner.joined, ["!a:x"])
 
@@ -286,9 +321,10 @@ class TestFailedRestoreRetriedOnTheNextTick(IsolatedAsyncioTestCase):
         with patch.object(controls, "reconcile", reconcile):
             with patch(CONTROLS_REPORT):
                 await controls._reconcile_all([STUDENT])
-            await controls._refresh_or_report()
+            await api.delayed_background_call.run()
             await asyncio.gather(*jobs)
         self.assertEqual(reconcile.await_count, 2)
+        self.assertEqual(api.delayed_background_call.calls, [])
 
     async def test_a_failed_take_out_is_retried_too(self) -> None:
         controls = pair_controls((STUDENT, OTHER))
@@ -318,7 +354,9 @@ class TestFailedRestoreRetriedOnTheNextTick(IsolatedAsyncioTestCase):
         with patch(CONTROLS_REPORT):
             await controls.reconcile(STUDENT)
         self.assertEqual(left, [])
-        await controls._refresh_or_report()
+        # One retry for the student, however many of their rooms failed.
+        self.assertEqual(len(api.delayed_background_call.calls), 1)
+        await api.delayed_background_call.run()
         await asyncio.gather(*jobs)
         self.assertEqual(left, ["!x:x"])
 
@@ -441,7 +479,7 @@ class _RouteBase(_Base):
             self.h.admins,
             self.h.accounts,
             self.h.claims.unmanaged,
-            True,
+            verified_educator,
             cast(Controls, self.controls),
             cast(Any, self.graduation),
         )
@@ -485,7 +523,7 @@ class TestSetupRepeatable(_RouteBase):
         self.assertEqual(self.controls.reconciled, [[STUDENT]])
         self.assertEqual(
             (await self.ledger())[-1][2:],
-            ("control_changed", "unknown", "outside.other_courses=on"),
+            ("control_changed", None, "outside.other_courses=on"),
         )
 
     async def test_a_later_change_asks_no_one_managed_since(self) -> None:
@@ -621,7 +659,7 @@ class TestGraduationRetryRepairs(_Base):
             run_as_background_process=lambda _, f, *a: jobs.append(f(*a)),
         )
         graduation = Graduation(
-            api, self.h.admins, SimpleNamespace(reconcile=AsyncMock())
+            api, self.h.admins, SimpleNamespace(reconcile=AsyncMock()), self.store
         )
         graduation._courses = cast(
             Any,
@@ -635,7 +673,7 @@ class TestGraduationRetryRepairs(_Base):
             self.h.admins,
             self.h.accounts,
             self.h.claims.unmanaged,
-            True,
+            verified_educator,
             cast(Controls, FakeControls()),
             graduation,
         )
@@ -683,7 +721,7 @@ class TestUnshareKeepsALaterShare(_Base):
             get_room_state=room_state,
             update_room_membership=leave,
         )
-        graduation = Graduation(api, self.h.admins, None)
+        graduation = Graduation(api, self.h.admins, None, self.store)
         await graduation._unshare(CHAT, STUDENT, ROOM, 100)
         self.assertEqual(left, [old_admin])
 
@@ -737,11 +775,16 @@ class TestPowerLevelsSerialized(_Base):
             is_mine=lambda _: True,
         )
         self.h.main.get_room_max_stream_ordering = lambda: 0
-        graduation = Graduation(api, self.h.admins, None)
+        graduation = Graduation(api, self.h.admins, None, self.store)
         graduation._levels = cast(Any, AsyncioLocks())
-        first = asyncio.ensure_future(graduation._read_only(ROOM, STUDENT))
+        for user in (STUDENT, OTHER):
+            await self.store.start_managed(
+                ROOM, user, actor="system", via="code", joined_at_ms=1, now_ms=2
+            )
+        await self.store.graduate(ROOM, None, TEACHER, 3)
+        first = asyncio.ensure_future(graduation._read_only(ROOM, STUDENT, ROOM))
         await settle()
-        second = asyncio.ensure_future(graduation._read_only(ROOM, OTHER))
+        second = asyncio.ensure_future(graduation._read_only(ROOM, OTHER, ROOM))
         await settle()
         gate.set()
         await asyncio.gather(first, second)
@@ -773,3 +816,8 @@ class TestGraduationWriteIsConditional(_Base):
         assert record is not None
         self.assertEqual((record["status"], record["graduated_by"]), ("moved", None))
         self.assertNotIn("graduated", [row[2] for row in await self.ledger()])
+
+
+async def verified_educator(user_id: str) -> bool:
+    """Every caller is a verified educator (the check is tested on its own)."""
+    return True

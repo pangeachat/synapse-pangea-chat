@@ -25,6 +25,12 @@ from synapse.module_api import ModuleApi
 from synapse.types import UserID, create_requester
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.protected_refusal import (
+    acting_for,
+    control_by,
+    control_of,
+    refusal_body,
+)
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 
 if TYPE_CHECKING:
@@ -105,10 +111,12 @@ class EnsureDirectMessage(Resource):
                 )
                 return
 
-            result = await self._ensure_direct_message_room(
-                requester=requester,
-                user_ids=canonical_user_ids,
-            )
+            # Judged for the admin caller, a party to neither side.
+            with acting_for(requester_id):
+                result = await self._ensure_direct_message_room(
+                    requester=requester,
+                    user_ids=canonical_user_ids,
+                )
             logger.info(
                 "ensure_direct_message action=%s created=%s reused=%s "
                 "m_direct_updated_count=%d power_levels_updated=%s",
@@ -139,7 +147,18 @@ class EnsureDirectMessage(Resource):
                 {"error": "Unauthorized", "errcode": "M_UNAUTHORIZED"},
                 send_cors=True,
             )
-        except Exception:
+        except Exception as e:
+            control = control_of(e)
+            if control is not None:
+                # silent-ok: a Protected course managing one of the two refused the direct message, answered 403 naming the control
+                logger.info("ensure_direct_message refused by the control %s", control)
+                respond_with_json(
+                    request,
+                    403,
+                    refusal_body(control, control_by(e)),
+                    send_cors=True,
+                )
+                return
             logger.exception("Error ensuring direct message room")
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
