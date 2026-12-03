@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 from unittest.mock import patch
 
 from synapse.api.errors import Codes
@@ -213,9 +213,11 @@ class _Api:
         self._contents = contents
         self.main = _Main()
         self.state_reads = 0
+        self.server_name = "hs"
         self._hs = SimpleNamespace(
             get_datastores=lambda: SimpleNamespace(main=self.main),
             get_storage_controllers=lambda: None,
+            get_clock=lambda: SimpleNamespace(time=lambda: 0.0),
         )
 
     async def get_room_state(self, room_id: str, keys: Any) -> Dict[Any, Any]:
@@ -225,21 +227,21 @@ class _Api:
 
 
 class _Store:
+    # Every (user, course) with a managed record: only A and B are Protected.
+    ROWS: Dict[str, List[str]] = {"@s:hs": [A, B, OTHER], "@seat:hs": [OTHER]}
+
     def __init__(self) -> None:
         self.calls: List[str] = []
         self.broken = False
 
-    async def managed_rows(self) -> List[Tuple[str, str]]:
-        self.calls.append("managed_rows")
-        if self.broken:
-            raise RuntimeError("down")
-        return [("@s:hs", A), ("@s:hs", B), ("@s:hs", OTHER), ("@seat:hs", OTHER)]
+    def watch_managed(self, watcher: Any) -> None:
+        pass
 
     async def managing_courses(self, user_ids: Any) -> Dict[str, List[str]]:
         self.calls.append("managing_courses")
         if self.broken:
             raise RuntimeError("down")
-        return {"@s:hs": [A, B, OTHER]} if "@s:hs" in user_ids else {}
+        return {u: self.ROWS[u] for u in user_ids if u in self.ROWS}
 
     async def asked_courses(self, user_id: str) -> List[str]:
         self.calls.append("asked_courses")
@@ -299,8 +301,8 @@ class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
         ]
 
     async def test_unmanaged_actions_read_nothing_once_loaded(self) -> None:
-        await self.controls.refresh()
-        self.assertEqual(await self.controls.known(), frozenset({"@s:hs"}))
+        for user, managed in (("@s:hs", True), ("@seat:hs", False), (U, False)):
+            self.assertEqual(await self.controls.is_managed(user), managed)
         self.store.calls.clear()
         self.api.state_reads = 0
         # A seat claimant of a non-Protected course is not managed; a group
@@ -315,15 +317,17 @@ class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.actions(U, V), ["NOT_SPAM"] * 5)
         self.assertTrue(report.called)
         self.store.calls.clear()
-        self.controls._managed = None
         with patch(REPORT):
             status = await self.controls.status(U)
         self.assertEqual(status["courses"], [])
-        # The failed first read is not retried by each request.
-        self.assertEqual(self.store.calls, ["managed_rows"])
+        # A failed read is not kept: with no timer to correct it, keeping it
+        # would leave a managed student unenforced until their next write.
+        self.assertEqual(self.store.calls, ["managing_courses"])
+        self.store.broken = False
+        self.assertTrue(await self.controls.is_managed("@s:hs"))
 
     async def test_a_managed_party_is_refused_when_the_store_fails(self) -> None:
-        await self.controls.refresh()
+        self.assertTrue(await self.controls.is_managed("@s:hs"))
         self.store.broken = True
         with patch(REPORT):
             answers = await self.actions("@s:hs", U)
@@ -335,11 +339,23 @@ class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
                 UNAVAILABLE_ANSWER,
             )
 
-    async def test_the_modules_own_writes_add_to_the_set(self) -> None:
-        await self.controls.refresh()
-        with patch.object(self.api, "run_as_background_process", create=True):
-            self.controls.reconcile_later([W])
-        self.assertIn(W, await self.controls.known())
+    async def test_the_modules_own_writes_drop_the_users_they_change(self) -> None:
+        # The store's write calls the watcher in its transaction (the real
+        # store's every write path: test_protected_managed_cache_unit).
+        self.assertFalse(await self.controls.is_managed(W))
+        self.store.ROWS = {**_Store.ROWS, W: [A]}
+        self.assertFalse(await self.controls.is_managed(W))
+        streamed: List[Any] = []
+        self.api.main._send_invalidation_to_replication = (
+            lambda txn, name, keys: streamed.append((name, keys))
+        )
+        txn = SimpleNamespace(call_after=lambda f, *a: f(*a))
+        self.controls._managed_changed(txn, [W, W])
+        self.assertEqual(
+            streamed,
+            [("synapse_pangea_chat.student_invitations.controls.managed_lookup", (W,))],
+        )
+        self.assertTrue(await self.controls.is_managed(W))
 
     async def test_protected_courses_for_the_safety_page(self) -> None:
         # Only the Protected courses managing the sender, the one they are

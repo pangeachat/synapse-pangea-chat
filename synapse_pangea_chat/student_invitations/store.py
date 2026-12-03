@@ -38,7 +38,7 @@ Emails never leave this file in a log line or an exception message.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from synapse.storage.engines import PostgresEngine
 
@@ -206,6 +206,9 @@ EVENTS_PAGE = 100
 
 # (lti_issuer, lti_context_id, lti_user_id): a Canvas identity.
 CanvasIdentity = Tuple[str, str, str]
+# Called inside a transaction that may have changed these users' managed
+# records (``watch_managed``).
+ManagedWatcher = Callable[[Any, Sequence[str]], None]
 
 SOURCE_CANVAS = "canvas"
 # A concurrent import can beat this one to a row once per learner it shares;
@@ -269,6 +272,20 @@ class StudentInvitationStore:
     def __init__(self, homeserver: Any) -> None:
         self.db = homeserver.get_datastores().main.db_pool
         self._ready = False
+        self._managed_watchers: List[ManagedWatcher] = []
+
+    def watch_managed(self, watcher: ManagedWatcher) -> None:
+        """Call ``watcher(txn, user_ids)`` inside every transaction that may
+        change whether a ``pangea_managed_account`` record manages those users,
+        so a cache of who is managed is dropped with the write itself, never
+        apart from it (``controls.py``). Every such write is in this file."""
+        self._managed_watchers.append(watcher)
+
+    def _managed_changed(self, txn: Any, user_ids: Sequence[str]) -> None:
+        if not user_ids:
+            return
+        for watcher in self._managed_watchers:
+            watcher(txn, user_ids)
 
     async def ensure(self) -> None:
         if self._ready:
@@ -529,19 +546,6 @@ class StudentInvitationStore:
 
         return await self.db.runInteraction("pangea_managed_account_room", select)
 
-    async def managed_rows(self) -> List[Tuple[str, str]]:
-        """Every (user, course) with a managed record."""
-        await self.ensure()
-
-        def select(txn: Any) -> List[Tuple[str, str]]:
-            txn.execute(
-                "SELECT user_id, course_room_id FROM pangea_managed_account"
-                " WHERE status = 'managed'"
-            )
-            return [(row[0], row[1]) for row in txn.fetchall()]
-
-        return await self.db.runInteraction("pangea_managed_account_all", select)
-
     async def managing_courses(self, user_ids: Sequence[str]) -> Dict[str, List[str]]:
         """The courses managing each of ``user_ids``; users not managed are
         left out."""
@@ -583,6 +587,7 @@ class StudentInvitationStore:
         await self.ensure()
 
         def write(txn: Any) -> bool:
+            self._managed_changed(txn, [user_id])
             return _insert_managed(
                 txn,
                 user_id,
@@ -612,6 +617,7 @@ class StudentInvitationStore:
         await self.ensure()
 
         def write(txn: Any) -> List[str]:
+            self._managed_changed(txn, [user_id for user_id, _, _ in members])
             return [
                 user_id
                 for user_id, via, joined_at_ms in members
@@ -644,6 +650,7 @@ class StudentInvitationStore:
         await self.ensure()
 
         def write(txn: Any) -> Optional[str]:
+            self._managed_changed(txn, [user_id])
             record = _record(txn, user_id, room_id)
             if record is None or record["status"] not in from_statuses:
                 return None
@@ -784,6 +791,7 @@ class StudentInvitationStore:
                 (room_id,),
             )
             rows = [r for r in txn.fetchall() if user_ids is None or r[0] in user_ids]
+            self._managed_changed(txn, [user_id for user_id, _ in rows])
             graduated: List[str] = []
             for user_id, via in rows:
                 # Still managed: a concurrent graduation or move since the
@@ -886,6 +894,7 @@ class StudentInvitationStore:
         await self.ensure()
 
         def write(txn: Any) -> bool:
+            self._managed_changed(txn, [user_id])
             txn.execute(
                 "UPDATE pangea_managed_account SET status = 'moved'"
                 " WHERE user_id = ? AND course_room_id = ? AND status = 'managed'",
@@ -1387,6 +1396,7 @@ class StudentInvitationStore:
                 return "not_joined"
             if row["claimant"] != user_id:
                 return "not_joined"
+            self._managed_changed(txn, [user_id])
             # A claimant who was an admin at the claim: management starts
             # now, recorded with how they joined (unknown for a claim made
             # before that was kept).
@@ -1585,6 +1595,8 @@ class StudentInvitationStore:
                 now_ms=now_ms,
                 invitation_id=invitation_id,
             )
+            if managed:
+                self._managed_changed(txn, [user_id])
             if managed and ask:
                 _ask(
                     txn,
