@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple, cast
 from unittest.mock import patch
 
-from synapse_pangea_chat.joined_via import JOINED_VIA, REMOVED_BY, module_write
+from synapse_pangea_chat.joined_via import JOINED_VIA, module_write
 from synapse_pangea_chat.student_invitations import protected_api
 from synapse_pangea_chat.student_invitations.controls import Controls
 from synapse_pangea_chat.student_invitations.protected import (
@@ -252,13 +252,11 @@ class TestHowJoined(_Base):
 class TestJoinRecords(_Base):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
-        self.started: List[str] = []
         self.regained: List[Tuple[str, str]] = []
         self.callback = ManagedMembership(
             self.h.api,
             self.store,
             self.h.claims.unmanaged,
-            self.started.extend,
             lambda room, user: self.regained.append((room, user)),
         )
         self.events.add(
@@ -281,38 +279,8 @@ class TestJoinRecords(_Base):
             await self.ledger(),
             [(STUDENT, "system", "management_started", "code", None)],
         )
-        # Starting management applies the controls to the student's rooms.
-        self.assertEqual(self.started, [STUDENT])
         # Starting management gives back anything graduation took.
         self.assertEqual(self.regained, [(ROOM, STUDENT)])
-        # So does a power level change, which can make a student an admin.
-        levels = event("m.room.power_levels", {"users": {STUDENT: 100}})
-        await self.callback.on_new_event(levels, state(True))
-        await self.callback.on_new_event(levels, state(False))
-        self.assertEqual(self.started, [STUDENT, STUDENT])
-
-    async def test_the_controls_taking_out_or_putting_back_are_not_recorded(self):
-        # A graduate put back into the course's rooms is not managed again,
-        # and the controls' own leave and rejoin write no ledger rows.
-        await self.store.start_managed(
-            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=1
-        )
-        await self.store.graduate(ROOM, [STUDENT], TEACHER, 2)
-        rows = len(await self.ledger())
-        await self.on(
-            member(
-                STUDENT,
-                "leave",
-                content={REMOVED_BY: "outside.other_courses"},
-                replaces="$joined",
-            )
-        )
-        await self.on(member(STUDENT, "join", content={JOINED_VIA: "restored"}))
-        record = await self.store.managed_record(STUDENT, ROOM)
-        assert record is not None
-        self.assertEqual(record["status"], "graduated")
-        self.assertEqual(len(await self.ledger()), rows)
-        self.assertEqual(self.started, [])
 
     async def test_a_failed_record_is_retried_once_then_reported(self):
         real, calls = self.store.start_managed, []
@@ -552,15 +520,11 @@ class TestExistingAccountConsent(_Base):
         # Sign-in does not claim it either.
         await self.h.claims.claim_matching_for(STUDENT)
         self.assertEqual((await self.h.row(ident))["state"], "invited")
-        claimed: List[str] = []
-        self.h.claims.claimed = claimed.append
         status, body = await self.h.handlers.open(STUDENT, ident, consent=True)
         self.assertEqual((status, body["result"]), (200, "claimed"))
         record = await self.store.managed_record(STUDENT, ROOM)
         assert record is not None
         self.assertEqual((record["status"], record["joined_via"]), ("managed", "email"))
-        # The controls then apply to the rooms the claimant is already in.
-        self.assertEqual(claimed, [STUDENT])
 
     async def test_a_new_account_or_a_course_that_is_not_protected_claims_at_once(
         self,
@@ -570,16 +534,16 @@ class TestExistingAccountConsent(_Base):
         await self.h.claims.claim_matching_for(STUDENT)
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "joined")
 
-    async def test_a_claim_in_a_course_that_is_not_protected_applies_no_controls(
+    async def test_a_claim_in_a_course_that_is_not_protected_gives_nothing_back(
         self,
     ):
         self.h.admins.protected.clear()
-        claimed: List[str] = []
-        self.h.claims.claimed = claimed.append
+        regained: List[Tuple[str, str]] = []
+        self.h.claims.regained = lambda room, user: regained.append((room, user))
         (inv,) = await self.h.add(INVITED)
         await self.h.claims.claim_matching_for(STUDENT)
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "joined")
-        self.assertEqual(claimed, [])
+        self.assertEqual(regained, [])
 
     async def test_a_claim_gives_back_what_graduation_took(self) -> None:
         regained: List[Tuple[str, str]] = []
@@ -691,16 +655,6 @@ class TestCourseManagementRoute(_Base):
             cast(Any, None),
         )
 
-    async def test_a_course_that_is_not_protected_moves_no_one(self):
-        # Its seat claimants have managed records, but no Protected course.
-        await self.store.start_managed(
-            ROOM, STUDENT, actor="system", via="email", joined_at_ms=1, now_ms=1
-        )
-        status, _ = await self.handlers(True).set(
-            TEACHER, {"room_id": ROOM, "outside": {"other_courses": True}}
-        )
-        self.assertEqual((status, self.controls.reconciled), (200, []))
-
     async def test_only_a_verified_educator_makes_a_course_protected(self):
         status, body = await self.handlers(False).set(
             TEACHER, {"room_id": ROOM, "protected": True}
@@ -783,10 +737,12 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual((flag["type"], flag_by_module), (COURSE_MANAGEMENT, True))
         self.assertEqual(management(flag["content"]), flag["content"])
         self.assertTrue(flag["content"]["outside"]["dms"])
-        # No managed student yet: the control change is still one course-level row.
+        # No managed student yet: the course made Protected and the control
+        # change are each one course-level row, naming who did it.
         self.assertEqual(
             await self.ledger(),
             [
+                (None, TEACHER, "control_changed", None, "protected=on"),
                 (None, TEACHER, "control_changed", None, "outside.dms=on"),
                 (STUDENT, TEACHER, "management_asked", "unknown", None),
             ],
@@ -803,10 +759,6 @@ class TestCourseManagementRoute(_Base):
             (None, TEACHER, "control_changed", None, "in_course.calls=off"),
         )
         self.assertEqual(len(self.fake.sent), 4)  # nor knock nor settings rewritten
-        # Only a change to joining courses moves students between rooms.
-        self.assertEqual(self.controls.reconciled, [])
-        await h.set(TEACHER, {"room_id": ROOM, "outside": {"other_courses": True}})
-        self.assertEqual(self.controls.reconciled, [[STUDENT]])
         status, body = await h.set(TEACHER, {"room_id": ROOM, "protected": False})
         self.assertEqual((status, body["errcode"]), (409, "ORG.PANGEA.PROTECTED_STAYS"))
         status, _ = await h.set(TEACHER, {"room_id": ROOM, "outside": {"dms": "on"}})
@@ -890,7 +842,6 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual((await h.manage(TEACHER, args))[0], 403)
         self.h.main.server_admins.add("@ops:x")
         self.assertEqual(await h.manage("@ops:x", args), (200, {"managed": [STUDENT]}))
-        self.assertEqual(self.controls.reconciled, [[STUDENT]])
         self.assertEqual(
             await h.mine(STUDENT),
             (200, {"user": STUDENT, "graduations": [], "asked": []}),
@@ -899,7 +850,6 @@ class TestCourseManagementRoute(_Base):
 
 class FakeControls:
     def __init__(self) -> None:
-        self.reconciled: List[List[str]] = []
         # (student, course) for each removal after a decline.
         self.removed: List[Tuple[str, str]] = []
         self.fail_removal = False
@@ -909,9 +859,6 @@ class FakeControls:
         if self.fail_removal:
             raise RuntimeError("kick failed")
         return 2
-
-    def reconcile_later(self, user_ids: Any) -> None:
-        self.reconciled.append(list(user_ids))
 
     async def status(self, user_id: str) -> Dict[str, Any]:
         return {"user": user_id}

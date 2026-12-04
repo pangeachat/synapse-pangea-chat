@@ -6,14 +6,12 @@ records and ledger rows its memberships write. The controls are enforced in
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from synapse_pangea_chat.joined_via import (
     JOINED_VIA,
-    REMOVED_BY,
     VIA_CLAIM,
     VIA_INSTRUCTOR,
-    VIA_RESTORED,
     is_module_write,
 )
 from synapse_pangea_chat.student_invitations.claim import now_ms
@@ -94,7 +92,7 @@ async def protected_since(main: Any, event: Optional[Any]) -> Optional[int]:
 class ProtectedRules:
     """Refuses, before an event is stored: a ``pangea.course_management``
     event that turns protection off, even the module's; one, or a
-    ``joined_via`` or ``removed_by`` mark, the module did not write; the redaction of a ``pangea.course_management`` event; and in a
+    ``joined_via`` mark, the module did not write; the redaction of a ``pangea.course_management`` event; and in a
     Protected course, a join rule other than ``knock``, course settings that
     stop requiring analytics access, redacting either of them and listing it
     in the room directory."""
@@ -131,9 +129,7 @@ class ProtectedRules:
             return _ALLOW
         if event.type == COURSE_MANAGEMENT:
             return _REFUSE
-        if event.type == "m.room.member" and (
-            JOINED_VIA in event.content or REMOVED_BY in event.content
-        ):
+        if event.type == "m.room.member" and JOINED_VIA in event.content:
             return _REFUSE
         if event.type == "m.room.join_rules" and event.get_state_key() == "":
             if is_protected(state) and event.content.get("join_rule") != KNOCK:
@@ -189,11 +185,9 @@ async def how_joined(main: Any, member: Any) -> Tuple[str, int]:
 
 
 class ManagedMembership:
-    """The ``on_new_event`` callback for member and power level events of a
-    Protected course. Never raises into event persistence: a failure is
-    retried once, then reported. ``reconcile(user_ids)`` applies the controls
-    to students whose management starts or whose admin status may change;
-    ``regained(room_id, user_id)`` gives a graduate managed again by a new
+    """The ``on_new_event`` callback for member events of a Protected course.
+    Never raises into event persistence: a failure is retried once, then
+    reported. ``regained(room_id, user_id)`` gives a graduate managed again by a new
     join back what graduation took, run whenever a join starts management."""
 
     def __init__(
@@ -201,28 +195,22 @@ class ManagedMembership:
         api: Any,
         store: StudentInvitationStore,
         unmanaged: Any,
-        reconcile: Callable[[List[str]], None],
         regained: Callable[[str, str], None],
     ) -> None:
         self._main = api._hs.get_datastores().main
         self._store = store
         # (room_id, user_id) -> whether this member is never managed here.
         self._unmanaged = unmanaged
-        self._reconcile = reconcile
         self._regained = regained
 
     async def on_new_event(self, event: Any, state: StateMap) -> None:
         if not is_protected(state):
             return
-        if event.type == "m.room.power_levels" and event.state_key == "":
-            work = self._on_levels
-        elif event.type == "m.room.member" and isinstance(event.state_key, str):
-            work = self._on_member
-        else:
+        if event.type != "m.room.member" or not isinstance(event.state_key, str):
             return
         for attempt in (1, 2):
             try:
-                await work(event)
+                await self._on_member(event)
                 return
             except Exception as error:
                 if attempt == 2:
@@ -232,18 +220,9 @@ class ManagedMembership:
                         room=event.room_id,
                     )
 
-    async def _on_levels(self, event: Any) -> None:
-        records = await self._store.managed_in_room(event.room_id)
-        self._reconcile([r["user_id"] for r in records if r["status"] == MANAGED])
-
     async def _on_member(self, event: Any) -> None:
         room_id, user_id = event.room_id, event.state_key
         membership = event.content.get("membership")
-        if event.content.get(JOINED_VIA) == VIA_RESTORED or REMOVED_BY in event.content:
-            # The controls taking a student out of a room or putting them
-            # back: neither is the student joining or leaving, so neither
-            # starts management (a graduate stays graduated) nor writes a row.
-            return
         prior = await prior_member(self._main, event)
         before = prior.content.get("membership") if prior is not None else None
         if membership == "join" and before != "join":
@@ -275,7 +254,6 @@ class ManagedMembership:
                 now_ms=now_ms(),
             ):
                 logger.info("Managed record started in %s by a join", room_id)
-                self._reconcile([user_id])
                 self._regained(room_id, user_id)
             return
         if membership == "ban" and before != "ban":

@@ -85,20 +85,13 @@ class InRoomTest(unittest.TestCase):
         b_on = course(B, outside={OTHER_COURSES: True})
         self.assertIsNone(in_room([course(A), b_on], CHAT, (A, OTHER)))
 
-    def test_an_asking_course_lifts_nothing_but_its_own_removal(self) -> None:
-        # Without ``own`` (joining, sending, inviting), a course that is only
-        # asking is another course to managing course A.
+    def test_an_asking_course_is_another_course_until_accepted(self) -> None:
+        # A course only asking the student is another course to managing
+        # course A, alone or sharing a room with any other course.
         self.assertEqual(in_room([course(A)], CHAT, (B,)), "outside.other_courses")
-        # ``own`` (the removal path) keeps the student in the asking course's
-        # own rooms while the ask is pending.
-        self.assertIsNone(in_room([course(A)], CHAT, (B,), own=(B,)))
-        self.assertIsNone(in_room([course(A)], B, (B,), own=(B,)))
-        # Never a room shared with a course outside, nor any other course.
+        self.assertEqual(in_room([course(A)], B, (B,)), "outside.other_courses")
         self.assertEqual(
-            in_room([course(A)], CHAT, (B, OTHER), own=(B,)), "outside.other_courses"
-        )
-        self.assertEqual(
-            in_room([course(A)], CHAT, (OTHER,), own=(B,)), "outside.other_courses"
+            in_room([course(A)], CHAT, (B, OTHER)), "outside.other_courses"
         )
 
     def test_controls_skip_a_course_the_student_is_admin_of(self) -> None:
@@ -243,10 +236,6 @@ class _Store:
             raise RuntimeError("down")
         return {u: self.ROWS[u] for u in user_ids if u in self.ROWS}
 
-    async def asked_courses(self, user_id: str) -> List[str]:
-        self.calls.append("asked_courses")
-        return []
-
 
 class _Admins:
     async def is_course_admin(self, room_id: str, user_id: str) -> bool:
@@ -259,7 +248,7 @@ class ManagingTest(unittest.IsolatedAsyncioTestCase):
         # course's record makes its controls apply.
         api = _Api({A: {"protected": True}, B: {"protected": True}, OTHER: {}})
         with patch(CHAT_COURSES):
-            controls = Controls(api, _Store(), _Admins(), None, ())
+            controls = Controls(api, _Store(), _Admins(), ())
         managing = await controls.managing(["@s:hs"])
         self.assertEqual(
             [(c.room_id, c.is_admin) for c in managing["@s:hs"]],
@@ -286,7 +275,7 @@ class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
         self.api = _Api({A: {"protected": True}, B: {"protected": True}})
         self.store = _Store()
         with patch(CHAT_COURSES):
-            self.controls = Controls(self.api, self.store, _Admins(), None, ())
+            self.controls = Controls(self.api, self.store, _Admins(), ())
 
     async def actions(self, user: str, other: str) -> List[Any]:
         send = SimpleNamespace(

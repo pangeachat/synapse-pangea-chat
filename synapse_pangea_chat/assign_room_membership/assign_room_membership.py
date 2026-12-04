@@ -194,9 +194,9 @@ class AssignRoomMembership(Resource):
         """Join a local account to a room server-side, as this endpoint's
         ``force_join`` does: a no-op when already joined, refused when banned.
         Shared with the student invitation claim, so the join names it
-        (``joined_via``): the claim records its own management. The
-        Protected course controls put a student back with no name, and not
-        rate limited (``set_membership``)."""
+        (``joined_via``): the claim records its own management.
+        ``ratelimit`` False joins without the rate limit
+        (``set_membership``)."""
         return await self._assign_user(
             requester=None,
             room_id=room_id,

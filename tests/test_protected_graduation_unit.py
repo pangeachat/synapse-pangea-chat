@@ -94,13 +94,11 @@ class TestGraduationRecord(_Managed):
 
     async def test_a_later_join_of_the_course_manages_again(self) -> None:
         await self.store.graduate(ROOM, [STUDENT], TEACHER, 10)
-        started: List[str] = []
         regained: List[Tuple[str, str]] = []
         callback = ManagedMembership(
             self.h.api,
             self.store,
             self.h.claims.unmanaged,
-            started.extend,
             lambda room, user: regained.append((room, user)),
         )
         self.h.main.membership[(ROOM, STUDENT)] = "join"
@@ -110,7 +108,6 @@ class TestGraduationRecord(_Managed):
         record = await self.store.managed_record(STUDENT, ROOM)
         assert record is not None
         self.assertEqual(record["status"], "managed")
-        self.assertEqual(started, [STUDENT])
         self.assertEqual(await self.store.unseen_graduations(STUDENT), [])
         self.assertEqual((await self.ledger())[-1][2], "management_started")
 
@@ -121,7 +118,6 @@ class TestGraduationRecord(_Managed):
             self.h.api,
             self.store,
             self.h.claims.unmanaged,
-            lambda _: None,
             lambda room, user: regained.append((room, user)),
         )
         claim = member(STUDENT, "join", ts=20, content={JOINED_VIA: "claim"})
@@ -226,7 +222,7 @@ class TestRegained(_Base):
             create_and_send_event_into_room=self.send,
         )
         self.h.main.get_room_max_stream_ordering = lambda: 0
-        self.graduation = Graduation(api, self.h.admins, _Reconcile(), self.store)
+        self.graduation = Graduation(api, self.h.admins, self.store)
         self.graduation._courses = cast(Any, _OwnedBy({ROOM, OTHER_ROOM}))
         await self.store.start_managed(
             ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=2
@@ -273,11 +269,6 @@ class _Courses:
         return 0
 
 
-class _Reconcile:
-    async def reconcile(self, user_id: str) -> None:
-        return None
-
-
 class TestGraduationEffects(_Base):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -294,7 +285,7 @@ class TestGraduationEffects(_Base):
 
         self.h.main.get_rooms_for_user = rooms
         self.h.main.get_room_max_stream_ordering = lambda: 0
-        self.graduation = Graduation(api, self.h.admins, _Reconcile(), self.store)
+        self.graduation = Graduation(api, self.h.admins, self.store)
         self.graduation._courses = cast(Any, _Courses())
 
     async def room_state(self, room_id: str, event_filter: Any) -> Dict:
@@ -411,7 +402,6 @@ class TestGraduationRoutes(_Managed):
         self.assertEqual((await self.p.move(TEACHER, body))[0], 403)
         self.h.main.server_admins.add(OPS)
         self.assertEqual(await self.p.move(OPS, body), (200, {"moved": True}))
-        self.assertEqual(self.controls.reconciled, [[STUDENT]])
         self.assertEqual((await self.p.move(OPS, body))[0], 404)
         same = {**body, "to_room_id": ROOM}
         self.assertEqual((await self.p.move(OPS, same))[0], 400)

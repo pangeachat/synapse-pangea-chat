@@ -330,6 +330,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.becomes(
             lambda: self.ledger(room, t_token),
             [
+                (None, "control_changed", None),  # made Protected
                 (early, "management_asked", "unknown"),
                 (coder, "management_started", "code"),
                 (asker, "management_started", "request"),
@@ -430,6 +431,8 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         other_chat = self.chat(other, o_token, server)
         for room in (other, other_chat):
             self.ok("POST", f"/_matrix/client/v3/join/{quote(room)}", s_token, body={})
+        said = self.send(other_chat, s_token)
+        self.assertEqual(said.status_code, 200, said.text)
 
         # Protected course A; the student and a classmate join by invitation.
         course = self.course(t_token)
@@ -443,11 +446,42 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             )
             self.ok("POST", f"/_matrix/client/v3/join/{quote(course)}", token, body={})
 
-        # Managed: taken out of the other course, which they cannot rejoin,
-        # browse, or create.
-        self.membership_becomes(other_chat, student, o_token, "leave")
-        self.membership_becomes(other, student, o_token, "leave")
-        self.refused(self.join(other_chat, s_token), "outside.other_courses")
+        # Managed: still a member of the other course, so its teacher keeps
+        # them on the roster, but they take no part in it: no message, no
+        # redaction, no call, no joining or being invited into its rooms. They
+        # cannot browse or create courses either.
+        self.stays_joined([other, other_chat], student, o_token)
+        self.refused(self.send(other_chat, s_token), "outside.other_courses")
+        redact = self.call(
+            "PUT",
+            f"/_matrix/client/v3/rooms/{quote(other_chat)}/redact/"
+            f"{quote(said.json()['event_id'])}/r{time.monotonic_ns()}",
+            s_token,
+            body={},
+        )
+        self.refused(redact, "outside.other_courses")
+        self.refused(
+            self.send(other_chat, s_token, "org.matrix.msc4075.rtc.notification"),
+            "outside.other_courses",
+        )
+        session = self.chat(other, o_token, server)
+        self.refused(self.join(session, s_token), "outside.other_courses")
+        self.refused(
+            self.call(
+                "POST",
+                f"/_matrix/client/v3/rooms/{quote(session)}/invite",
+                o_token,
+                {"user_id": student},
+            ),
+            "outside.other_courses",
+            by="them",
+        )
+        self.ok(
+            "GET",
+            f"/_matrix/client/v3/rooms/{quote(other_chat)}/messages",
+            s_token,
+            params={"dir": "b"},
+        )
         self.refused(
             self.call("GET", "/_synapse/client/pangea/v1/public_courses", s_token),
             "outside.other_courses",
@@ -544,10 +578,11 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         )
         self.assertEqual(self.send(alone["room_id"], s_token).status_code, 200)
 
-        # Turned on: back into the other course, and joining is allowed.
+        # Turned on: they take part in the other course again, and joining is
+        # allowed; nothing was ever taken from them.
         self.set_controls(course, t_token, outside={"other_courses": True})
-        self.membership_becomes(other, student, o_token, "join")
-        self.membership_becomes(other_chat, student, o_token, "join")
+        self.assertEqual(self.send(other_chat, s_token).status_code, 200)
+        self.assertEqual(self.join(session, s_token).status_code, 200)
         self.ok("GET", "/_synapse/client/pangea/v1/public_courses", s_token)
         third = self.course(o_token)
         self.assertEqual(self.join(third, s_token).status_code, 200)
@@ -836,60 +871,42 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             sorted(space for space, _, _ in rooms),
         )
 
-    async def test_a_restore_after_graduation_does_not_manage_again(self) -> None:
-        """Graduating from A ends A's management for good: when B's control
-        takes the student out of A's rooms and later lets them back, the
-        module's restore is not a join, so A never manages them again."""
+    async def test_graduation_lifts_the_block_in_courses_they_stayed_in(
+        self,
+    ) -> None:
+        """A course the student was already in when they became managed stays
+        theirs: blocked while other courses are off, never left, and theirs to
+        take part in again once they graduate."""
         await self.homeserver(
             module_config=self.config(), synapse_config_overrides=LIMITS
         )
-        a_teacher, a_token = await self.teacher("ateacher")
-        _, b_token = await self.teacher("bteacher")
+        teacher, t_token = await self.teacher()
+        _, o_token = await self.teacher("otherteacher")
         student, s_token = await self.new_user("student")
-        server = a_teacher.split(":", 1)[1]
-        a_space = self.course(a_token)
-        a_chat = self.chat(a_space, a_token, server)
-        b_space = self.course(b_token)
-        # A lets the student into other courses, so B can take them in.
-        self.set_controls(
-            a_space, a_token, protected=True, outside={"other_courses": True}
-        )
-        self.invite_and_join(a_space, a_token, student, s_token)
-        self.set_controls(b_space, b_token, protected=True)
-        self.invite_and_join(b_space, b_token, student, s_token)
-        self.ok("POST", f"/_matrix/client/v3/join/{quote(a_chat)}", s_token, body={})
+        server = teacher.split(":", 1)[1]
+        other = self.course(o_token)
+        other_chat = self.chat(other, o_token, server)
+        for room in (other, other_chat):
+            self.ok("POST", f"/_matrix/client/v3/join/{quote(room)}", s_token, body={})
+        course = self.course(t_token)
+        self.set_controls(course, t_token, protected=True)
+        self.invite_and_join(course, t_token, student, s_token)
         self.becomes(
-            lambda: sorted(
-                c["room_id"]
-                for c in self.ok("GET", P + "course_management/mine", s_token)[
-                    "courses"
-                ]
-            ),
-            sorted([a_space, b_space]),
-            "managed by both",
+            lambda: self.records(course, t_token).get(student, ("",))[0],
+            "managed",
+            "the student's record",
         )
+        self.stays_joined([other, other_chat], student, o_token)
+        self.refused(self.send(other_chat, s_token), "outside.other_courses")
 
-        # Graduated from A: A's rooms are another course to B, whose control
-        # (other courses off) takes the student out of them.
         self.ok(
             "POST",
             P + "course_management/graduate",
-            a_token,
-            body={"room_id": a_space, "user_ids": [student]},
+            t_token,
+            body={"room_id": course, "user_ids": [student]},
         )
-        self.membership_becomes(a_chat, student, a_token, "leave")
-        self.membership_becomes(a_space, student, a_token, "leave")
-
-        # B lets other courses in: back in A's rooms, still graduated.
-        self.set_controls(b_space, b_token, outside={"other_courses": True})
-        self.membership_becomes(a_space, student, a_token, "join")
-        self.membership_becomes(a_chat, student, a_token, "join")
-        time.sleep(2)
-        self.assertEqual(self.records(a_space, a_token)[student][0], "graduated")
-        actions = [r[1] for r in self.ledger(a_space, a_token) if r[0] == student]
-        self.assertEqual(actions[-1], "graduated", actions)
-        mine = self.ok("GET", P + "course_management/mine", s_token)
-        self.assertEqual([c["room_id"] for c in mine["courses"]], [b_space])
+        self.assertEqual(self.send(other_chat, s_token).status_code, 200)
+        self.stays_joined([other, other_chat], student, o_token)
 
     async def test_graduation_end_to_end(self) -> None:
         await self.homeserver(

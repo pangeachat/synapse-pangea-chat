@@ -5,9 +5,12 @@ Synapse's spam-checker callbacks.
 
 Every managing course must allow an action (the stricter wins); a course's
 controls skip the student while they are its admin. A room a course owns
-(``moderation.courses``) needs ``other_courses``; a direct message is a room no
-course owns whose joined and invited members are two people, and needs
-``dms`` both ways; a call event needs ``calls`` in any room, both ways in a
+(``moderation.courses``) needs ``other_courses``, to join it and to take part
+in it: the module never takes a student out of a course, so one they were
+already in keeps them on its roster and refuses what they do there until the
+control is on or they graduate. A direct message is a room no course owns
+whose joined and invited members are two people, and needs ``dms`` both ways;
+a call event needs ``calls`` in any room, both ways in a
 direct message and in a course room of two. The admins of every managing course and the configured
 always-reachable accounts can always be messaged and called. A state that
 cannot be read raises, and the request fails: never allowed by default.
@@ -38,7 +41,6 @@ from synapse.module_api import NOT_SPAM
 from synapse.util.caches.descriptors import CachedFunction, cached
 
 from synapse_pangea_chat.blocked_join_gate import set_membership
-from synapse_pangea_chat.joined_via import REMOVED_BY, VIA_RESTORED, module_write
 from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.protected_refusal import (
     CONTROL_BY_FIELD,
@@ -67,8 +69,6 @@ OUTSIDE, IN_COURSE = DEFAULTS
 UNAVAILABLE = "unavailable"
 # Who is managed, per user, kept on each process until a write changes it.
 MANAGED_CACHE_ENTRIES = 100_000
-# How long after a failed reconcile the students it failed for are tried again.
-RETRY_MS = 60_000
 # Every event of a call, by namespace: the VoIP and group-call events the
 # Matrix SDK sends, and MatrixRTC's, which the app's ring and decline are
 # (MSC4075 notification, MSC4310 decline, MSC4143 membership, each under its
@@ -129,24 +129,22 @@ def in_room(
     courses: Sequence[Managing],
     room_id: str,
     owners: Collection[str],
-    own: Collection[str] = (),
 ) -> Optional[str]:
-    """Joining, or being and sending in, a room the courses ``owners`` own:
-    inside a managing course when it owns the room, and always allowed in
-    that course's own space.
+    """Joining, inviting into, or sending in a room the courses ``owners``
+    own: inside a managing course when it owns the room, and always allowed
+    in that course's own space. A student already in another course is never
+    taken out of it: this refuses what they do there, so that course keeps
+    them on its roster.
 
     A room every owner of which manages the student is never another course
-    to a sibling managing course: only its owners' in-course controls apply,
-    so being managed by two courses never takes the student out of either.
+    to a sibling managing course: only its owners' in-course controls apply.
     A room shared with any course that does not manage them stays another
     course to the rest, or a shared room would lift their outside controls.
-    ``own`` (the removal path only) adds the courses asking the student, so
-    a pending ask never takes them out of that course's own rooms; it lifts
-    no outside control for joining, sending or inviting."""
+    A course only asking the student is another course until they accept."""
     if not owners:
         return None
     others = [course for course in courses if course.room_id != room_id]
-    mine = {course.room_id for course in courses} | set(own)
+    mine = {course.room_id for course in courses}
     if all(owner in mine for owner in owners):
         others = [course for course in others if course.room_id in owners]
     return _first(others, lambda c: c.room_id in owners, OTHER_COURSES)
@@ -232,16 +230,14 @@ def check_invalidation_stream(main: Any) -> None:
 
 
 class Controls:
-    """The spam-checker callbacks, the caller's status, and ``reconcile``,
-    which takes a student out of the course rooms the controls refuse and
-    puts them back into the ones they allow."""
+    """The spam-checker callbacks, the caller's status, and removing a
+    member who declined management from the course."""
 
     def __init__(
         self,
         api: Any,
         store: Any,
         admins: Any,
-        joiner: Any,
         reachable: Collection[str],
     ) -> None:
         self._api = api
@@ -251,7 +247,6 @@ class Controls:
         self._main = api._hs.get_datastores().main
         self._store = store
         self._admins = admins
-        self._joiner = joiner
         self._reachable = frozenset(reachable)
         self._courses = ChatCourses.from_homeserver(api._hs)
         # Whether a Protected course manages a user (``managed_lookup``) is read
@@ -262,11 +257,6 @@ class Controls:
         # (``on_new_event``). Nothing re-reads it on a timer. An action no
         # managed user is party to never reads anything else of the module's.
         store.watch_managed(self._managed_changed)
-        # Students a reconcile failed for, reconciled again ``RETRY_MS``
-        # later; nothing is scheduled while none failed. In memory: a restart
-        # loses them until another reconcile.
-        self._retry: Set[str] = set()
-        self._retry_scheduled = False
 
     def register(self) -> None:
         check_invalidation_stream(self._main)
@@ -504,11 +494,6 @@ class Controls:
                 return refusal, YOU if user_id == asked else THEM
         return None
 
-    async def _asking(self, user_id: str) -> List[str]:
-        """The Protected courses asking ``user_id``, not yet answered, whose
-        own rooms the removal path leaves them in (``in_room``)."""
-        return await self._store.asked_courses(user_id)
-
     async def _present(
         self,
         managed: Dict[str, List[Managing]],
@@ -681,13 +666,13 @@ class Controls:
         courses = (await self.managing([user_id])).get(user_id, [])
         return refused(outside(courses, OTHER_COURSES))
 
-    # --- taking out and putting back ---
+    # --- a declined member ---
 
     async def remove_from_course(self, user_id: str, course_id: str) -> int:
         """Kick ``user_id`` (not ban) from the rooms of ``course_id`` they are
         joined to, its space last, as a joined admin of each room: a member
-        who declined management (``answer``). Unmarked, so ``reconcile``
-        never puts them back; a later join by code or link manages them.
+        who declined management (``answer``); a later join by code or link
+        manages them.
         Returns the rooms they were removed from; raises on a failure, so a
         retried decline finishes it."""
         rooms = sorted(await self._main.get_rooms_for_user(user_id))
@@ -709,97 +694,3 @@ class Controls:
             )
             removed += 1
         return removed
-
-    def reconcile_later(self, user_ids: Iterable[str]) -> None:
-        """Called wherever management starts or changes. The write that
-        changed it already dropped the students from ``is_managed``."""
-        self._api.run_as_background_process(
-            "pangea_protected_reconcile", self._reconcile_all, list(user_ids)
-        )
-
-    def _retry_later(self, user_id: str) -> None:
-        """Reconcile ``user_id`` again ``RETRY_MS`` from now, with every
-        other student that fails before then."""
-        self._retry.add(user_id)
-        if not self._retry_scheduled:
-            self._retry_scheduled = True
-            self._api.delayed_background_call(
-                RETRY_MS, self._retry_failed, desc="pangea_protected_reconcile_retry"
-            )
-
-    async def _retry_failed(self) -> None:
-        self._retry_scheduled = False
-        retry, self._retry = self._retry, set()
-        if retry:
-            self.reconcile_later(sorted(retry))
-
-    async def _reconcile_all(self, user_ids: List[str]) -> None:
-        for user_id in user_ids:
-            try:
-                await self.reconcile(user_id)
-            except Exception as error:
-                self._retry_later(user_id)
-                report_failure("protected controls reconcile", error, user=user_id)
-
-    async def reconcile(self, user_id: str) -> None:
-        """Leave the course rooms the controls refuse, marked ``REMOVED_BY``;
-        rejoin the marked ones they allow (and every one once the student is
-        no longer managed, as at graduation)."""
-        courses = (await self.managing([user_id])).get(user_id, [])
-        asking = await self._asking(user_id)
-        for room_id in sorted(await self._main.get_rooms_for_user(user_id)):
-            try:
-                await self._take_out(courses, user_id, room_id, asking)
-            except Exception as error:
-                # silent-ok: the other rooms go on; reported, and retried RETRY_MS later
-                self._retry_later(user_id)
-                report_failure(
-                    "protected controls leave", error, room=room_id, user=user_id
-                )
-        left = await self._main.get_rooms_for_local_user_where_membership_is(
-            user_id, ["leave"]
-        )
-        for room in left:
-            try:
-                await self._put_back(courses, user_id, room, asking)
-            except Exception as error:
-                # silent-ok: the other rooms go on; reported, and retried RETRY_MS later
-                self._retry_later(user_id)
-                report_failure(
-                    "protected controls restore", error, room=room.room_id, user=user_id
-                )
-
-    async def _take_out(
-        self,
-        courses: Sequence[Managing],
-        user_id: str,
-        room_id: str,
-        asking: Collection[str],
-    ) -> None:
-        control = in_room(courses, room_id, await self._owners(room_id), asking)
-        if control is not None:
-            with module_write():
-                await self._api.update_room_membership(
-                    user_id, user_id, room_id, "leave", {REMOVED_BY: control}
-                )
-
-    async def _put_back(
-        self,
-        courses: Sequence[Managing],
-        user_id: str,
-        room: Any,
-        asking: Collection[str],
-    ) -> None:
-        """Rejoin a room the controls took the student out of, once they
-        allow it. Not rate limited: the module restores what it removed, and
-        a limit hit here would leave the student out with nothing to retry."""
-        event = await self._main.get_event(room.event_id, allow_none=True)
-        if event is None or REMOVED_BY not in event.content:
-            return
-        owners = await self._owners(room.room_id)
-        if in_room(courses, room.room_id, owners, asking) is None:
-            result = await self._joiner.force_join(
-                room.room_id, user_id, via=VIA_RESTORED, ratelimit=False
-            )
-            if not result.get("success"):
-                raise RuntimeError(f"restore into {room.room_id} failed")
