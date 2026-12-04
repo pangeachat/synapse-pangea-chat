@@ -453,8 +453,9 @@ def _reader(responses: Dict[str, _Response], calls: List[str]) -> CourseMissions
     return CourseMissionsReader(api, "http://cms.test/", "key")
 
 
-def _read_body(response: _Response, max_bytes: int) -> Any:
-    return defer.succeed(response.body)
+def _read_body(response: _Response, buffer: Any, max_size: int) -> Any:
+    buffer.write(response.body)
+    return defer.succeed(len(response.body))
 
 
 class TestCourseMissionsReader(unittest.IsolatedAsyncioTestCase):
@@ -462,7 +463,7 @@ class TestCourseMissionsReader(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
 
         patcher = patch(
-            "synapse_pangea_chat.cms_http.read_body",
+            "synapse_pangea_chat.cms_http.read_body_with_max_size",
             _read_body,
         )
         patcher.start()
@@ -693,7 +694,9 @@ class TestSelectedActivitiesReadById(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         from unittest.mock import patch
 
-        patcher = patch("synapse_pangea_chat.cms_http.read_body", _read_body)
+        patcher = patch(
+            "synapse_pangea_chat.cms_http.read_body_with_max_size", _read_body
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -922,7 +925,9 @@ class TestRankedReadsAreBounded(unittest.IsolatedAsyncioTestCase):
     within the budget is left for a later build."""
 
     def setUp(self) -> None:
-        patcher = patch("synapse_pangea_chat.cms_http.read_body", _read_body)
+        patcher = patch(
+            "synapse_pangea_chat.cms_http.read_body_with_max_size", _read_body
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
 

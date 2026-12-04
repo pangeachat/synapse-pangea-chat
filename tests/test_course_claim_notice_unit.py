@@ -80,11 +80,19 @@ class TestNotify(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         # Not in the claim request's logging context, which finishes before the
-        # send's CMS read and mail server answer.
+        # send's CMS read and mail server answer; through the module-level
+        # function, which both Synapse pins have (ModuleApi's method is 1.159's).
+        from synapse_pangea_chat.moderation.compat import background_process_args
+
         notifier, store, _ = _notifier(NoticeReservation(REQUESTED, 1))
-        notifier.notify_soon(ROOM, CLAIMER)
-        notifier._api.run_as_background_process.assert_called_once_with(
-            "pangea_course_claim_notice", notifier.notify, ROOM, CLAIMER
+        with patch(f"{MODULE}.run_as_background_process") as start:
+            notifier.notify_soon(ROOM, CLAIMER)
+        start.assert_called_once_with(
+            *background_process_args(
+                notifier._api._hs, "pangea_course_claim_notice", notifier.notify
+            ),
+            ROOM,
+            CLAIMER,
         )
         store.reserve_notice.assert_not_called()
 

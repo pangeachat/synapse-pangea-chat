@@ -123,8 +123,12 @@ class CourseClaimNotifier:
         so the claim request's answer never waits on it and the send (a CMS read
         and a mail server, each bounded) does not run in the request's logging
         context after the request has finished."""
-        self._api.run_as_background_process(
-            "pangea_course_claim_notice", self.notify, room_id, claimer_id
+        run_as_background_process(  # type: ignore[call-arg]
+            *background_process_args(
+                self._api._hs, "pangea_course_claim_notice", self.notify
+            ),
+            room_id,
+            claimer_id,
         )
 
     async def notify(self, room_id: str, claimer_id: str) -> None:

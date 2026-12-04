@@ -225,7 +225,7 @@ class TestStalledCms(unittest.TestCase):
             ),
         )
         out: list[Any] = []
-        # As notify_soon runs it: a background process, with a context of its own.
+        # Read from the sentinel context; the background process is notify_soon's.
         defer.ensureDeferred(reader.read()).addBoth(out.append)
         response.protocol.dataReceived(b'{"docs": [')
         self.assertEqual(out, [])
