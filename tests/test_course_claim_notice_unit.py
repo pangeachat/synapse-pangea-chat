@@ -76,6 +76,18 @@ class TestNotify(unittest.IsolatedAsyncioTestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def test_notify_soon_starts_the_send_as_its_own_background_process(
+        self,
+    ) -> None:
+        # Not in the claim request's logging context, which finishes before the
+        # send's CMS read and mail server answer.
+        notifier, store, _ = _notifier(NoticeReservation(REQUESTED, 1))
+        notifier.notify_soon(ROOM, CLAIMER)
+        notifier._api.run_as_background_process.assert_called_once_with(
+            "pangea_course_claim_notice", notifier.notify, ROOM, CLAIMER
+        )
+        store.reserve_notice.assert_not_called()
+
     async def test_sends_to_the_reserved_address_then_marks_it_sent(self) -> None:
         notifier, store, mailer = _notifier(NoticeReservation(REQUESTED, 1))
 

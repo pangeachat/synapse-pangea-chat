@@ -45,7 +45,7 @@ def _claim_store(
 
 def _notifier() -> MagicMock:
     notifier = MagicMock()
-    notifier.notify = AsyncMock()
+    notifier.notify_soon = MagicMock()
     return notifier
 
 
@@ -353,7 +353,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         # Spent in the claim record; nothing in join rules to burn.
         store.mark_promoted.assert_awaited_once_with(ROOM_1, USER, 1_000)
         self.burn.assert_not_called()
-        notifier.notify.assert_awaited_once_with(ROOM_1, USER)
+        notifier.notify_soon.assert_called_once_with(ROOM_1, USER)
 
     async def test_claim_held_by_someone_else_is_a_spent_code(self) -> None:
         # Two requests hold the claim code at once; the one that lost the
@@ -369,7 +369,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["errcode"], "ORG.PANGEA.CODE_NOT_FOUND")
         self.invite.assert_not_called()
         self.promote.assert_not_called()
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
     async def test_an_admin_code_in_join_rules_is_an_ordinary_grant(self) -> None:
         # A co-teacher code set on a claimed course, or any client-created
@@ -391,7 +391,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         store.claim.assert_not_called()
         self.promote.assert_awaited_once()
         self.burn.assert_awaited_once()
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
     async def test_a_joined_member_holding_the_claim_code_claims(self) -> None:
         # The teacher who tried their class link before opening the claim
@@ -411,7 +411,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["rooms"], [])
         self.invite.assert_not_called()
         self.promote.assert_awaited_once()
-        notifier.notify.assert_awaited_once_with(ROOM_1, USER)
+        notifier.notify_soon.assert_called_once_with(ROOM_1, USER)
 
     async def test_failed_promotion_is_not_announced_and_keeps_the_code(
         self,
@@ -427,7 +427,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 500)
         self.assertEqual(body["failed"], [ROOM_1])
         store.mark_promoted.assert_not_called()
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
     async def test_failed_code_burn_is_not_reported_as_success(self) -> None:
         self.burn.return_value = False
@@ -448,7 +448,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
             await handler._async_render_POST(MagicMock())
         self.assertEqual(self._response()[0], 500)
         store.mark_promoted.assert_not_called()
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
     async def test_failed_spend_is_not_announced(self) -> None:
         store = _claim_store(self._claim())
@@ -459,7 +459,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
 
         status, _ = self._response()
         self.assertEqual(status, 500)
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
     async def test_failed_invite_leaves_the_claim_unannounced(self) -> None:
         # The claim is taken before the invite; if the invite fails, the
@@ -473,7 +473,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         status, _ = self._response()
         self.assertEqual(status, 500)
         store.mark_promoted.assert_not_called()
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
 
 if __name__ == "__main__":

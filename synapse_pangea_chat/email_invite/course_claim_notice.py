@@ -118,6 +118,15 @@ class CourseClaimNotifier:
         for room_id, claimer_id in owed:
             await self.notify(room_id, claimer_id)
 
+    def notify_soon(self, room_id: str, claimer_id: str) -> None:
+        """Send the claim notice in the background, as its own background process,
+        so the claim request's answer never waits on it and the send (a CMS read
+        and a mail server, each bounded) does not run in the request's logging
+        context after the request has finished."""
+        self._api.run_as_background_process(
+            "pangea_course_claim_notice", self.notify, room_id, claimer_id
+        )
+
     async def notify(self, room_id: str, claimer_id: str) -> None:
         """Send the claim notice if it is owed and nobody else is sending it.
 

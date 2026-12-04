@@ -190,3 +190,47 @@ class TestFill(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStalledCms(unittest.TestCase):
+    """The real deadline over a CMS that sends its headers and then stalls."""
+
+    def test_the_read_gives_up_at_its_deadline_and_closes_the_connection(
+        self,
+    ) -> None:
+        from twisted.internet import defer
+        from twisted.internet.testing import MemoryReactorClock
+
+        from tests.test_cms_http_unit import _Response
+
+        try:
+            from synapse.util.clock import Clock
+        except ImportError:  # the older Synapse pin
+            from synapse.util import Clock  # type: ignore[attr-defined,no-redef]
+
+        reactor: Any = MemoryReactorClock()
+        try:
+            clock = Clock(reactor, server_name="test")  # type: ignore[call-arg]
+        except TypeError:
+            clock = Clock(reactor)  # type: ignore[call-arg]
+        response = _Response()
+        response.code = 200  # type: ignore[attr-defined]
+        api = MagicMock()
+        api.http_client.request = MagicMock(return_value=defer.succeed(response))
+        api._hs.get_clock.return_value = clock
+        reader = ClaimEmailCopy(
+            api,
+            PangeaChatConfig(
+                cms_base_url="https://cms.example/cms", cms_service_api_key="k"
+            ),
+        )
+        out: list[Any] = []
+        # As notify_soon runs it: a background process, with a context of its own.
+        defer.ensureDeferred(reader.read()).addBoth(out.append)
+        response.protocol.dataReceived(b'{"docs": [')
+        self.assertEqual(out, [])
+        reactor.advance(TIMEOUT_SECONDS)
+        self.assertEqual(len(out), 1)
+        self.assertIsInstance(out[0].value, ClaimCopyUnusable)
+        self.assertEqual(out[0].value.reason, "cms_unreachable_TimeoutError")
+        response.connection.loseConnection.assert_called_once_with()

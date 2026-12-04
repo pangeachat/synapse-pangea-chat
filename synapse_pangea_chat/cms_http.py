@@ -8,8 +8,11 @@ import json
 from io import BytesIO
 from typing import Any, Dict, Optional, Tuple
 
-from synapse.http.client import read_body_with_max_size
+from synapse.http.client import BodyExceededMaxSize
 from synapse.logging.context import make_deferred_yieldable
+from twisted.internet import defer, protocol
+from twisted.python.failure import Failure
+from twisted.web.client import ResponseDone
 from twisted.web.http_headers import Headers
 
 SERVICE_USERS_COLLECTION = "service-users"
@@ -52,9 +55,56 @@ async def cms_request(
         response = await http_client.request(
             method, url, data=json.dumps(body).encode(), headers=headers
         )
-    buffer = BytesIO()
-    reading = read_body_with_max_size(response, buffer, max_bytes)
+    reading = read_body(response, max_bytes)
     if timeout_seconds is not None:
         reading = reading.addTimeout(timeout_seconds, reactor)
-    await make_deferred_yieldable(reading)
-    return response.code, buffer.getvalue()
+    raw = await make_deferred_yieldable(reading)
+    return response.code, raw
+
+
+def _close(transport: Any) -> None:
+    """Close the response's connection. A body reader's transport is Twisted's
+    proxy for the connection, which offers ``loseConnection`` and not
+    ``abortConnection``; a plain transport is aborted."""
+    if transport is None:
+        return
+    abort = getattr(transport, "abortConnection", None)
+    if abort is not None:
+        abort()
+    else:
+        transport.loseConnection()
+
+
+def read_body(response: Any, max_bytes: int) -> "defer.Deferred[bytes]":
+    """A Deferred of the response body, failing with ``BodyExceededMaxSize`` past
+    ``max_bytes``. Cancelling it (a caller's timeout) closes the connection, so
+    a CMS that sends its headers and then stalls leaves nothing open behind the
+    deadline; Synapse's ``read_body_with_max_size`` has no canceller."""
+
+    class _Body(protocol.Protocol):
+        def __init__(self) -> None:
+            self.buffer = BytesIO()
+            self.length = 0
+
+        def dataReceived(self, data: bytes) -> None:
+            if result.called:
+                return
+            self.length += len(data)
+            if self.length > max_bytes:
+                result.errback(BodyExceededMaxSize())
+                _close(self.transport)
+                return
+            self.buffer.write(data)
+
+        def connectionLost(self, reason: Failure = protocol.connectionDone) -> None:
+            if result.called:
+                return
+            if reason.check(ResponseDone):
+                result.callback(self.buffer.getvalue())
+            else:
+                result.errback(reason)
+
+    body = _Body()
+    result: "defer.Deferred[bytes]" = defer.Deferred(lambda _: _close(body.transport))
+    response.deliverBody(body)
+    return result

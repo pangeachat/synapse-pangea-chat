@@ -274,9 +274,7 @@ class CourseProvisioner:
             self.api._hs.get_clock().time_msec(),
         )
         # The durable debt is already committed. Background loop also finds it.
-        from synapse.logging.context import run_in_background
-
-        run_in_background(self.notifier.notify, room, user)
+        self.notifier.notify_soon(room, user)
         return room
 
     async def claim_instructor(self, invitation, user, defer_to_concurrent=False):
