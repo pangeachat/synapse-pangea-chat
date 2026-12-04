@@ -462,7 +462,11 @@ class TestStudentInvitationsE2E(BaseSynapseE2ETest):
         )
         self.assertEqual(
             hint,
-            {"course_name": "Spanish 101", "masked_email_hint": "s***@school.example"},
+            {
+                "course_name": "Spanish 101",
+                "invited_email": INVITED_KEY,
+                "masked_email_hint": "s***@school.example",
+            },
         )
         # The student with the invited address verified opens the link and
         # is claimed at once: no checkbox (seats amendment 2026-10-10).

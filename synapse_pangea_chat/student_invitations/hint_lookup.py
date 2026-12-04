@@ -1,11 +1,14 @@
 """The public invitation hint.
 
 ``GET .../student_invitations/hint?invitation_id=`` answers, for an ``invited``
-invitation only, the course name and a masked hint of the invited address
-(``<first char>***@<domain>``) for the sign-up screen. Unknown, malformed,
-revoked, joined and left ids all get the same 404, so the route says nothing
-about an id beyond "you may sign up for this". The full address, the room id
-and the state are never in the answer (INV-8).
+invitation only, the course name and the invited address, which the sign-up
+screen shows and fills in (pangeachat/client#9884). The id is unguessable and
+is the only way to read the address. Unknown, malformed, revoked, joined and
+left ids all get the same 404, so the route says nothing about an id beyond
+"you may sign up for this". The room id and the state are never in the answer.
+
+``masked_email_hint`` (``<first char>***@<domain>``) stays for app versions
+that read only that.
 """
 
 from __future__ import annotations

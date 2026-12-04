@@ -1428,7 +1428,7 @@ class TestInviteMember(_Base):
 
 
 class TestHint(_Base):
-    async def test_hint_lookup_returns_only_course_name_and_masked_email_hint_for_a_live_invitation_nothing_for_revoked_or_joined(
+    async def test_hint_lookup_returns_only_course_name_and_invited_email_for_a_live_invitation_nothing_for_revoked_or_joined(
         self,
     ):
         live, revoked, joined, left = await self.h.add(
@@ -1454,6 +1454,7 @@ class TestHint(_Base):
                 200,
                 {
                     "course_name": "Spanish 101",
+                    "invited_email": "student@school.example",
                     "masked_email_hint": "s***@school.example",
                 },
             ),

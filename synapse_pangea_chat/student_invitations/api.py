@@ -9,9 +9,9 @@ public and limited per client IP.
 
 Order of checks, as ``course_member_emails``: token (401), rate limit (429),
 input (400), course admin (403), then the route. Emails travel only in POST
-bodies and in responses to course admins; unauthenticated answers carry the
-masked hint only. Nothing here logs an address, or a request body, or an
-exception's message.
+bodies, in responses to course admins, and in ``hint``'s answer to whoever
+holds a live invitation's id. Nothing here logs an address, or a request body,
+or an exception's message.
 """
 
 from __future__ import annotations
@@ -719,6 +719,7 @@ class StudentInvitationHandlers:
             return 404, NOT_FOUND
         return 200, {
             "course_name": await self._rooms.course_name(row["course_room_id"]),
+            "invited_email": row["email_key"],
             "masked_email_hint": mask_email(row["email_key"]),
         }
 
