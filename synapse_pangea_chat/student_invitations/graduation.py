@@ -1,8 +1,8 @@
 """What graduating from a Protected course does to the student's rooms
 (pangeachat/.github#799, managed-accounts "Graduation"), once the record is
-graduated. ``reconcile`` lifts this course's controls (another managing
-course keeps its own) and puts the student back into the rooms they had taken
-them out of. Then, in each of the course's rooms the student is joined to,
+graduated. The graduated record already lifts this course's controls (another
+managing course keeps its own), so the student takes part again in the other
+courses they stayed in. In each of the course's rooms the student is joined to,
 their power level is set below sending: the history stays readable, not
 changeable. The course's admins leave the student's analytics rooms; the app
 offers the existing share flow. Membership and bans are never changed.
@@ -79,12 +79,11 @@ def writable(content: Mapping[str, Any], user_id: str) -> Optional[Dict[str, Any
 
 
 class Graduation:
-    def __init__(self, api: Any, admins: Any, controls: Any, store: Any) -> None:
+    def __init__(self, api: Any, admins: Any, store: Any) -> None:
         self._api = api
         self._store = store
         self._main = api._hs.get_datastores().main
         self._admins = admins
-        self._controls = controls
         self._courses = ChatCourses.from_homeserver(api._hs)
         # The power levels are a whole-event read-modify-write: two
         # graduations in one room must not each restore the other's student.
@@ -101,7 +100,6 @@ class Graduation:
         idempotent, so a retried graduation repairs what failed."""
         for user_id, graduated_at_ms in sorted(graduated.items()):
             try:
-                await self._controls.reconcile(user_id)
                 rooms = sorted(await self._main.get_rooms_for_user(user_id))
                 # A student promoted to the course's admin keeps their level.
                 admin = await self._admins.is_course_admin(room_id, user_id)

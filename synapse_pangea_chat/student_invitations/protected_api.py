@@ -26,7 +26,7 @@ from synapse_pangea_chat.student_invitations.api import (
     valid_room_id,
 )
 from synapse_pangea_chat.student_invitations.claim import CourseAdmins, now_ms
-from synapse_pangea_chat.student_invitations.controls import OTHER_COURSES, Controls
+from synapse_pangea_chat.student_invitations.controls import Controls
 from synapse_pangea_chat.student_invitations.graduation import Graduation
 from synapse_pangea_chat.student_invitations.protected import (
     CONTROLS,
@@ -43,7 +43,6 @@ from synapse_pangea_chat.student_invitations.report import report_failure
 from synapse_pangea_chat.student_invitations.store import (
     ASKED,
     DECLINED,
-    MANAGED,
     StudentInvitationStore,
 )
 from synapse_pangea_chat.student_invitations.verified_educators import (
@@ -192,7 +191,10 @@ class ProtectedCourseHandlers:
                         "content": wanted,
                     }
                 )
-        changes = [
+        # The course made Protected is one course-level row too, so the
+        # history names who did it and when.
+        changes = ["protected=on"] if turning_on else []
+        changes += [
             f"{group}.{name}={'on' if wanted[group][name] else 'off'}"
             for group in DEFAULTS
             for name in CONTROLS
@@ -200,15 +202,6 @@ class ProtectedCourseHandlers:
         ]
         if changes:
             await self._store.record_control_change(room_id, caller, now_ms(), changes)
-        moved = any(
-            wanted[g][OTHER_COURSES] != current[g][OTHER_COURSES] for g in DEFAULTS
-        )
-        if wanted["protected"] and moved:
-            # Take the students out of, or put them back into, course rooms.
-            records = await self._store.managed_in_room(room_id)
-            self._controls.reconcile_later(
-                r["user_id"] for r in records if r["status"] == MANAGED
-            )
         # Last, and on every update of a Protected course, not only the one
         # turning it on: asking is the one step derived from state, so a
         # retry finishes a setup that failed after the flag.
@@ -275,9 +268,7 @@ class ProtectedCourseHandlers:
         )
         if status is None:
             return 404, NOT_FOUND
-        if status == MANAGED:
-            self._controls.reconcile_later([caller])
-        elif status == DECLINED and not await self._unmanaged(room_id, caller):
+        if status == DECLINED and not await self._unmanaged(room_id, caller):
             # Being in a Protected course means being managed (owner,
             # 2026-11-30): declining removes the member from the course and
             # its rooms, recorded once they are out; a later join by code or
@@ -349,7 +340,6 @@ class ProtectedCourseHandlers:
             user_id, source, target, caller, now_ms()
         ):
             return 404, NOT_FOUND
-        self._controls.reconcile_later([user_id])
         return 200, {"moved": True}
 
     async def manage(self, caller: str, body: Any) -> Result:
@@ -376,5 +366,4 @@ class ProtectedCourseHandlers:
             )
             if status is not None:
                 managed.append(user_id)
-        self._controls.reconcile_later(managed)
         return 200, {"managed": managed}

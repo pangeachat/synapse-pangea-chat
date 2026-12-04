@@ -104,7 +104,7 @@ class ManagedCacheTest(IsolatedAsyncioTestCase):
         )
         self.api = _Api(self.main)
         with patch(CHAT_COURSES):
-            self.controls = Controls(self.api, self.store, None, None, ())
+            self.controls = Controls(self.api, self.store, None, ())
         self._ids = itertools.count()
 
     async def managed(self) -> bool:

@@ -63,7 +63,6 @@ class StudentInvitations:
         self.claims = claims
         self.mailer = mailer
         self.handlers = handlers
-        # ``reconcile`` puts a graduated student back into their courses.
         self.controls = controls
 
 
@@ -79,10 +78,7 @@ def register_student_invitations(
     admins = ModuleCourseAdmins(api)
     joiner = AssignRoomMembership(api, config)
     claims = StudentClaims(store, accounts, joiner, admins)
-    controls = Controls(
-        api, store, admins, joiner, config.protected_courses_always_reachable
-    )
-    claims.claimed = lambda user_id: controls.reconcile_later([user_id])
+    controls = Controls(api, store, admins, config.protected_courses_always_reachable)
     rooms = ModuleCourseRooms(api)
     mailer = InviteMailer(api, config, rooms, accounts)
     handlers = StudentInvitationHandlers(
@@ -95,7 +91,7 @@ def register_student_invitations(
         mailer=mailer,
     )
     h = handlers
-    graduation = Graduation(api, admins, controls, store)
+    graduation = Graduation(api, admins, store)
     claims.regained = graduation.regained
     p = ProtectedCourseHandlers(
         api,
@@ -293,7 +289,6 @@ def register_student_invitations(
             api,
             store,
             claims.unmanaged,
-            controls.reconcile_later,
             graduation.regained,
         )
         api.register_third_party_rules_callbacks(on_new_event=started.on_new_event)
