@@ -344,7 +344,10 @@ class DeliverNotice(Resource):
             else:
                 record_id, previous = await self._delivery_log.reserve(req)
                 if previous is not None:
+                    # The stored summary holds no recipient id (#414); callers
+                    # still get the same answer a first request gets.
                     return {
+                        "user_id": req.user_id,
                         **previous,
                         "notification_log_id": record_id,
                         "log_status": "complete",
