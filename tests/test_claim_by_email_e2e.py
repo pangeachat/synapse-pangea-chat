@@ -116,7 +116,17 @@ class TestClaimByEmailE2E(ClaimByEmailHelpers, BaseSynapseE2ETest):
             tokens["teacher"],
         ).json()
         self.assertEqual(power["users"][users["teacher"]], 100)
-        self.assertIsNotNone(self.sink.wait_for(requested, "Get ready for class"))
+        # The claim email goes to the claiming account's own confirmed address,
+        # which here is the requesting address as the account holds it.
+        self.assertIsNotNone(self.sink.wait_for(verified, "Get ready for class"))
+        self.assertEqual(
+            [
+                m
+                for m in self.sink.messages_to(requested)
+                if "Get ready" in str(m["Subject"])
+            ],
+            [],
+        )
 
         # Signing in again makes no second course.
         _, tokens["teacher"] = await self.login_user(

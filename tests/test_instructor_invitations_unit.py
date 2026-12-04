@@ -128,7 +128,7 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             self.api, MagicMock(), self.claims, self.invitations
         )
         self.notifier = MagicMock()
-        self.notifier.notify = AsyncMock()
+        self.notifier.notify_soon = MagicMock()
         self.provisioner = CourseProvisioner(
             self.api,
             self.invitations,
@@ -448,7 +448,7 @@ class TestClaim(_Base):
 
     async def test_completion_owes_no_share_kit_and_writes_no_claim_row(self):
         await self._claim()
-        self.notifier.notify.assert_not_called()
+        self.notifier.notify_soon.assert_not_called()
         self.assertEqual(await self.claims.outstanding_notices(1_000), [])
         self.assertIsNone(await self.claims.get(ROOM))
         self.assertEqual(await self.claims.rooms_for_admin_code("n3wcd01"), [])

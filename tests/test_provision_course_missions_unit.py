@@ -62,7 +62,6 @@ class TestProvisionCanDoList(unittest.IsolatedAsyncioTestCase):
                 "synapse_pangea_chat.email_invite.provision_course.new_unique_code",
                 AsyncMock(return_value="cl4sscd"),
             ),
-            patch("synapse.logging.context.run_in_background"),
         ):
             room = await provisioner.claim(invitation, TEACHER)
         return create_room, reader, room

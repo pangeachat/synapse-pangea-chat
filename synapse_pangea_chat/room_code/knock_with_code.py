@@ -463,9 +463,7 @@ class KnockWithCode(Resource):
                             # could not be retried. The notice is already
                             # recorded as owed; the retry loop covers a send
                             # that does not finish.
-                            run_in_background(
-                                self._notifier.notify, match.room_id, requester_id
-                            )
+                            self._notifier.notify_soon(match.room_id, requester_id)
                     # Listed only once everything for the room has succeeded,
                     # so a room is in exactly one list.
                     if membership == MEMBERSHIP_JOIN:

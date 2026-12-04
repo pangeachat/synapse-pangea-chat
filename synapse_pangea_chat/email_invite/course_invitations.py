@@ -32,7 +32,9 @@ SCHEMA = (
         attempt_id TEXT PRIMARY KEY, invitation_id TEXT NOT NULL,
         created_at_ms BIGINT NOT NULL, finished_at_ms BIGINT,
         outcome TEXT NOT NULL)""",
-    # The caller-rendered share kit sent at claim, with the class link as a slot.
+    # Retired: the caller-rendered email once sent at the claim. Nothing reads or writes it
+    # now (the claim email is read from the CMS, claim_email_copy.py); the table is left in
+    # place so no deploy drops data.
     """CREATE TABLE IF NOT EXISTS pangea_course_invitation_claimed_email (
         invitation_id TEXT PRIMARY KEY, subject TEXT NOT NULL, html TEXT NOT NULL,
         text TEXT NOT NULL, receiving_reason TEXT NOT NULL,
@@ -53,16 +55,6 @@ ADDED_COLUMNS = (
     ("pangea_course_invitation_claimed_email", "destination", "TEXT"),
     ("pangea_course_invitation_claimed_email", "secondary_destination", "TEXT"),
     ("pangea_course_invitation_claimed_email", "unsubscribe_url", "TEXT"),
-)
-#: What a stored claimed email holds, as ``claimed_email_for_room`` returns it.
-CLAIMED_EMAIL_FIELDS = (
-    "subject",
-    "html",
-    "text",
-    "receiving_reason",
-    "destination",
-    "secondary_destination",
-    "unsubscribe_url",
 )
 REPLACED_FIELDS = ("course_plan_id", "title", "description")
 COLUMNS = (
@@ -464,52 +456,6 @@ class CourseInvitationStore:
             return txn.rowcount == 1
 
         return await self.db.runInteraction("pangea_invitation_set_delivery", update)
-
-    async def store_claimed_email(self, invitation_id, email, now):
-        """Keep the caller-rendered email to send when this invitation is claimed (the latest
-        one the caller sent replaces any earlier)."""
-        await self.ensure()
-        await self.db.simple_upsert(
-            "pangea_course_invitation_claimed_email",
-            keyvalues={"invitation_id": invitation_id},
-            values={
-                "subject": email["subject"],
-                "html": email["html"],
-                "text": email["text"],
-                "receiving_reason": email["receiving_reason"],
-                "destination": _json_or_none(email.get("destination")),
-                "secondary_destination": _json_or_none(
-                    email.get("secondary_destination")
-                ),
-                "unsubscribe_url": email.get("unsubscribe_url"),
-                "stored_at_ms": now,
-            },
-            desc="pangea_store_claimed_email",
-        )
-
-    async def claimed_email_for_room(self, room_id):
-        """The stored claimed email of the invitation whose course is this room, or None."""
-        await self.ensure()
-
-        def read(txn):
-            txn.execute(
-                "SELECT "
-                + ", ".join("c." + f for f in CLAIMED_EMAIL_FIELDS)
-                + """ FROM pangea_course_invitation_claimed_email c
-                JOIN pangea_course_invitation i ON i.invitation_id = c.invitation_id
-                WHERE i.room_id = ?""",
-                (room_id,),
-            )
-            row = txn.fetchone()
-            if not row:
-                return None
-            email = dict(zip(CLAIMED_EMAIL_FIELDS, row))
-            for field in ("destination", "secondary_destination"):
-                if email[field] is not None:
-                    email[field] = json.loads(email[field])
-            return email
-
-        return await self.db.runInteraction("pangea_claimed_email_for_room", read)
 
     async def replace_preparation(
         self, invitation_id, expected, replacement, operator, now, dry_run=False
