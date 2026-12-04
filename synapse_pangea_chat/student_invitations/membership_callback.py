@@ -19,7 +19,7 @@ from typing import Any, Mapping, Tuple
 
 from synapse_pangea_chat.joined_via import REMOVED_BY
 from synapse_pangea_chat.student_invitations.claim import StudentClaims, now_ms
-from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.report import log_id, report_failure
 from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
 
 logger = logging.getLogger(
@@ -62,6 +62,6 @@ class MembershipRelease:
         if released is not None:
             logger.info(
                 "Student invitation %s left: its claimant is no longer in %s",
-                released,
+                log_id(released),
                 event.room_id,
             )

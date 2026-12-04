@@ -36,7 +36,7 @@ from synapse_pangea_chat.protected_refusal import (
 )
 from synapse_pangea_chat.student_invitations.accounts import Accounts
 from synapse_pangea_chat.student_invitations.events import SYSTEM
-from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.report import log_id, report_failure
 from synapse_pangea_chat.student_invitations.store import (
     CLAIMED,
     DECISION_GRANTED,
@@ -195,7 +195,7 @@ class StudentClaims:
             ask=ask,
         )
         if outcome == CLAIMED and claimed is not None:
-            logger.info("Claimed student invitation %s", invitation_id)
+            logger.info("Claimed student invitation %s", log_id(invitation_id))
             await self._release_if_gone(room_id, user_id)
             await self._recheck_managed(claimed)
             if not is_admin and await self._admins.is_protected(room_id):
@@ -243,7 +243,7 @@ class StudentClaims:
             if released is not None:
                 logger.info(
                     "Released student invitation %s: its claimant left during the claim",
-                    released,
+                    log_id(released),
                 )
 
     async def apply_managed_rule(self, row: Dict[str, Any]) -> None:
@@ -264,7 +264,7 @@ class StudentClaims:
                 "Managed record %s in %s (invitation %s)",
                 result,
                 room_id,
-                row["id"],
+                log_id(row["id"]),
             )
 
     async def apply_managed_rule_in_room(self, room_id: str) -> None:
@@ -328,6 +328,6 @@ class StudentClaims:
             if outcome != CLAIMED:
                 logger.info(
                     "Student invitation %s not claimed at sign-in: %s",
-                    row["id"],
+                    log_id(row["id"]),
                     outcome,
                 )

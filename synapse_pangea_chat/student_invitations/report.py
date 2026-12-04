@@ -22,7 +22,16 @@ except ImportError:
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.student_invitations")
 
 
+def log_id(invitation_id: str) -> str:
+    """The start of an invitation id, enough to find its row. A waiting
+    invitation's full id reads its address through the public hint, so it never
+    reaches a log or Sentry."""
+    return invitation_id[:8]
+
+
 def report_failure(what: str, error: BaseException, **ids: Any) -> None:
+    if "invitation" in ids:
+        ids["invitation"] = log_id(ids["invitation"])
     detail = " ".join(f"{key}={value}" for key, value in sorted(ids.items()))
     message = f"{what} failed ({type(error).__name__}) {detail}".rstrip()
     logger.error("%s", message)
