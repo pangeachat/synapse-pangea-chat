@@ -3,7 +3,7 @@
 ``GET .../student_invitations/hint?invitation_id=`` answers, for an ``invited``
 invitation only, the course name and the invited address, which the sign-up
 screen shows and fills in (pangeachat/client#9884). The id is unguessable and
-is the only way to read the address. Unknown, malformed, revoked, joined and
+is the only way to read the address without signing in. Unknown, malformed, revoked, joined and
 left ids all get the same 404, so the route says nothing about an id beyond
 "you may sign up for this". The room id and the state are never in the answer.
 

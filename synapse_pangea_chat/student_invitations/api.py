@@ -65,7 +65,7 @@ from synapse_pangea_chat.student_invitations.hint_lookup import (
     mask_email,
     plausible_id,
 )
-from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.report import log_id, report_failure
 from synapse_pangea_chat.student_invitations.store import (
     ALREADY_CLAIMED_IN_COURSE,
     CLAIMED,
@@ -419,7 +419,7 @@ class StudentInvitationHandlers:
                 )
                 logger.warning(
                     "student invitation %s not sent: %s (%s)",
-                    ident,
+                    log_id(ident),
                     reason,
                     type(error).__name__,
                 )
@@ -503,7 +503,7 @@ class StudentInvitationHandlers:
         row = await self._store.revoke(room_id, ident, caller, now_ms())
         if row is None:
             return 404, NOT_FOUND
-        logger.info("student invitation %s revoked", ident)
+        logger.info("student invitation %s revoked", log_id(ident))
         return 200, {"invitation": await self._view(room_id, row)}
 
     async def pending_approvals(self, caller: str, query: Any) -> Result:
@@ -530,11 +530,11 @@ class StudentInvitationHandlers:
                 return 404, NOT_FOUND
             if status == "not_live":
                 return _conflict(*_NOT_LIVE)
-            logger.info("student invitation %s: approval denied", ident)
+            logger.info("student invitation %s: approval denied", log_id(ident))
             return 200, {"invitation": await self._view(room_id, denied)}
         outcome, claimed = await self._approvals.grant(ident, user_id, caller)
         if outcome == CLAIMED and claimed is not None:
-            logger.info("student invitation %s: approval granted", ident)
+            logger.info("student invitation %s: approval granted", log_id(ident))
             return 200, {"invitation": await self._view(room_id, claimed)}
         if outcome == ALREADY_CLAIMED_IN_COURSE:
             return _conflict(*_ALREADY)
@@ -583,7 +583,9 @@ class StudentInvitationHandlers:
             self._new_id,
             member_user_id=user_id,
         )
-        logger.info("student invitation %s created for a course member", row["id"])
+        logger.info(
+            "student invitation %s created for a course member", log_id(row["id"])
+        )
         return 200, {"invitation_id": row["id"], "state": row["state"]}
 
     async def live(self, caller: str, query: Any) -> Result:
@@ -684,7 +686,7 @@ class StudentInvitationHandlers:
                 return 404, NOT_FOUND
             if request["decision"] == DECISION_DENIED:
                 return 200, {"result": "denied", **answer}
-            logger.info("student invitation %s requested", row["id"])
+            logger.info("student invitation %s requested", log_id(row["id"]))
             return 200, {"result": "pending", **answer}
         outcome, _ = await self._claims.claim(row["id"], caller, consent=consent)
         if outcome == CLAIMED:

@@ -1296,14 +1296,23 @@ class TestAddAndSend(_Base):
         self.assertEqual((await self.h.row(a["invitation_id"]))["send_count"], 0)
         # A transport failure stops the batch.
         self.h.mailer.fail_with = ConnectionRefusedError("smtp down")
-        status, body = await self.h.handlers.send(
-            TEACHER, {"room_id": ROOM, "items": items}
-        )
+        with self.assertLogs(
+            "synapse.module.synapse_pangea_chat.student_invitations", "WARNING"
+        ) as logs:
+            status, body = await self.h.handlers.send(
+                TEACHER, {"room_id": ROOM, "items": items}
+            )
+            report.report_failure("send", ValueError(), invitation=a["invitation_id"])
         self.assertEqual(
             [(r["invitation_id"], r["outcome"], r["reason"]) for r in body["results"]],
             [(a["invitation_id"], "failed", "mail_error")],
         )
         self.assertEqual(body["stopped_reason"], "mail_error")
+        # The full id reads the address through the public hint.
+        self.assertEqual(len(logs.output), 2)
+        for line in logs.output:
+            self.assertIn(a["invitation_id"][:8], line)
+            self.assertNotIn(a["invitation_id"], line)
         self.assertEqual((await self.h.row(b["invitation_id"]))["send_count"], 0)
 
     async def test_send_validates_items(self):
