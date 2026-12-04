@@ -848,6 +848,98 @@ class TestCourseManagementRoute(_Base):
         )
 
 
+class TestLeftUnseenRoute(_Base):
+    """``course_management/left_unseen``: the students whose newest ledger row
+    after ``since_ms`` is ``left``, and that newest row's time, for the
+    dashboard's count of students who left since an admin last looked."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.fake = FakeApi(self.h)
+
+        async def not_verified(_user_id: str) -> bool:
+            return False
+
+        self.p = ProtectedCourseHandlers(
+            self.fake,
+            self.store,
+            self.h.admins,
+            self.h.accounts,
+            self.h.claims.unmanaged,
+            not_verified,
+            cast(Controls, FakeControls()),
+            cast(Any, None),
+        )
+
+    async def rows(self, *rows: Tuple[Optional[str], str, int]) -> None:
+        from synapse_pangea_chat.student_invitations.managed_events import (
+            record_managed_event,
+        )
+
+        def write(txn: Any) -> None:
+            for user_id, action, ts in rows:
+                record_managed_event(
+                    txn,
+                    room_id=ROOM,
+                    user_id=user_id,
+                    actor=TEACHER if user_id is None else user_id,
+                    action=action,
+                    via=None if user_id is None else "code",
+                    now_ms=ts,
+                )
+
+        await self.store.ensure()
+        await self.store.db.runInteraction("test_rows", write)
+
+    async def test_counts_each_student_whose_newest_row_since_is_left(self):
+        await self.rows(
+            # Came back since: not waiting on the admin.
+            (STUDENT, "left", 110),
+            (STUDENT, "rejoined", 120),
+            # Left since, twice: once.
+            (OTHER, "left", 95),
+            (OTHER, "left", 130),
+            # Left before the mark only.
+            (THIRD, "left", 90),
+            ("@d:x", "management_started", 101),
+            ("@d:x", "left", 140),
+            # Graduated after leaving; removed and banned are not leaving.
+            ("@g:x", "left", 145),
+            ("@g:x", "graduated", 150),
+            ("@r:x", "removed", 160),
+            ("@b:x", "banned", 165),
+            (None, "control_changed", 170),
+        )
+        self.assertEqual(
+            await self.p.left_unseen(TEACHER, {"room_id": ROOM, "since_ms": "100"}),
+            (200, {"count": 2, "newest_ts_ms": 170}),
+        )
+        # Only rows after the mark: at 140 only @d's leave is at it, so none.
+        self.assertEqual(
+            await self.p.left_unseen(TEACHER, {"room_id": ROOM, "since_ms": "140"}),
+            (200, {"count": 0, "newest_ts_ms": 170}),
+        )
+        self.assertEqual(
+            await self.p.left_unseen(TEACHER, {"room_id": ROOM, "since_ms": "170"}),
+            (200, {"count": 0, "newest_ts_ms": None}),
+        )
+
+    async def test_only_a_course_admin_and_a_time_since(self):
+        self.assertEqual(
+            (await self.p.left_unseen(STUDENT, {"room_id": ROOM, "since_ms": "0"}))[0],
+            403,
+        )
+        for query in (
+            {"room_id": ROOM},
+            {"room_id": ROOM, "since_ms": "-1"},
+            {"room_id": ROOM, "since_ms": "1" * 16},
+            {"room_id": "nope", "since_ms": "0"},
+        ):
+            with self.subTest(query=query):
+                status, _ = await self.p.left_unseen(TEACHER, query)
+                self.assertEqual(status, 400)
+
+
 class FakeControls:
     def __init__(self) -> None:
         # (student, course) for each removal after a decline.

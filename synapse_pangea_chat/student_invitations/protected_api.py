@@ -252,6 +252,22 @@ class ProtectedCourseHandlers:
             return 403, FORBIDDEN
         return 200, {"members": await self._store.managed_in_room(room_id)}
 
+    async def left_unseen(self, caller: str, query: Any) -> Result:
+        """How many students left this course since ``since_ms`` and are still
+        out (their newest ledger row after it is ``left``), and that newest
+        row's time, so the dashboard marks seen up to what it counted
+        (``store.left_since``). A course admin's read, as ``members`` is."""
+        room_id = self._room(query)
+        if room_id is None:
+            return _bad("'room_id' must be a valid Matrix room ID")
+        raw = query.get("since_ms")
+        if not (isinstance(raw, str) and raw.isdigit() and len(raw) <= 15):
+            return _bad("'since_ms' must be milliseconds since the epoch")
+        if not await self._admins.is_course_admin(room_id, caller):
+            return 403, FORBIDDEN
+        count, newest = await self._store.left_since(room_id, int(raw))
+        return 200, {"count": count, "newest_ts_ms": newest}
+
     async def answer(self, caller: str, body: Any) -> Result:
         room_id = self._room(body)
         if room_id is None or not isinstance(body.get("accept"), bool):
