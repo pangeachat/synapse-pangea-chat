@@ -43,6 +43,7 @@ from synapse_pangea_chat.student_invitations.report import report_failure
 from synapse_pangea_chat.student_invitations.store import (
     ASKED,
     DECLINED,
+    MANAGED,
     StudentInvitationStore,
 )
 from synapse_pangea_chat.student_invitations.verified_educators import (
@@ -99,6 +100,7 @@ class ProtectedCourseHandlers:
         verified: Callable[[str], Awaitable[bool]],
         controls: Controls,
         graduation: Graduation,
+        share: Callable[[str, str], None] = lambda _room, _user: None,
     ) -> None:
         self._api = api
         self._main = api._hs.get_datastores().main
@@ -110,6 +112,9 @@ class ProtectedCourseHandlers:
         self._verified = verified
         self._controls = controls
         self._graduation = graduation
+        # Shares a student's analytics with the course's admins once they are
+        # managed by an answer, the team, or a move (``managed_analytics.py``).
+        self._share = share
         self._locks = Linearizer("pangea_course_management", clock=api._hs.get_clock())
 
     def _room(self, args: Any) -> Optional[str]:
@@ -268,6 +273,8 @@ class ProtectedCourseHandlers:
         )
         if status is None:
             return 404, NOT_FOUND
+        if status == MANAGED:
+            self._share(room_id, caller)
         if status == DECLINED and not await self._unmanaged(room_id, caller):
             # Being in a Protected course means being managed (owner,
             # 2026-11-30): declining removes the member from the course and
@@ -340,6 +347,7 @@ class ProtectedCourseHandlers:
             user_id, source, target, caller, now_ms()
         ):
             return 404, NOT_FOUND
+        self._share(target, user_id)
         return 200, {"moved": True}
 
     async def manage(self, caller: str, body: Any) -> Result:
@@ -366,4 +374,5 @@ class ProtectedCourseHandlers:
             )
             if status is not None:
                 managed.append(user_id)
+                self._share(room_id, user_id)
         return 200, {"managed": managed}

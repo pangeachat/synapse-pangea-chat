@@ -107,7 +107,7 @@ class ProtectedE2E(BaseSynapseE2ETest):
             f"/_matrix/client/v3/rooms/{quote(room, safe='')}/state/{event_type}/{key}"
         )
 
-    def course(self, token: str) -> str:
+    def course(self, token: str, plan: Optional[Dict[str, Any]] = None) -> str:
         """A course space anyone can join, with a course plan."""
         return self.ok(
             "POST",
@@ -120,7 +120,7 @@ class ProtectedE2E(BaseSynapseE2ETest):
                     {
                         "type": "pangea.course_plan",
                         "state_key": "",
-                        "content": {"uuid": "p"},
+                        "content": plan or {"uuid": "p"},
                     }
                 ],
             },
@@ -1035,6 +1035,89 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "the student's managing courses",
         )
         self.refused(self.dm(s_token, outsider), "outside.dms")
+
+    async def test_a_managed_student_shares_analytics_unasked(self) -> None:
+        """Being managed shares the student's analytics with the course's
+        admins, with no step in the student's app; graduation takes back that
+        share and keeps one the student gave themselves, by allowing a
+        request."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        coteacher, c_token = await self.new_user("coteacher")
+        student, s_token = await self.new_user("student")
+        course = self.course(t_token, {"uuid": "p", "l2": "es"})
+        # The student's analytics room for the course language, named in
+        # their profile as the app records it.
+        analytics = self.ok(
+            "POST",
+            "/_matrix/client/v3/createRoom",
+            s_token,
+            body={
+                "preset": "private_chat",
+                "creation_content": {"type": "p.analytics", "lang_code": "es"},
+                "initial_state": [
+                    {
+                        "type": "m.room.join_rules",
+                        "state_key": "",
+                        "content": {"join_rule": "knock"},
+                    }
+                ],
+            },
+        )["room_id"]
+        self.ok(
+            "PUT",
+            f"/_matrix/client/v3/profile/{quote(student)}/pangea.analytics_profile",
+            s_token,
+            body={
+                "pangea.analytics_profile": {
+                    "analytics": {"es": {"analytics_room_id": analytics}}
+                }
+            },
+        )
+        self.set_controls(course, t_token, protected=True)
+        # A request still pending when management starts is no allowed one.
+        self.ok(
+            "POST", f"/_matrix/client/v3/knock/{quote(analytics)}", t_token, body={}
+        )
+        self.invite_and_join(course, t_token, student, s_token)
+        self.membership_becomes(analytics, teacher, s_token, "join")
+
+        # A co-teacher made an admin later asks, and the student allows it.
+        self.invite_and_join(course, t_token, coteacher, c_token)
+        levels = self.ok("GET", self.state(course, "m.room.power_levels"), t_token)
+        levels["users"][coteacher] = 100
+        self.ok("PUT", self.state(course, "m.room.power_levels"), t_token, body=levels)
+        self.ok(
+            "POST", f"/_matrix/client/v3/knock/{quote(analytics)}", c_token, body={}
+        )
+        self.ok(
+            "POST",
+            P + "grant_instructor_analytics_access",
+            s_token,
+            body={
+                "mx_course_id": course,
+                "mx_analytics_room_id": analytics,
+                "mx_instructor_id": coteacher,
+            },
+        )
+        self.membership_becomes(analytics, coteacher, s_token, "join")
+
+        self.ok(
+            "POST",
+            P + "course_management/graduate",
+            t_token,
+            body={"room_id": course, "user_ids": [student]},
+        )
+        self.membership_becomes(analytics, teacher, s_token, "leave")
+        # The same pass would remove the co-teacher: they stay for a while.
+        for _ in range(20):
+            got = self.ok(
+                "GET", self.state(analytics, "m.room.member", coteacher), s_token
+            )
+            self.assertEqual(got["membership"], "join")
+            time.sleep(0.1)
 
 
 class TestProtectedModerationE2E(ProtectedE2E):
