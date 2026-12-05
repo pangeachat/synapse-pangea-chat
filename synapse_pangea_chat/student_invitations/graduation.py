@@ -4,8 +4,10 @@ graduated. The graduated record already lifts this course's controls (another
 managing course keeps its own), so the student takes part again in the other
 courses they stayed in. In each of the course's rooms the student is joined to,
 their power level is set below sending: the history stays readable, not
-changeable. The course's admins leave the student's analytics rooms; the app
-offers the existing share flow. Membership and bans are never changed.
+changeable. The course's admins leave the student's analytics rooms, the
+share being managed gave them (``managed_analytics.py``); one the student gave
+by allowing an admin's request stays theirs. The app offers the existing share
+flow. Membership and bans are never changed.
 
 A graduate who joins the course again is managed again, and ``regained``
 gives back what graduation took: the read-only level in the course's rooms."""
@@ -19,6 +21,10 @@ from synapse.util.async_helpers import Linearizer
 from synapse.util.frozenutils import unfreeze
 
 from synapse_pangea_chat.analytics_push_suppression import ANALYTICS_ROOM_TYPE
+from synapse_pangea_chat.grant_instructor_analytics_access.grant_instructor_analytics_access import (
+    ALLOWED_BY_STUDENT,
+    SHARED_WHILE_MANAGED_BY,
+)
 from synapse_pangea_chat.moderation.courses import (
     SPACE_CHILD_EVENT_TYPE,
     ChatCourses,
@@ -28,9 +34,15 @@ from synapse_pangea_chat.moderation.courses import (
 from synapse_pangea_chat.public_courses.select_state_sender import (
     select_state_sender,
 )
-from synapse_pangea_chat.student_invitations.protected import how_joined
+from synapse_pangea_chat.student_invitations.protected import (
+    how_joined,
+    prior_member,
+)
 from synapse_pangea_chat.student_invitations.report import report_failure
 from synapse_pangea_chat.student_invitations.store import GRADUATED, MANAGED
+
+# How many profile changes back a member event is followed to its invite.
+_MAX_PRIOR = 20
 
 
 def _int(value: Any, default: int = 0) -> int:
@@ -209,10 +221,12 @@ class Graduation:
     async def _unshare(
         self, room_id: str, user_id: str, course: str, graduated_at_ms: int
     ) -> None:
-        """Remove the course's admins from the student's own analytics room:
-        those who joined or were invited before the graduation. One the
-        student invited again since is their choice to share, kept on a
-        retry."""
+        """Take back the share being managed gave: anyone the student's own
+        invite let in because this course manages them, whenever, and the
+        course's admins who joined or were invited before the graduation.
+        One the student invited again since is their choice to share, kept on
+        a retry, and so is one let in by the student allowing their request:
+        that share is the student's own."""
         state = await self._api.get_room_state(room_id, [(EventTypes.Create, "")])
         create = state.get((EventTypes.Create, ""))
         if create is None or create.sender != user_id:
@@ -220,15 +234,51 @@ class Graduation:
         if create.content.get("type") != ANALYTICS_ROOM_TYPE:
             return
         members = await self._api.get_room_state(room_id, [(EventTypes.Member, None)])
+        # Another course still managing the student keeps sharing with its
+        # own admins (managed-accounts: graduating from one leaves the other).
+        others = [
+            c
+            for c in (await self._store.managing_courses([user_id])).get(user_id, [])
+            if c != course
+        ]
         for (_, member), event in members.items():
             if member == user_id:
                 continue
             if event.content.get("membership") not in ("join", "invite"):
                 continue
-            _, since = await how_joined(self._main, event)
-            if since > graduated_at_ms:
+            invite = await self._invite_behind(event)
+            marks = (
+                invite.content
+                if invite is not None and invite.sender == user_id
+                else {}
+            )
+            if marks.get(ALLOWED_BY_STUDENT) is True:
                 continue
-            if await self._admins.is_course_admin(course, member):
-                await self._api.update_room_membership(
-                    user_id, member, room_id, "leave"
-                )
+            if marks.get(SHARED_WHILE_MANAGED_BY) != course:
+                _, since = await how_joined(self._main, event)
+                if since > graduated_at_ms:
+                    continue
+                if not await self._admins.is_course_admin(course, member):
+                    continue
+            if await self._admin_of_any(others, member):
+                continue
+            await self._api.update_room_membership(user_id, member, room_id, "leave")
+
+    async def _admin_of_any(self, courses: Any, user_id: str) -> bool:
+        for other in courses:
+            if await self._admins.is_course_admin(other, user_id):
+                return True
+        return False
+
+    async def _invite_behind(self, event: Any) -> Optional[Any]:
+        """The invite this member's current membership follows: the event
+        itself for an invite, the one before their join otherwise (past any
+        profile changes). None when there is none."""
+        current = event
+        for _ in range(_MAX_PRIOR):
+            if current.content.get("membership") != "join":
+                break
+            current = await prior_member(self._main, current)
+            if current is None:
+                return None
+        return current if current.content.get("membership") == "invite" else None
