@@ -188,7 +188,8 @@ class ManagedMembership:
     """The ``on_new_event`` callback for member events of a Protected course.
     Never raises into event persistence: a failure is retried once, then
     reported. ``regained(room_id, user_id)`` gives a graduate managed again by a new
-    join back what graduation took, run whenever a join starts management."""
+    join back what graduation took, and shares the student's analytics, run
+    whenever a join starts management; ``share`` alone on a rejoin."""
 
     def __init__(
         self,
@@ -196,15 +197,27 @@ class ManagedMembership:
         store: StudentInvitationStore,
         unmanaged: Any,
         regained: Callable[[str, str], None],
+        share: Callable[[str, str], None] = lambda _room, _user: None,
+        levels_changed: Callable[[Any], None] = lambda _event: None,
     ) -> None:
         self._main = api._hs.get_datastores().main
         self._store = store
         # (room_id, user_id) -> whether this member is never managed here.
         self._unmanaged = unmanaged
         self._regained = regained
+        # Shares a managed student's analytics with the course's admins
+        # (``managed_analytics.py``); a rejoin shares again, as access may
+        # have been taken back while they were away.
+        self._share = share
+        # Shares the managed students' analytics with an admin added later
+        # (``ManagedAnalyticsShare.levels_changed``).
+        self._levels_changed = levels_changed
 
     async def on_new_event(self, event: Any, state: StateMap) -> None:
         if not is_protected(state):
+            return
+        if event.type == "m.room.power_levels" and event.get_state_key() == "":
+            self._levels_changed(event)
             return
         if event.type != "m.room.member" or not isinstance(event.state_key, str):
             return
@@ -237,6 +250,7 @@ class ManagedMembership:
                 await self._store.record_managed(
                     room_id, REJOINED, user_id, now_ms(), user_id=user_id
                 )
+                self._share(room_id, user_id)
                 return
             via, _ = await how_joined(self._main, event)
             if via in (VIA_CLAIM, VIA_INSTRUCTOR):

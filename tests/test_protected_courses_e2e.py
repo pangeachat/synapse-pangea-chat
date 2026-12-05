@@ -107,7 +107,7 @@ class ProtectedE2E(BaseSynapseE2ETest):
             f"/_matrix/client/v3/rooms/{quote(room, safe='')}/state/{event_type}/{key}"
         )
 
-    def course(self, token: str) -> str:
+    def course(self, token: str, plan: Optional[Dict[str, Any]] = None) -> str:
         """A course space anyone can join, with a course plan."""
         return self.ok(
             "POST",
@@ -120,7 +120,7 @@ class ProtectedE2E(BaseSynapseE2ETest):
                     {
                         "type": "pangea.course_plan",
                         "state_key": "",
-                        "content": {"uuid": "p"},
+                        "content": plan or {"uuid": "p"},
                     }
                 ],
             },
@@ -1074,6 +1074,126 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "the student's managing courses",
         )
         self.refused(self.dm(s_token, outsider), "outside.dms")
+
+    def analytics_room(self, user: str, token: str) -> str:
+        """The student's analytics room for Spanish, knock-joinable as in
+        production, named in their profile as the app records it."""
+        room = self.ok(
+            "POST",
+            "/_matrix/client/v3/createRoom",
+            token,
+            body={
+                "preset": "private_chat",
+                "creation_content": {"type": "p.analytics", "lang_code": "es"},
+                "initial_state": [
+                    {
+                        "type": "m.room.join_rules",
+                        "state_key": "",
+                        "content": {"join_rule": "knock"},
+                    }
+                ],
+            },
+        )["room_id"]
+        self.ok(
+            "PUT",
+            f"/_matrix/client/v3/profile/{quote(user)}/pangea.analytics_profile",
+            token,
+            body={
+                "pangea.analytics_profile": {
+                    "analytics": {"es": {"analytics_room_id": room}}
+                }
+            },
+        )
+        return room
+
+    def make_admin(self, course: str, token: str, user: str) -> None:
+        levels = self.ok("GET", self.state(course, "m.room.power_levels"), token)
+        levels["users"][user] = 100
+        self.ok("PUT", self.state(course, "m.room.power_levels"), token, body=levels)
+
+    def stays(self, room: str, user: str, token: str, want: str) -> None:
+        for _ in range(20):
+            got = self.ok("GET", self.state(room, "m.room.member", user), token)
+            self.assertEqual(got["membership"], want)
+            time.sleep(0.1)
+
+    async def test_a_managed_student_shares_analytics_unasked(self) -> None:
+        """Being managed shares the student's analytics with the course's
+        admins, with no step in the student's app, and with an admin added
+        later; graduation takes back that share and keeps one the student gave
+        themselves, by allowing a request."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        coteacher, c_token = await self.new_user("coteacher")
+        late, l_token = await self.new_user("late")
+        early, e_token = await self.new_user("early")
+        student, s_token = await self.new_user("student")
+        course = self.course(t_token, {"uuid": "p", "l2": "es"})
+        early_analytics = self.analytics_room(early, e_token)
+        analytics = self.analytics_room(student, s_token)
+
+        # Before the course is Protected, a co-teacher asks the early member,
+        # who allows it.
+        self.invite_and_join(course, t_token, early, e_token)
+        self.invite_and_join(course, t_token, coteacher, c_token)
+        self.make_admin(course, t_token, coteacher)
+        self.ok(
+            "POST",
+            f"/_matrix/client/v3/knock/{quote(early_analytics)}",
+            c_token,
+            body={},
+        )
+        self.ok(
+            "POST",
+            P + "grant_instructor_analytics_access",
+            e_token,
+            body={
+                "mx_course_id": course,
+                "mx_analytics_room_id": early_analytics,
+                "mx_instructor_id": coteacher,
+            },
+        )
+        # Allowing a request shares with the course's teachers too.
+        for user in (coteacher, teacher):
+            self.membership_becomes(early_analytics, user, e_token, "join")
+        # A request still pending when management starts is no allowed one.
+        self.ok(
+            "POST", f"/_matrix/client/v3/knock/{quote(analytics)}", t_token, body={}
+        )
+
+        self.set_controls(course, t_token, protected=True)
+        self.ok(
+            "POST",
+            P + "course_management/answer",
+            e_token,
+            body={"room_id": course, "accept": True},
+        )
+        # A join the server makes: no grant from the student's app.
+        self.invite_and_join(course, t_token, student, s_token)
+        self.membership_becomes(analytics, teacher, s_token, "join")
+        self.membership_becomes(analytics, coteacher, s_token, "join")
+
+        # A teacher made an admin later gets access too, without asking.
+        self.invite_and_join(course, t_token, late, l_token)
+        self.make_admin(course, t_token, late)
+        for room, token in ((early_analytics, e_token), (analytics, s_token)):
+            self.membership_becomes(room, late, token, "join")
+
+        self.ok(
+            "POST",
+            P + "course_management/graduate",
+            t_token,
+            body={"room_id": course, "user_ids": [early, student]},
+        )
+        # Graduation takes back what being managed shared, whenever.
+        for user in (teacher, coteacher, late):
+            self.membership_becomes(analytics, user, s_token, "leave")
+        self.membership_becomes(early_analytics, late, e_token, "leave")
+        # The early member's own share stays theirs.
+        for user in (teacher, coteacher):
+            self.stays(early_analytics, user, e_token, "join")
 
 
 class TestProtectedModerationE2E(ProtectedE2E):
