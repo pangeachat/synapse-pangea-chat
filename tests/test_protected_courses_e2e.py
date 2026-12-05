@@ -193,6 +193,14 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         )["events"]
         return [(e["user_id"], e["action"], e["via"]) for e in reversed(events)]
 
+    def left_unseen(self, room: str, token: str, since: int) -> Dict[str, Any]:
+        return self.ok(
+            "GET",
+            P + "course_management/left_unseen",
+            token,
+            params={"room_id": room, "since_ms": str(since)},
+        )
+
     def records(self, room: str, token: str) -> Dict[str, Any]:
         members = self.ok(
             "GET", P + "course_management/members", token, params={"room_id": room}
@@ -341,6 +349,37 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "the ledger",
         )
         self.assertNotIn(teacher, self.records(room, t_token))
+
+        # The students who left since a time: the code student came back, so
+        # none; only a course admin may ask.
+        unseen = self.left_unseen(room, t_token, 0)
+        self.assertEqual(unseen["count"], 0)
+        self.assertIsInstance(unseen["newest_ts_ms"], int)
+        resp = self.call(
+            "GET",
+            P + "course_management/left_unseen",
+            c_token,
+            params={"room_id": room, "since_ms": "0"},
+        )
+        self.assertEqual(resp.status_code, 403, resp.text)
+        self.ok(
+            "POST", f"/_matrix/client/v3/rooms/{quote(room)}/leave", c_token, body={}
+        )
+        self.becomes(
+            lambda: self.left_unseen(room, t_token, 0)["count"], 1, "one who left"
+        )
+        newest = self.left_unseen(room, t_token, 0)["newest_ts_ms"]
+        self.assertEqual(
+            self.left_unseen(room, t_token, newest),
+            {"count": 0, "newest_ts_ms": None},
+        )
+        self.ok("POST", P + "knock_with_code", c_token, body={"access_code": CODE})
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(room)}", c_token, body={})
+        self.becomes(
+            lambda: self.left_unseen(room, t_token, 0)["count"], 0, "back again"
+        )
+
+        # A control change: one course-level row, however many are managed.        self.assertNotIn(teacher, self.records(room, t_token))
 
         # A control change: one course-level row, however many are managed.
         before = [r for r in self.ledger(room, t_token) if r[1] == "control_changed"]

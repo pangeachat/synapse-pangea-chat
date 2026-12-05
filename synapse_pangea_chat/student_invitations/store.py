@@ -74,6 +74,9 @@ from synapse_pangea_chat.student_invitations.managed_events import (
     VIA_UNKNOWN,
     record_managed_event,
 )
+from synapse_pangea_chat.student_invitations.managed_events import (
+    LEFT as MANAGED_LEFT,
+)
 
 STATE_INVITED = "invited"
 STATE_JOINED = "joined"
@@ -507,6 +510,37 @@ class StudentInvitationStore:
 
         rows = await self.db.runInteraction("pangea_managed_account_events", select)
         return _page(rows)
+
+    async def left_since(
+        self, room_id: str, since_ms: int
+    ) -> Tuple[int, Optional[int]]:
+        """How many students' newest row of this course after ``since_ms`` is
+        ``left``, and the newest row's time after it (None when none): the
+        dashboard's count of students who left since an admin last looked. A
+        student who rejoined, graduated or was moved since does not count; a
+        removal or ban is not a leave. "Newest" is the ledger's own order,
+        (time, id), as ``managed_events`` pages it. One statement, read on the
+        (room_id, ts_ms, event_id) index."""
+        await self.ensure()
+
+        def select(txn: Any) -> Tuple[int, Optional[int]]:
+            txn.execute(
+                "SELECT"
+                " (SELECT COUNT(*) FROM pangea_managed_account_event e"
+                "  WHERE e.room_id = ? AND e.ts_ms > ? AND e.action = ?"
+                "  AND e.user_id IS NOT NULL"
+                "  AND NOT EXISTS (SELECT 1 FROM pangea_managed_account_event n"
+                "   WHERE n.room_id = e.room_id AND n.user_id = e.user_id"
+                "   AND (n.ts_ms > e.ts_ms"
+                "    OR (n.ts_ms = e.ts_ms AND n.event_id > e.event_id)))),"
+                " (SELECT MAX(ts_ms) FROM pangea_managed_account_event"
+                "  WHERE room_id = ? AND ts_ms > ?)",
+                (room_id, since_ms, MANAGED_LEFT, room_id, since_ms),
+            )
+            count, newest = txn.fetchone()
+            return int(count), None if newest is None else int(newest)
+
+        return await self.db.runInteraction("pangea_managed_account_left", select)
 
     async def joined_claimants(self, room_id: str) -> Dict[str, str]:
         """claimant -> invitation id, for this course's joined rows."""

@@ -197,6 +197,12 @@ def register_student_invitations(
             "teacher",
             p.members,
         ),
+        "course_management_left_unseen": (
+            "course_management/left_unseen",
+            "GET",
+            "teacher",
+            p.left_unseen,
+        ),
         "course_management_mine": (
             "course_management/mine",
             "GET",

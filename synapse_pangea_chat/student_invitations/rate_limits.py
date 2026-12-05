@@ -36,6 +36,8 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     # Protected courses (#799).
     "course_management": (30, 60),
     "course_management_members": (60, 60),
+    # The dashboard's count of students who left, read with the Roster and Settings.
+    "course_management_left_unseen": (60, 60),
     "course_management_mine": (60, 60),
     # Each call asks the CMS.
     "course_management_verified": (20, 60),
