@@ -95,7 +95,7 @@ def register_student_invitations(
     )
     h = handlers
     graduation = Graduation(api, admins, store)
-    share = ManagedAnalyticsShare(api, store, graduation.later)
+    share = ManagedAnalyticsShare(api, store, admins, graduation.later)
 
     def started(room_id: str, user_id: str) -> None:
         # Management started by a join or a claim: a graduate gets back what
@@ -303,6 +303,7 @@ def register_student_invitations(
             claims.unmanaged,
             started,
             share=share.later,
+            levels_changed=share.levels_changed,
         )
         api.register_third_party_rules_callbacks(on_new_event=joins.on_new_event)
     ScheduledInvites(api, store, rooms, mailer).start()

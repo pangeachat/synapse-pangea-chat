@@ -198,6 +198,7 @@ class ManagedMembership:
         unmanaged: Any,
         regained: Callable[[str, str], None],
         share: Callable[[str, str], None] = lambda _room, _user: None,
+        levels_changed: Callable[[Any], None] = lambda _event: None,
     ) -> None:
         self._main = api._hs.get_datastores().main
         self._store = store
@@ -208,9 +209,15 @@ class ManagedMembership:
         # (``managed_analytics.py``); a rejoin shares again, as access may
         # have been taken back while they were away.
         self._share = share
+        # Shares the managed students' analytics with an admin added later
+        # (``ManagedAnalyticsShare.levels_changed``).
+        self._levels_changed = levels_changed
 
     async def on_new_event(self, event: Any, state: StateMap) -> None:
         if not is_protected(state):
+            return
+        if event.type == "m.room.power_levels" and event.get_state_key() == "":
+            self._levels_changed(event)
             return
         if event.type != "m.room.member" or not isinstance(event.state_key, str):
             return
