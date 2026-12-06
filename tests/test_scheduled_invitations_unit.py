@@ -691,7 +691,7 @@ class TestFailures(_Scheduled):
         after = await self.h.row(ident)
         self.assertIsNone(after["send_at_ms"])
         self.assertEqual(after["send_count"], 0)
-        self.assertIn(ident, logs.text())
+        self.assertIn(ident[:8], logs.text())
 
     async def test_a_teachers_new_time_starts_a_new_window(self):
         (row,) = await self.h.add(INVITED)
@@ -762,7 +762,7 @@ class TestFailures(_Scheduled):
             after = await self.h.row(ident)
             self.assertIsNone(after["send_at_ms"])
             self.assertEqual(after["send_count"], 0)
-            self.assertIn(ident, logs.text())
+            self.assertIn(ident[:8], logs.text())
 
     async def test_a_row_failing_past_the_retry_window_stops_and_logs(self):
         (row,) = await self.h.add(INVITED)
@@ -775,7 +775,7 @@ class TestFailures(_Scheduled):
         after = await self.h.row(ident)
         self.assertIsNone(after["send_at_ms"])
         self.assertEqual(after["send_count"], 0)
-        self.assertIn(ident, logs.text())
+        self.assertIn(ident[:8], logs.text())
 
     async def test_an_address_the_mail_server_rejects_is_not_retried(self):
         rows = await self.h.add(INVITED, SECOND)
@@ -801,7 +801,7 @@ class TestFailures(_Scheduled):
         self.assertEqual(first["send_count"], 0)
         self.assertIsNone(first["send_at_ms"])
         self.assertEqual((await self.h.row(calls[1]))["send_count"], 1)
-        self.assertIn(calls[0], logs.text())
+        self.assertIn(calls[0][:8], logs.text())
         self.assertNotIn("school.example", logs.text())
 
     async def test_a_course_with_no_class_code_logs_it_once_and_stops_trying(self):

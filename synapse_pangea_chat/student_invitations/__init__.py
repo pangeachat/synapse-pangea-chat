@@ -26,6 +26,9 @@ from synapse_pangea_chat.student_invitations.claim import StudentClaims
 from synapse_pangea_chat.student_invitations.controls import Controls
 from synapse_pangea_chat.student_invitations.graduation import Graduation
 from synapse_pangea_chat.student_invitations.invite_email import InviteMailer
+from synapse_pangea_chat.student_invitations.managed_analytics import (
+    ManagedAnalyticsShare,
+)
 from synapse_pangea_chat.student_invitations.membership_callback import (
     MembershipRelease,
 )
@@ -43,6 +46,9 @@ from synapse_pangea_chat.student_invitations.rooms import (
 )
 from synapse_pangea_chat.student_invitations.scheduled_send import ScheduledInvites
 from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
+from synapse_pangea_chat.student_invitations.verified_educators import (
+    VerifiedEducators,
+)
 
 __all__ = ["StudentInvitations", "register_student_invitations"]
 
@@ -60,7 +66,6 @@ class StudentInvitations:
         self.claims = claims
         self.mailer = mailer
         self.handlers = handlers
-        # ``reconcile`` puts a graduated student back into their courses.
         self.controls = controls
 
 
@@ -76,10 +81,7 @@ def register_student_invitations(
     admins = ModuleCourseAdmins(api)
     joiner = AssignRoomMembership(api, config)
     claims = StudentClaims(store, accounts, joiner, admins)
-    controls = Controls(
-        api, store, admins, joiner, config.protected_courses_always_reachable
-    )
-    claims.claimed = lambda user_id: controls.reconcile_later([user_id])
+    controls = Controls(api, store, admins, config.protected_courses_always_reachable)
     rooms = ModuleCourseRooms(api)
     mailer = InviteMailer(api, config, rooms, accounts)
     handlers = StudentInvitationHandlers(
@@ -92,15 +94,26 @@ def register_student_invitations(
         mailer=mailer,
     )
     h = handlers
+    graduation = Graduation(api, admins, store)
+    share = ManagedAnalyticsShare(api, store, admins, graduation.later)
+
+    def started(room_id: str, user_id: str) -> None:
+        # Management started by a join or a claim: a graduate gets back what
+        # graduation took, and the course's admins get the student's analytics.
+        graduation.regained(room_id, user_id)
+        share.later(room_id, user_id)
+
+    claims.regained = started
     p = ProtectedCourseHandlers(
         api,
         store,
         admins,
         accounts,
         claims.unmanaged,
-        config.protected_courses_enabled,
+        VerifiedEducators(api, config).is_verified,
         controls,
-        Graduation(api, admins, controls),
+        graduation,
+        share=share.later,
     )
     routes: Dict[str, Tuple[str, str, str, Callable[..., Any]]] = {
         # route name: (path, method, kind, handler)
@@ -196,11 +209,23 @@ def register_student_invitations(
             "teacher",
             p.members,
         ),
+        "course_management_left_unseen": (
+            "course_management/left_unseen",
+            "GET",
+            "teacher",
+            p.left_unseen,
+        ),
         "course_management_mine": (
             "course_management/mine",
             "GET",
             "student",
             p.mine,
+        ),
+        "course_management_verified": (
+            "course_management/verified",
+            "GET",
+            "student",
+            p.verified,
         ),
         "course_management_answer": (
             "course_management/answer",
@@ -278,12 +303,14 @@ def register_student_invitations(
     ProtectedRules(api)
     controls.register()
     if api.worker_name is None:
-        started = ManagedMembership(
+        joins = ManagedMembership(
             api,
             store,
             claims.unmanaged,
-            controls.reconcile_later,
+            started,
+            share=share.later,
+            levels_changed=share.levels_changed,
         )
-        api.register_third_party_rules_callbacks(on_new_event=started.on_new_event)
+        api.register_third_party_rules_callbacks(on_new_event=joins.on_new_event)
     ScheduledInvites(api, store, rooms, mailer).start()
     return StudentInvitations(store, claims, mailer, handlers, controls)

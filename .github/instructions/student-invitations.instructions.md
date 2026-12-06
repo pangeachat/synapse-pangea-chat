@@ -41,4 +41,4 @@ Before seats, the dashboard's class-list upload sent a different invitation thro
 
 ## Open questions
 
-- Graduation and who graduated the student are not recorded yet, and a student who joins by class code or link is not marked ([pangeachat/.github#799](https://github.com/pangeachat/.github/issues/799)).
+- A student who joins a Protected course by class code or link is marked managed by that join, with how they joined, and graduation records who graduated them and when; in a course that is not Protected, only a claim marks a student ([pangeachat/.github#799](https://github.com/pangeachat/.github/issues/799)).

@@ -6,11 +6,10 @@ records and ledger rows its memberships write. The controls are enforced in
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from synapse_pangea_chat.joined_via import (
     JOINED_VIA,
-    REMOVED_BY,
     VIA_CLAIM,
     VIA_INSTRUCTOR,
     is_module_write,
@@ -42,6 +41,11 @@ CONTROLS = ("other_courses", "dms", "calls")
 # Outside the course: off until turned on. Inside it: on until turned off.
 DEFAULTS = {"outside": False, "in_course": True}
 KNOCK = "knock"
+# A Protected course always shares its students' analytics with its admins:
+# joining it is the agreement, as with the course toggle, and a managed student
+# is never asked (pangeachat/.github#799, owner 2026-12-02).
+COURSE_SETTINGS = "pangea.course_settings"
+REQUIRE_ANALYTICS = "require_analytics_access"
 StateMap = Mapping[Tuple[str, str], Any]
 _ALLOW: Tuple[bool, Optional[dict]] = (True, None)
 _REFUSE: Tuple[bool, Optional[dict]] = (False, None)
@@ -88,9 +92,10 @@ async def protected_since(main: Any, event: Optional[Any]) -> Optional[int]:
 class ProtectedRules:
     """Refuses, before an event is stored: a ``pangea.course_management``
     event that turns protection off, even the module's; one, or a
-    ``joined_via`` or ``removed_by`` mark, the module did not write; the redaction of a ``pangea.course_management`` event; and in a
-    Protected course, a join rule other than ``knock``, redacting its join
-    rule and listing it in the room directory."""
+    ``joined_via`` mark, the module did not write; the redaction of a ``pangea.course_management`` event; and in a
+    Protected course, a join rule other than ``knock``, course settings that
+    stop requiring analytics access, redacting either of them and listing it
+    in the room directory."""
 
     def __init__(self, api: Any) -> None:
         self._main = api._hs.get_datastores().main
@@ -110,13 +115,21 @@ class ProtectedRules:
             # One-way, whoever writes it: a stale write from another process
             # never turns protection off.
             return _REFUSE
+        if event.type == COURSE_SETTINGS and event.get_state_key() == "":
+            if is_protected(state) and event.content.get(REQUIRE_ANALYTICS) is not True:
+                return _REFUSE
+        if event.type == COURSE_MANAGEMENT and management(event.content)["protected"]:
+            # Nor is a course Protected while it does not require analytics
+            # access: the setting is written first, so a change between the
+            # two leaves the course as it was rather than half Protected.
+            settings = state.get((COURSE_SETTINGS, ""))
+            if settings is None or settings.content.get(REQUIRE_ANALYTICS) is not True:
+                return _REFUSE
         if is_module_write():
             return _ALLOW
         if event.type == COURSE_MANAGEMENT:
             return _REFUSE
-        if event.type == "m.room.member" and (
-            JOINED_VIA in event.content or REMOVED_BY in event.content
-        ):
+        if event.type == "m.room.member" and JOINED_VIA in event.content:
             return _REFUSE
         if event.type == "m.room.join_rules" and event.get_state_key() == "":
             if is_protected(state) and event.content.get("join_rule") != KNOCK:
@@ -128,7 +141,7 @@ class ProtectedRules:
             # The state events that make a course Protected and keep it knock.
             kept = {COURSE_MANAGEMENT}
             if is_protected(state):
-                kept.add("m.room.join_rules")
+                kept.update(("m.room.join_rules", COURSE_SETTINGS))
             if target is not None and target.type in kept:
                 return _REFUSE
         return _ALLOW
@@ -172,36 +185,45 @@ async def how_joined(main: Any, member: Any) -> Tuple[str, int]:
 
 
 class ManagedMembership:
-    """The ``on_new_event`` callback for member and power level events of a
-    Protected course. Never raises into event persistence: a failure is
-    retried once, then reported. ``reconcile(user_ids)`` applies the controls
-    to students whose management starts or whose admin status may change."""
+    """The ``on_new_event`` callback for member events of a Protected course.
+    Never raises into event persistence: a failure is retried once, then
+    reported. ``regained(room_id, user_id)`` gives a graduate managed again by a new
+    join back what graduation took, and shares the student's analytics, run
+    whenever a join starts management; ``share`` alone on a rejoin."""
 
     def __init__(
         self,
         api: Any,
         store: StudentInvitationStore,
         unmanaged: Any,
-        reconcile: Callable[[List[str]], None],
+        regained: Callable[[str, str], None],
+        share: Callable[[str, str], None] = lambda _room, _user: None,
+        levels_changed: Callable[[Any], None] = lambda _event: None,
     ) -> None:
         self._main = api._hs.get_datastores().main
         self._store = store
         # (room_id, user_id) -> whether this member is never managed here.
         self._unmanaged = unmanaged
-        self._reconcile = reconcile
+        self._regained = regained
+        # Shares a managed student's analytics with the course's admins
+        # (``managed_analytics.py``); a rejoin shares again, as access may
+        # have been taken back while they were away.
+        self._share = share
+        # Shares the managed students' analytics with an admin added later
+        # (``ManagedAnalyticsShare.levels_changed``).
+        self._levels_changed = levels_changed
 
     async def on_new_event(self, event: Any, state: StateMap) -> None:
         if not is_protected(state):
             return
-        if event.type == "m.room.power_levels" and event.state_key == "":
-            work = self._on_levels
-        elif event.type == "m.room.member" and isinstance(event.state_key, str):
-            work = self._on_member
-        else:
+        if event.type == "m.room.power_levels" and event.get_state_key() == "":
+            self._levels_changed(event)
+            return
+        if event.type != "m.room.member" or not isinstance(event.state_key, str):
             return
         for attempt in (1, 2):
             try:
-                await work(event)
+                await self._on_member(event)
                 return
             except Exception as error:
                 if attempt == 2:
@@ -210,10 +232,6 @@ class ManagedMembership:
                         error,
                         room=event.room_id,
                     )
-
-    async def _on_levels(self, event: Any) -> None:
-        records = await self._store.managed_in_room(event.room_id)
-        self._reconcile([r["user_id"] for r in records if r["status"] == MANAGED])
 
     async def _on_member(self, event: Any) -> None:
         room_id, user_id = event.room_id, event.state_key
@@ -232,9 +250,12 @@ class ManagedMembership:
                 await self._store.record_managed(
                     room_id, REJOINED, user_id, now_ms(), user_id=user_id
                 )
+                self._share(room_id, user_id)
                 return
             via, _ = await how_joined(self._main, event)
             if via in (VIA_CLAIM, VIA_INSTRUCTOR):
+                # A claim manages them in its own transaction, and gives a
+                # graduate back what graduation took (``StudentClaims``).
                 return
             if await self._unmanaged(room_id, user_id):
                 return
@@ -247,7 +268,7 @@ class ManagedMembership:
                 now_ms=now_ms(),
             ):
                 logger.info("Managed record started in %s by a join", room_id)
-                self._reconcile([user_id])
+                self._regained(room_id, user_id)
             return
         if membership == "ban" and before != "ban":
             action = BANNED

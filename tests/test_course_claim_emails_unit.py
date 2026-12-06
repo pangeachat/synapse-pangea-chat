@@ -220,7 +220,7 @@ class TestMailerBound(unittest.IsolatedAsyncioTestCase):
         from synapse_pangea_chat.email_invite import course_claim_emails
 
         api = MagicMock()
-        api.read_templates.return_value = [MagicMock() for _ in range(6)]
+        api.read_templates.return_value = [MagicMock() for _ in range(7)]
         mailer = course_claim_emails.CourseClaimMailer(api)
 
         with patch.object(
@@ -244,13 +244,10 @@ class TestMailerBound(unittest.IsolatedAsyncioTestCase):
         )
 
 
-class TestShareKitQrCode(unittest.IsolatedAsyncioTestCase):
-    """The share kit carries the class link's QR code as an inline image
-    (create-course-space.instructions.md): attached where the HTML asks for it,
-    and sent through Synapse's own mailer, whose internals are checked here
-    against the Synapse version the tests run."""
-
-    CLASS_URL = "https://app.pangea.chat/cls4abc"
+class TestClaimedEmail(unittest.IsolatedAsyncioTestCase):
+    """The email at the claim: the CMS's published copy with the module's links
+    filled in, or the module's own template, sent through Synapse's own mailer,
+    whose internals are checked here against the Synapse version the tests run."""
 
     def _mailer(self) -> tuple[Any, Any]:
         from unittest.mock import AsyncMock, MagicMock
@@ -283,7 +280,7 @@ class TestShareKitQrCode(unittest.IsolatedAsyncioTestCase):
         ]
         return course_claim_emails.CourseClaimMailer(api), sendmail
 
-    async def _send_claimed(self, rendered: dict[str, Any] | None, **links: str) -> Any:
+    async def _send_claimed(self, copy: Any, **links: str) -> Any:
         import email
         from unittest.mock import patch
 
@@ -297,10 +294,8 @@ class TestShareKitQrCode(unittest.IsolatedAsyncioTestCase):
         ):
             await mailer.send_course_claimed(
                 email_address="teacher@school.example",
-                course_title="Spanish 1",
-                class_url=self.CLASS_URL,
-                class_code="cls4abc",
-                rendered=rendered,
+                course_title="Spanish 1 <A&B>",
+                copy=copy,
                 **links,
             )
         sendmail.assert_awaited_once()
@@ -311,64 +306,7 @@ class TestShareKitQrCode(unittest.IsolatedAsyncioTestCase):
         )
         return email.message_from_bytes(args[5])
 
-    def _assert_qr_attached(self, message: Any) -> None:
-        from synapse_pangea_chat.email_invite.course_claim_emails import class_qr_png
-
-        self.assertEqual(message.get_content_type(), "multipart/alternative")
-        plain, related = message.get_payload()
-        self.assertEqual(plain.get_content_type(), "text/plain")
-        self.assertEqual(related.get_content_type(), "multipart/related")
-        html_part, image = related.get_payload()
-        self.assertEqual(html_part.get_content_type(), "text/html")
-        self.assertEqual(image.get_content_type(), "image/png")
-        self.assertTrue(image["Content-Disposition"].startswith("inline"))
-        content_id = image["Content-ID"].strip("<>")
-        html = html_part.get_payload(decode=True).decode()
-        self.assertIn(f'src="cid:{content_id}"', html)
-        self.assertNotIn("{{class_qr}}", html)
-        # The image is the QR code of the link the email prints.
-        self.assertEqual(image.get_payload(decode=True), class_qr_png(self.CLASS_URL))
-        self.assertNotIn("cid:", plain.get_payload(decode=True).decode())
-        # The headers Synapse's own mailer sets.
-        self.assertEqual(message["From"], "Pangea Chat <noreply@pangea.example>")
-        self.assertEqual(message["To"], "teacher@school.example")
-        self.assertEqual(message["Auto-Submitted"], "auto-generated")
-        self.assertEqual(message["X-Auto-Response-Suppress"], "All")
-        self.assertIsNotNone(message["Message-ID"])
-        self.assertIsNotNone(message["Date"])
-
-    async def test_a_caller_kit_with_the_slot_carries_the_qr_code(self) -> None:
-        message = await self._send_claimed(
-            {
-                "subject": "Invite your students to Spanish 1",
-                "html": '<p><a href="{{class_url}}">{{class_code}}</a></p>'
-                '<img src="{{class_qr}}" width="200" height="200" alt="QR code">',
-                "text": "{{class_url}} {{class_code}}",
-            }
-        )
-        self.assertEqual(message["Subject"], "Invite your students to Spanish 1")
-        self._assert_qr_attached(message)
-
-    async def test_a_caller_kit_without_the_slot_sends_with_no_image(self) -> None:
-        """A kit stored before the slot existed still sends, through Synapse's
-        own mailer, with no image part."""
-        message = await self._send_claimed(
-            {
-                "subject": "Invite your students to Spanish 1",
-                "html": '<p><a href="{{class_url}}">{{class_code}}</a></p>',
-                "text": "{{class_url}} {{class_code}}",
-            }
-        )
-        self.assertEqual(message.get_content_type(), "multipart/alternative")
-        types = [part.get_content_type() for part in message.walk()]
-        self.assertEqual(types, ["multipart/alternative", "text/plain", "text/html"])
-        self.assertIn(
-            self.CLASS_URL, message.get_payload()[1].get_payload(decode=True).decode()
-        )
-
-    async def test_the_module_template_carries_no_qr_code(self) -> None:
-        """The module's own share kit sends the teacher to the dashboard (#936):
-        its signed links, and no image part."""
+    async def test_with_no_copy_the_module_template_goes(self) -> None:
         message = await self._send_claimed(
             None,
             cta_url="https://hs.example/n?t=dash",
@@ -376,43 +314,46 @@ class TestShareKitQrCode(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(message["Subject"], "Get ready for class")
         types = [part.get_content_type() for part in message.walk()]
-        self.assertNotIn("image/png", types)
+        self.assertEqual(types, ["multipart/alternative", "text/plain", "text/html"])
         html = message.get_payload()[1].get_payload(decode=True).decode()
         self.assertIn("https://hs.example/n?t=dash", html)
         self.assertIn("https://hs.example/n?t=help", html)
+        self.assertIn("Spanish 1 &lt;A&amp;B&gt; is now yours", html)
 
-    async def test_a_caller_kit_fills_its_signed_links(self) -> None:
-        """A kit with destinations: the signed links fill ``{{cta_url}}`` and
-        ``{{cta2_url}}``, and no class link is needed."""
+    async def test_the_cms_copy_is_filled_escaped_and_laid_out_in_the_brand_email(
+        self,
+    ) -> None:
+        from synapse_pangea_chat.email_invite.claim_email_copy import ClaimCopy
+
         message = await self._send_claimed(
-            {
-                "subject": "Spanish 1 is ready",
-                "html": '<p><a href="{{cta_url}}">Open</a> <a href="{{cta2_url}}">Help</a></p>',
-                "text": "Open: {{cta_url}} Help: {{cta2_url}}",
-            },
+            ClaimCopy(
+                subject="Get set, {course_title}",
+                html='<p>Welcome to <b>{course_title}</b>.</p>\n<div class="cta-block"><a href="{cta_url}">Open dashboard</a></div>\n<p><a href="{cta2_url}">Book a call</a></p>',
+                text="Welcome to {course_title}.\n\nOpen dashboard: {cta_url}\nCall: {cta2_url}",
+            ),
             cta_url="https://hs.example/n?t=a&b=1",
             cta2_url="https://hs.example/n?t=help",
         )
+        self.assertEqual(message["Subject"], "Get set, Spanish 1 <A&B>")
         plain = message.get_payload()[0].get_payload(decode=True).decode()
         html = message.get_payload()[1].get_payload(decode=True).decode()
-        self.assertIn("Open: https://hs.example/n?t=a&b=1", plain)
-        self.assertIn('href="https://hs.example/n?t=a&amp;b=1"', html)
-        self.assertIn("https://hs.example/n?t=help", html)
-        self.assertIsNone(message["List-Unsubscribe"])
-
-    async def test_a_caller_unsubscribe_link_adds_the_one_click_headers(self) -> None:
-        unsubscribe = "https://api.pangea.chat/cms/u/abc"
-        message = await self._send_claimed(
-            {
-                "subject": "Spanish 1 is ready",
-                "html": f'<p><a href="{{{{cta_url}}}}">Open</a> <a href="{unsubscribe}">Unsubscribe</a></p>',
-                "text": f"Open: {{{{cta_url}}}} Unsubscribe: {unsubscribe}",
-                "unsubscribe_url": unsubscribe,
-            },
-            cta_url="https://hs.example/n?t=dash",
+        self.assertEqual(
+            plain,
+            "Welcome to Spanish 1 <A&B>.\n\nOpen dashboard: https://hs.example/n?t=a&b=1\nCall: https://hs.example/n?t=help",
         )
-        self.assertEqual(message["List-Unsubscribe"], f"<{unsubscribe}>")
-        self.assertEqual(message["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click")
+        # The copy's own HTML is kept; the values it is filled with are escaped once.
+        self.assertIn("<p>Welcome to <b>Spanish 1 &lt;A&amp;B&gt;</b>.</p>", html)
+        self.assertNotIn("&amp;amp;", html)
+        # The call to action is the brand button, in the brand layout.
+        self.assertIn(
+            'class="cta-button" href="https://hs.example/n?t=a&amp;b=1"', html
+        )
+        self.assertIn(">Open dashboard</a>", html)
+        self.assertIn('<a href="https://hs.example/n?t=help">Book a call</a>', html)
+        self.assertIn("<title>Get set, Spanish 1 &lt;A&amp;B&gt;</title>", html)
+        self.assertIn("Pangea Chat", html)
+        self.assertNotIn("{c", html + plain)
+        self.assertIsNone(message["List-Unsubscribe"])
 
     def test_the_transport_the_mailer_borrows_takes_what_it_passes(self) -> None:
         """``_sendmail`` is Synapse-internal: a rename or a changed keyword

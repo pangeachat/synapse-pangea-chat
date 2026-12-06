@@ -26,7 +26,7 @@ from synapse.api.errors import Codes
 from synapse_pangea_chat.blocked_join_gate.blocked_join_gate import (
     server_initiated_join,
 )
-from synapse_pangea_chat.joined_via import REMOVED_BY, module_write
+from synapse_pangea_chat.joined_via import module_write
 from synapse_pangea_chat.student_invitations.controls import Controls
 from synapse_pangea_chat.student_invitations.graduation import Graduation
 from synapse_pangea_chat.student_invitations.protected import (
@@ -77,6 +77,14 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
+def hs(main: Any) -> Any:
+    return SimpleNamespace(
+        get_datastores=lambda: SimpleNamespace(main=main),
+        get_storage_controllers=lambda: None,
+        get_clock=lambda: SimpleNamespace(time=lambda: 0.0),
+    )
+
+
 # --- 1. calls in a course room of two apply both ways ---
 
 
@@ -91,10 +99,8 @@ class _PairApi:
             get_local_current_membership_for_user_in_room=self._membership,
             get_event=AsyncMock(return_value=None),
         )
-        self._hs = SimpleNamespace(
-            get_datastores=lambda: SimpleNamespace(main=self.main),
-            get_storage_controllers=lambda: None,
-        )
+        self.server_name = "x"
+        self._hs = hs(self.main)
 
     async def _joined(self, room_id: str) -> List[str]:
         return list(self.members)
@@ -114,8 +120,8 @@ class _PairApi:
 
 
 class _PairStore:
-    async def managed_rows(self) -> List[Tuple[str, str]]:
-        return [(STUDENT, ROOM)]
+    def watch_managed(self, watcher: Any) -> None:
+        pass
 
     async def managing_courses(self, user_ids: Any) -> Dict[str, List[str]]:
         return {STUDENT: [ROOM]} if STUDENT in user_ids else {}
@@ -136,7 +142,7 @@ class _Owned:
 
 def pair_controls(members: Tuple[str, str]) -> Controls:
     with patch(CHAT_COURSES):
-        controls = Controls(_PairApi(members), _PairStore(), _PairAdmins(), None, ())
+        controls = Controls(_PairApi(members), _PairStore(), _PairAdmins(), ())
     controls._courses = cast(Any, _Owned())
     return controls
 
@@ -145,14 +151,23 @@ def send(sender: str, type: str = "m.call.invite") -> Any:
     return SimpleNamespace(sender=sender, room_id=CHAT, type=type, redacts=None)
 
 
-CALLS_OFF = (Codes.FORBIDDEN, {"org.pangea.control": "in_course.calls"})
+def calls_off(by: str) -> Any:
+    return (
+        Codes.FORBIDDEN,
+        {"org.pangea.control": "in_course.calls", "org.pangea.control_by": by},
+    )
 
 
 class TestCallsBothWaysInACourseRoomOfTwo(IsolatedAsyncioTestCase):
     async def test_a_classmates_call_to_the_student_is_refused(self) -> None:
         controls = pair_controls((STUDENT, OTHER))
-        self.assertEqual(await controls.check_event_for_spam(send(OTHER)), CALLS_OFF)
-        self.assertEqual(await controls.check_event_for_spam(send(STUDENT)), CALLS_OFF)
+        # The classmate is refused by the student's course: "them".
+        self.assertEqual(
+            await controls.check_event_for_spam(send(OTHER)), calls_off("them")
+        )
+        self.assertEqual(
+            await controls.check_event_for_spam(send(STUDENT)), calls_off("you")
+        )
         # Only calls: a message in the course room is the room's to allow.
         message = send(OTHER, "m.room.message")
         self.assertEqual(await controls.check_event_for_spam(message), "NOT_SPAM")
@@ -163,51 +178,10 @@ class TestCallsBothWaysInACourseRoomOfTwo(IsolatedAsyncioTestCase):
         self.assertEqual(await controls.check_event_for_spam(send(STUDENT)), "NOT_SPAM")
 
 
-# --- 2. restoring memberships: room by room, never rate limited ---
+# --- 2. an unrate-limited join goes through the member handler ---
 
 
-class _RestoreJoiner:
-    def __init__(self) -> None:
-        self.calls: List[Tuple[str, Dict[str, Any]]] = []
-
-    async def force_join(self, room_id: str, user_id: str, **kw: Any) -> Dict:
-        self.calls.append((room_id, kw))
-        if room_id == "!a:x":
-            raise RuntimeError("M_LIMIT_EXCEEDED")
-        return {"success": room_id != "!b:x"}
-
-
-class TestRestoreIsolatedPerRoom(IsolatedAsyncioTestCase):
-    async def test_one_rooms_failure_does_not_block_the_rest(self) -> None:
-        main = SimpleNamespace(
-            get_rooms_for_user=AsyncMock(return_value=set()),
-            get_rooms_for_local_user_where_membership_is=AsyncMock(
-                return_value=[
-                    SimpleNamespace(room_id=r, event_id=f"${r}")
-                    for r in ("!a:x", "!b:x", "!c:x")
-                ]
-            ),
-            get_event=AsyncMock(
-                return_value=SimpleNamespace(content={REMOVED_BY: "x"})
-            ),
-        )
-        api = SimpleNamespace(
-            _hs=SimpleNamespace(
-                get_datastores=lambda: SimpleNamespace(main=main),
-                get_storage_controllers=lambda: None,
-            )
-        )
-        joiner = _RestoreJoiner()
-        with patch(CHAT_COURSES):
-            controls = Controls(api, _PairStore(), _PairAdmins(), joiner, ())
-        controls._courses = cast(Any, _Owned())
-        with patch(CONTROLS_REPORT) as report:
-            await controls.reconcile(OTHER)  # not managed: every room restored
-        self.assertEqual([r for r, _ in joiner.calls], ["!a:x", "!b:x", "!c:x"])
-        # A restore is the module's own repair, not the student's request.
-        self.assertTrue(all(kw.get("ratelimit") is False for _, kw in joiner.calls))
-        self.assertEqual(report.call_count, 2)
-
+class TestUnrateLimitedJoin(IsolatedAsyncioTestCase):
     async def test_an_unrate_limited_join_goes_through_the_member_handler(
         self,
     ) -> None:
@@ -222,105 +196,6 @@ class TestRestoreIsolatedPerRoom(IsolatedAsyncioTestCase):
         self.assertEqual(kw["target"].to_string(), STUDENT)
         await server_initiated_join(api, ROOM, STUDENT, via=None)
         api.update_room_membership.assert_awaited_once()
-
-
-class _FlakyJoiner:
-    """Fails the first restore into ``!a:x``, then joins."""
-
-    def __init__(self) -> None:
-        self.failures = [RuntimeError("upstream timeout")]
-        self.joined: List[str] = []
-
-    async def force_join(self, room_id: str, user_id: str, **kw: Any) -> Dict:
-        if self.failures:
-            raise self.failures.pop()
-        self.joined.append(room_id)
-        return {"success": True}
-
-
-class TestFailedRestoreRetriedOnTheNextTick(IsolatedAsyncioTestCase):
-    async def test_the_next_refresh_retries_until_it_succeeds(self) -> None:
-        main = SimpleNamespace(
-            get_rooms_for_user=AsyncMock(return_value=set()),
-            get_rooms_for_local_user_where_membership_is=AsyncMock(
-                return_value=[SimpleNamespace(room_id="!a:x", event_id="$a")]
-            ),
-            get_event=AsyncMock(
-                return_value=SimpleNamespace(content={REMOVED_BY: "x"})
-            ),
-        )
-        jobs: List[Any] = []
-        api = SimpleNamespace(
-            _hs=SimpleNamespace(
-                get_datastores=lambda: SimpleNamespace(main=main),
-                get_storage_controllers=lambda: None,
-            ),
-            run_as_background_process=lambda _, f, *a: jobs.append(f(*a)),
-            get_room_state=AsyncMock(return_value={}),
-        )
-        joiner = _FlakyJoiner()
-        with patch(CHAT_COURSES):
-            controls = Controls(api, _PairStore(), _PairAdmins(), joiner, ())
-        controls._courses = cast(Any, _Owned())
-
-        async def tick() -> None:
-            await controls._refresh_or_report()
-            await asyncio.gather(*jobs)
-            jobs.clear()
-
-        with patch(CONTROLS_REPORT):
-            await controls.reconcile(OTHER)
-        self.assertEqual(joiner.joined, [])
-        await tick()
-        self.assertEqual(joiner.joined, ["!a:x"])
-        # A success clears it: the following tick reconciles no one.
-        await tick()
-        self.assertEqual(joiner.joined, ["!a:x"])
-
-    async def test_a_failed_read_of_the_controls_is_retried_too(self) -> None:
-        controls = pair_controls((STUDENT, OTHER))
-        api = cast(Any, controls._api)
-        jobs: List[Any] = []
-        api.run_as_background_process = lambda _, f, *a: jobs.append(f(*a))
-        reconcile = AsyncMock(side_effect=[RuntimeError("db"), None])
-        with patch.object(controls, "reconcile", reconcile):
-            with patch(CONTROLS_REPORT):
-                await controls._reconcile_all([STUDENT])
-            await controls._refresh_or_report()
-            await asyncio.gather(*jobs)
-        self.assertEqual(reconcile.await_count, 2)
-
-    async def test_a_failed_take_out_is_retried_too(self) -> None:
-        controls = pair_controls((STUDENT, OTHER))
-        api = cast(Any, controls._api)
-        api.main.get_rooms_for_user = AsyncMock(return_value={"!x:x"})
-        api.main.get_rooms_for_local_user_where_membership_is = AsyncMock(
-            return_value=[]
-        )
-        jobs: List[Any] = []
-        api.run_as_background_process = lambda _, f, *a: jobs.append(f(*a))
-        left: List[str] = []
-        failures = [RuntimeError("upstream timeout")]
-
-        async def leave(user: str, target: str, room_id: str, *_: Any) -> None:
-            if failures:
-                raise failures.pop()
-            left.append(room_id)
-
-        api.update_room_membership = leave
-        controls._courses = cast(
-            Any,
-            SimpleNamespace(
-                for_room=AsyncMock(return_value=("!another:x",)),
-                position_now=lambda: 0,
-            ),
-        )
-        with patch(CONTROLS_REPORT):
-            await controls.reconcile(STUDENT)
-        self.assertEqual(left, [])
-        await controls._refresh_or_report()
-        await asyncio.gather(*jobs)
-        self.assertEqual(left, ["!x:x"])
 
 
 # --- 3. a granted request needs the consent recorded with it ---
@@ -441,7 +316,7 @@ class _RouteBase(_Base):
             self.h.admins,
             self.h.accounts,
             self.h.claims.unmanaged,
-            True,
+            verified_educator,
             cast(Controls, self.controls),
             cast(Any, self.graduation),
         )
@@ -481,11 +356,10 @@ class TestSetupRepeatable(_RouteBase):
                 await self.p.set(
                     TEACHER, {"room_id": ROOM, "outside": {"other_courses": True}}
                 )
-        # Recorded and applied before the one step a retry repeats.
-        self.assertEqual(self.controls.reconciled, [[STUDENT]])
+        # Recorded before the one step a retry repeats.
         self.assertEqual(
             (await self.ledger())[-1][2:],
-            ("control_changed", "unknown", "outside.other_courses=on"),
+            ("control_changed", None, "outside.other_courses=on"),
         )
 
     async def test_a_later_change_asks_no_one_managed_since(self) -> None:
@@ -620,9 +494,7 @@ class TestGraduationRetryRepairs(_Base):
             is_mine=lambda _: True,
             run_as_background_process=lambda _, f, *a: jobs.append(f(*a)),
         )
-        graduation = Graduation(
-            api, self.h.admins, SimpleNamespace(reconcile=AsyncMock())
-        )
+        graduation = Graduation(api, self.h.admins, self.store)
         graduation._courses = cast(
             Any,
             SimpleNamespace(
@@ -635,7 +507,7 @@ class TestGraduationRetryRepairs(_Base):
             self.h.admins,
             self.h.accounts,
             self.h.claims.unmanaged,
-            True,
+            verified_educator,
             cast(Controls, FakeControls()),
             graduation,
         )
@@ -683,7 +555,7 @@ class TestUnshareKeepsALaterShare(_Base):
             get_room_state=room_state,
             update_room_membership=leave,
         )
-        graduation = Graduation(api, self.h.admins, None)
+        graduation = Graduation(api, self.h.admins, self.store)
         await graduation._unshare(CHAT, STUDENT, ROOM, 100)
         self.assertEqual(left, [old_admin])
 
@@ -737,11 +609,16 @@ class TestPowerLevelsSerialized(_Base):
             is_mine=lambda _: True,
         )
         self.h.main.get_room_max_stream_ordering = lambda: 0
-        graduation = Graduation(api, self.h.admins, None)
+        graduation = Graduation(api, self.h.admins, self.store)
         graduation._levels = cast(Any, AsyncioLocks())
-        first = asyncio.ensure_future(graduation._read_only(ROOM, STUDENT))
+        for user in (STUDENT, OTHER):
+            await self.store.start_managed(
+                ROOM, user, actor="system", via="code", joined_at_ms=1, now_ms=2
+            )
+        await self.store.graduate(ROOM, None, TEACHER, 3)
+        first = asyncio.ensure_future(graduation._read_only(ROOM, STUDENT, ROOM))
         await settle()
-        second = asyncio.ensure_future(graduation._read_only(ROOM, OTHER))
+        second = asyncio.ensure_future(graduation._read_only(ROOM, OTHER, ROOM))
         await settle()
         gate.set()
         await asyncio.gather(first, second)
@@ -773,3 +650,8 @@ class TestGraduationWriteIsConditional(_Base):
         assert record is not None
         self.assertEqual((record["status"], record["graduated_by"]), ("moved", None))
         self.assertNotIn("graduated", [row[2] for row in await self.ledger()])
+
+
+async def verified_educator(user_id: str) -> bool:
+    """Every caller is a verified educator (the check is tested on its own)."""
+    return True

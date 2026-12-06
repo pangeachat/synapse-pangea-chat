@@ -50,6 +50,23 @@ class ContactStanding:
 NOTHING_REFUSED = ContactStanding()
 
 
+async def confirmed_addresses(store: Any, user_id: str) -> List[str]:
+    """The email addresses Synapse has confirmed on the account."""
+    addresses = []
+    for threepid in await store.user_get_threepids(user_id):
+        medium = getattr(threepid, "medium", None)
+        address = getattr(threepid, "address", None)
+        validated_at = getattr(threepid, "validated_at", None)
+        if (
+            medium == EMAIL_MEDIUM
+            and isinstance(address, str)
+            and address.strip()
+            and validated_at
+        ):
+            addresses.append(address.strip())
+    return addresses
+
+
 class ContactRefusals:
     def __init__(self, api: ModuleApi, config: PangeaChatConfig):
         self._http = api.http_client
@@ -62,19 +79,7 @@ class ContactRefusals:
 
     async def confirmed_addresses(self, user_id: str) -> List[str]:
         """The email addresses Synapse has confirmed on the account."""
-        addresses = []
-        for threepid in await self._store.user_get_threepids(user_id):
-            medium = getattr(threepid, "medium", None)
-            address = getattr(threepid, "address", None)
-            validated_at = getattr(threepid, "validated_at", None)
-            if (
-                medium == EMAIL_MEDIUM
-                and isinstance(address, str)
-                and address.strip()
-                and validated_at
-            ):
-                addresses.append(address.strip())
-        return addresses
+        return await confirmed_addresses(self._store, user_id)
 
     async def standing(self, user_id: str, category: str) -> ContactStanding:
         addresses = await self.confirmed_addresses(user_id)

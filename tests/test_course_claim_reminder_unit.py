@@ -121,7 +121,6 @@ class TestV2RemindCallerRendered(unittest.IsolatedAsyncioTestCase):
         )
         invitations.delivery_address = AsyncMock(return_value="t@x.org")
         invitations.set_delivery_address = AsyncMock(return_value=True)
-        invitations.store_claimed_email = AsyncMock()
         resource = CourseInvitationAPI(
             api, PangeaChatConfig(), MagicMock(), invitations, MagicMock(), "reminder"
         )
@@ -248,44 +247,17 @@ class TestV2RemindCallerRendered(unittest.IsolatedAsyncioTestCase):
                 await r.remind(self._body(**extra))
             self.assertEqual(caught.exception.code, 400)
 
-    async def test_a_claimed_email_stores_its_destinations(self) -> None:
-        """The claimed email's links are destinations, signed at the claim; a
-        dashboard destination may leave its course for the claim to fill."""
-        from synapse.api.errors import SynapseError
-
+    async def test_a_claimed_email_from_an_older_caller_is_ignored(self) -> None:
+        """The email at the claim is read from the CMS then; what a caller sends
+        for it is neither checked nor kept, so an older caller still reminds."""
         r = self._resource()
-        claimed = {
-            "subject": "Spanish 1 is ready",
-            "html": '<a href="{{cta_url}}">Open</a> <a href="{{cta2_url}}">Help</a>',
-            "text": "Open: {{cta_url}} Help: {{cta2_url}}",
-            "destination": {"kind": "dashboard"},
-            "secondary_destination": {
-                "kind": "external",
-                "url": "https://calendar.app.google/abc",
-            },
-        }
-        await r.remind(self._body(claimed_email=claimed))
-        stored = r.invitations.store_claimed_email.await_args.args[1]
-        self.assertEqual(stored["destination"], {"kind": "dashboard"})
-        self.assertEqual(
-            stored["secondary_destination"],
-            {"kind": "external", "url": "https://calendar.app.google/abc"},
-        )
-        for broken in (
-            {
-                **claimed,
-                "secondary_destination": None,
-            },  # {{cta2_url}} with no destination
-            {**claimed, "destination": None, "secondary_destination": None},
-            {
-                **claimed,
-                "destination": {"kind": "external", "url": "https://evil.example/"},
-            },
-            {**claimed, "destination": {"kind": "course", "course_room_id": "nope"}},
+        for claimed in (
+            {"subject": "s", "html": "{{class_url}}", "text": "{{class_url}}"},
+            "not an object",
         ):
-            with self.assertRaises(SynapseError) as caught:
-                await r.remind(self._body(claimed_email=broken))
-            self.assertEqual(caught.exception.code, 400)
+            await r.remind(self._body(claimed_email=claimed))
+        self.assertEqual(r.send.await_count, 2)
+        r.invitations.store_claimed_email.assert_not_called()
 
 
 class TestV2PrepareWithoutEmail(unittest.IsolatedAsyncioTestCase):
@@ -326,66 +298,6 @@ class TestV2PrepareWithoutEmail(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(SynapseError):
             await r.prepare("@op:x", {**body, "send_email": "no"})
-
-
-class TestClaimedEmailSlots(unittest.TestCase):
-    def test_the_claimed_email_carries_the_class_link_and_nothing_else_to_fill(
-        self,
-    ) -> None:
-        from synapse_pangea_chat.email_invite.course_claim_emails import (
-            fill_class_slots,
-            validate_claimed,
-        )
-
-        def problem(html: str, text: str) -> str:
-            return validate_claimed(html, text) or ""
-
-        self.assertIsNone(
-            validate_claimed('<a href="{{class_url}}">Join</a>', "Join: {{class_url}}")
-        )
-        self.assertIn("{{class_url}}", problem("<p>no link</p>", "{{class_url}}"))
-        self.assertIn(
-            "{{cta_url}}",
-            problem("{{class_url}} {{cta_url}}", "{{class_url}}"),
-        )
-        self.assertIn(
-            "{{unsubscribe_url}}",
-            problem("{{class_url}}", "{{class_url}} {{unsubscribe_url}}"),
-        )
-        html, text = fill_class_slots(
-            '<a href="{{class_url}}">{{class_code}}</a>{{receiving_reason}}',
-            "{{class_url}} {{postal_address}}",
-            class_url="https://app.example/a&b",
-            class_code="c1",
-            receiving_reason="<r>",
-            postal_address="1 St",
-        )
-        self.assertEqual(html, '<a href="https://app.example/a&amp;b">c1</a>&lt;r&gt;')
-        self.assertEqual(text, "https://app.example/a&b 1 St")
-        # The QR code is an image source in the HTML; plain text cannot show it.
-        self.assertIsNone(
-            validate_claimed(
-                '<a href="{{class_url}}">Join</a><img src="{{class_qr}}">',
-                "Join: {{class_url}}",
-            )
-        )
-        self.assertIn(
-            "{{class_qr}}",
-            problem("{{class_url}}", "{{class_url}} {{class_qr}}"),
-        )
-        html, text = fill_class_slots(
-            '<img src="{{class_qr}}"><a href="{{class_url}}">x</a>',
-            "{{class_url}}",
-            class_url="https://app.example/c1",
-            class_code="c1",
-            receiving_reason="",
-            postal_address="",
-            class_qr_src="cid:class-qr.1@host",
-        )
-        self.assertEqual(
-            html,
-            '<img src="cid:class-qr.1@host"><a href="https://app.example/c1">x</a>',
-        )
 
 
 if __name__ == "__main__":

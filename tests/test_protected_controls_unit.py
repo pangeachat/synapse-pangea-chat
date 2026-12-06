@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 from unittest.mock import patch
 
 from synapse.api.errors import Codes
@@ -64,17 +64,35 @@ class InRoomTest(unittest.TestCase):
             in_room([on, course(B)], CHAT, (OTHER,)), "outside.other_courses"
         )
 
-    def test_another_managing_course_is_another_course_to_each(self) -> None:
-        # Managed by A and B: B's rooms are outside A, so A must allow them.
+    def test_a_sibling_managing_course_is_never_another_course(self) -> None:
+        # Managed by A and B: a room only B owns is B's own, so A's outside
+        # control never takes the student out of it; B's own in-course
+        # control still applies to B's chats.
+        self.assertIsNone(in_room([course(A), course(B)], CHAT, (B,)))
+        self.assertIsNone(in_room([course(A), course(B)], B, (B,)))
+        b_closed = course(B, in_course={OTHER_COURSES: False})
         self.assertEqual(
-            in_room([course(A), course(B)], CHAT, (B,)), "outside.other_courses"
+            in_room([course(A), b_closed], CHAT, (B,)), "in_course.other_courses"
         )
+
+    def test_a_room_shared_with_an_outside_course_is_still_another_course(self):
+        # Owned by managing course A and an outside course: B's outside
+        # control still applies (a shared room is not wholly the student's).
         self.assertEqual(
-            in_room([course(A), course(B)], B, (B,)), "outside.other_courses"
+            in_room([course(A), course(B)], CHAT, (A, OTHER)),
+            "outside.other_courses",
         )
-        a_on = course(A, outside={OTHER_COURSES: True})
-        self.assertIsNone(in_room([a_on, course(B)], B, (B,)))
-        self.assertIsNone(in_room([a_on, course(B)], CHAT, (B,)))
+        b_on = course(B, outside={OTHER_COURSES: True})
+        self.assertIsNone(in_room([course(A), b_on], CHAT, (A, OTHER)))
+
+    def test_an_asking_course_is_another_course_until_accepted(self) -> None:
+        # A course only asking the student is another course to managing
+        # course A, alone or sharing a room with any other course.
+        self.assertEqual(in_room([course(A)], CHAT, (B,)), "outside.other_courses")
+        self.assertEqual(in_room([course(A)], B, (B,)), "outside.other_courses")
+        self.assertEqual(
+            in_room([course(A)], CHAT, (B, OTHER)), "outside.other_courses"
+        )
 
     def test_controls_skip_a_course_the_student_is_admin_of(self) -> None:
         self.assertIsNone(in_room([course(A, admin=True)], CHAT, (OTHER,)))
@@ -117,9 +135,28 @@ class CallsTest(unittest.TestCase):
             "com.famedly.call.member",
             "org.matrix.msc3401.call.member",
             "org.matrix.msc3401.call",
+            # MatrixRTC: the ring the app sends, its decline, and their
+            # stable and earlier names.
+            "org.matrix.msc4075.rtc.notification",
+            "org.matrix.msc4075.call.notify",
+            "m.rtc.notification",
+            "m.call.notify",
+            "org.matrix.msc4310.rtc.decline",
+            "m.rtc.decline",
+            "org.matrix.msc4143.rtc.member",
+            "m.rtc.member",
+            "io.element.call.encryption_keys",
         ):
             self.assertTrue(is_call(kind), kind)
-        for kind in ("m.room.message", "m.reaction", "m.callout", "pangea.call"):
+        # ``pangea.call`` is the record of a call that ended, not a call.
+        for kind in (
+            "m.room.message",
+            "m.reaction",
+            "m.callout",
+            "pangea.call",
+            "m.rtcx",
+            "org.matrix.msc4143.rtc_foci",
+        ):
             self.assertFalse(is_call(kind), kind)
 
 
@@ -169,9 +206,11 @@ class _Api:
         self._contents = contents
         self.main = _Main()
         self.state_reads = 0
+        self.server_name = "hs"
         self._hs = SimpleNamespace(
             get_datastores=lambda: SimpleNamespace(main=self.main),
             get_storage_controllers=lambda: None,
+            get_clock=lambda: SimpleNamespace(time=lambda: 0.0),
         )
 
     async def get_room_state(self, room_id: str, keys: Any) -> Dict[Any, Any]:
@@ -181,21 +220,21 @@ class _Api:
 
 
 class _Store:
+    # Every (user, course) with a managed record: only A and B are Protected.
+    ROWS: Dict[str, List[str]] = {"@s:hs": [A, B, OTHER], "@seat:hs": [OTHER]}
+
     def __init__(self) -> None:
         self.calls: List[str] = []
         self.broken = False
 
-    async def managed_rows(self) -> List[Tuple[str, str]]:
-        self.calls.append("managed_rows")
-        if self.broken:
-            raise RuntimeError("down")
-        return [("@s:hs", A), ("@s:hs", B), ("@s:hs", OTHER), ("@seat:hs", OTHER)]
+    def watch_managed(self, watcher: Any) -> None:
+        pass
 
     async def managing_courses(self, user_ids: Any) -> Dict[str, List[str]]:
         self.calls.append("managing_courses")
         if self.broken:
             raise RuntimeError("down")
-        return {"@s:hs": [A, B, OTHER]} if "@s:hs" in user_ids else {}
+        return {u: self.ROWS[u] for u in user_ids if u in self.ROWS}
 
 
 class _Admins:
@@ -209,7 +248,7 @@ class ManagingTest(unittest.IsolatedAsyncioTestCase):
         # course's record makes its controls apply.
         api = _Api({A: {"protected": True}, B: {"protected": True}, OTHER: {}})
         with patch(CHAT_COURSES):
-            controls = Controls(api, _Store(), _Admins(), None, ())
+            controls = Controls(api, _Store(), _Admins(), ())
         managing = await controls.managing(["@s:hs"])
         self.assertEqual(
             [(c.room_id, c.is_admin) for c in managing["@s:hs"]],
@@ -222,6 +261,12 @@ REPORT = "synapse_pangea_chat.student_invitations.controls.report_failure"
 U, V, W = "@u:hs", "@v:hs", "@w:hs"
 
 
+UNAVAILABLE_ANSWER = (
+    Codes.FORBIDDEN,
+    {"org.pangea.control": "unavailable", "org.pangea.control_by": "you"},
+)
+
+
 class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
     """An unmanaged user costs no read of the module's and is never failed by
     it; a managed one is refused when their controls cannot be read."""
@@ -230,7 +275,7 @@ class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
         self.api = _Api({A: {"protected": True}, B: {"protected": True}})
         self.store = _Store()
         with patch(CHAT_COURSES):
-            self.controls = Controls(self.api, self.store, _Admins(), None, ())
+            self.controls = Controls(self.api, self.store, _Admins(), ())
 
     async def actions(self, user: str, other: str) -> List[Any]:
         send = SimpleNamespace(
@@ -245,8 +290,8 @@ class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
         ]
 
     async def test_unmanaged_actions_read_nothing_once_loaded(self) -> None:
-        await self.controls.refresh()
-        self.assertEqual(await self.controls.known(), frozenset({"@s:hs"}))
+        for user, managed in (("@s:hs", True), ("@seat:hs", False), (U, False)):
+            self.assertEqual(await self.controls.is_managed(user), managed)
         self.store.calls.clear()
         self.api.state_reads = 0
         # A seat claimant of a non-Protected course is not managed; a group
@@ -260,34 +305,62 @@ class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
         with patch(REPORT) as report:
             self.assertEqual(await self.actions(U, V), ["NOT_SPAM"] * 5)
         self.assertTrue(report.called)
-        self.store.calls.clear()
-        self.controls._managed = None
         with patch(REPORT):
             status = await self.controls.status(U)
         self.assertEqual(status["courses"], [])
-        # The failed first read is not retried by each request.
-        self.assertEqual(self.store.calls, ["managed_rows"])
+
+    async def test_a_failed_read_is_not_kept(self) -> None:
+        # With no timer to correct it, a kept failure would leave a managed
+        # student unenforced until their next write. While the read fails, a
+        # party not yet known to be managed is allowed (reported), and every
+        # request reads again rather than reusing the failure.
+        self.store.broken = True
+        with patch(REPORT) as report:
+            self.assertEqual(await self.actions("@s:hs", U), ["NOT_SPAM"] * 5)
+            self.assertEqual(report.call_count, 5)
+        self.assertGreaterEqual(self.store.calls.count("managing_courses"), 5)
+        self.store.calls.clear()
+        with patch(REPORT):
+            await self.controls.status("@s:hs")
+        self.assertEqual(self.store.calls, ["managing_courses"])
+        # The store back: the very next request knows the student and
+        # enforces; their controls failing to read now refuses.
+        self.store.broken = False
+        self.assertTrue(await self.controls.is_managed("@s:hs"))
+        self.store.broken = True
+        with patch(REPORT):
+            self.assertEqual(await self.actions("@s:hs", U), [UNAVAILABLE_ANSWER] * 5)
 
     async def test_a_managed_party_is_refused_when_the_store_fails(self) -> None:
-        await self.controls.refresh()
+        self.assertTrue(await self.controls.is_managed("@s:hs"))
         self.store.broken = True
         with patch(REPORT):
             answers = await self.actions("@s:hs", U)
-        self.assertEqual(
-            answers, [(Codes.FORBIDDEN, {"org.pangea.control": "unavailable"})] * 5
-        )
+        self.assertEqual(answers, [UNAVAILABLE_ANSWER] * 5)
         # Both ways: someone unmanaged inviting the managed student.
         with patch(REPORT):
             self.assertEqual(
                 await self.controls.user_may_invite(U, "@s:hs", "!r:hs"),
-                (Codes.FORBIDDEN, {"org.pangea.control": "unavailable"}),
+                UNAVAILABLE_ANSWER,
             )
 
-    async def test_the_modules_own_writes_add_to_the_set(self) -> None:
-        await self.controls.refresh()
-        with patch.object(self.api, "run_as_background_process", create=True):
-            self.controls.reconcile_later([W])
-        self.assertIn(W, await self.controls.known())
+    async def test_the_modules_own_writes_drop_the_users_they_change(self) -> None:
+        # The store's write calls the watcher in its transaction (the real
+        # store's every write path: test_protected_managed_cache_unit).
+        self.assertFalse(await self.controls.is_managed(W))
+        self.store.ROWS = {**_Store.ROWS, W: [A]}
+        self.assertFalse(await self.controls.is_managed(W))
+        streamed: List[Any] = []
+        self.api.main._send_invalidation_to_replication = (
+            lambda txn, name, keys: streamed.append((name, keys))
+        )
+        txn = SimpleNamespace(call_after=lambda f, *a: f(*a))
+        self.controls._managed_changed(txn, [W, W])
+        self.assertEqual(
+            streamed,
+            [("synapse_pangea_chat.student_invitations.controls.managed_lookup", (W,))],
+        )
+        self.assertTrue(await self.controls.is_managed(W))
 
     async def test_protected_courses_for_the_safety_page(self) -> None:
         # Only the Protected courses managing the sender, the one they are

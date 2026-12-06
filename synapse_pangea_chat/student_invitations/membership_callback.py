@@ -17,9 +17,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Mapping, Tuple
 
-from synapse_pangea_chat.joined_via import REMOVED_BY
 from synapse_pangea_chat.student_invitations.claim import StudentClaims, now_ms
-from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.report import log_id, report_failure
 from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
 
 logger = logging.getLogger(
@@ -45,9 +44,6 @@ class MembershipRelease:
             return
         if event.content.get("membership") not in RELEASING_MEMBERSHIPS:
             return
-        if REMOVED_BY in event.content:
-            # Taken out by a Protected course's control: put back the same way.
-            return
         try:
             released = await self._store.release_on_leave(
                 event.room_id, event.state_key, now_ms()
@@ -62,6 +58,6 @@ class MembershipRelease:
         if released is not None:
             logger.info(
                 "Student invitation %s left: its claimant is no longer in %s",
-                released,
+                log_id(released),
                 event.room_id,
             )

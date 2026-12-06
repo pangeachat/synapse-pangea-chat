@@ -810,10 +810,9 @@ class PangeaChat:
         if config.moderation_tier1_enabled or config.moderation_tier2_enabled:
             self.chat_moderation = ChatModeration(api, config)
             # A managed student's flags also reach their Protected courses.
-            if config.protected_courses_enabled:
-                self.chat_moderation.route_to_managing_courses(
-                    self.student_invitations.controls.protected_courses
-                )
+            self.chat_moderation.route_to_managing_courses(
+                self.student_invitations.controls.protected_courses
+            )
 
         # --- Limit User Directory ---
         if config.limit_user_directory_public_attribute_search_path is not None:
@@ -1434,10 +1433,6 @@ class PangeaChat:
         if not isinstance(blocked_join_gate_enabled, bool):
             raise ValueError('Config "blocked_join_gate_enabled" must be a boolean')
 
-        protected_courses_enabled = config.get("protected_courses_enabled", False)
-        if not isinstance(protected_courses_enabled, bool):
-            raise ValueError('Config "protected_courses_enabled" must be a boolean')
-
         always_reachable = config.get("protected_courses_always_reachable", [])
         if not isinstance(always_reachable, list) or not all(
             isinstance(u, str) and u.startswith("@") and ":" in u
@@ -1855,7 +1850,6 @@ class PangeaChat:
             delayed_push_max_delay_ms=delayed_push_max_delay_ms,
             delayed_push_require_synapse_version=delayed_push_require_synapse_version,
             blocked_join_gate_enabled=blocked_join_gate_enabled,
-            protected_courses_enabled=protected_courses_enabled,
             protected_courses_always_reachable=always_reachable,
             course_default_chats_enabled=course_default_chats_enabled,
             course_session_admins_enabled=course_session_admins_enabled,

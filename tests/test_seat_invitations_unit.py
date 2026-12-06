@@ -107,9 +107,18 @@ class FakeJoiner:
         self.main = main
         self.joins: List[Tuple[str, str]] = []
         self.refuse: Set[str] = set()
+        # user -> the Protected course control refusing their join.
+        self.controls: Dict[str, str] = {}
 
     async def force_join(self, room_id: str, user_id: str) -> Dict[str, Any]:
         self.joins.append((room_id, user_id))
+        if user_id in self.controls:
+            return {
+                "user_id": user_id,
+                "success": False,
+                "action": "failed",
+                "org.pangea.control": self.controls[user_id],
+            }
         if user_id in self.refuse:
             return {"user_id": user_id, "success": False, "action": "failed"}
         self.main.membership[(room_id, user_id)] = "join"
@@ -567,6 +576,24 @@ class TestClaimRules(_Base):
         self.assertIn("ClaimJoinFailed", str(sentry.mock_calls))
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
         self.assertIsNone(await self.h.store.managed_record(STUDENT, ROOM))
+
+    async def test_a_protected_course_refusing_the_join_answers_403_naming_it(self):
+        # The student's own Protected course has joining other courses off:
+        # the claim answers the refusal as the controls do, not a fault.
+        (inv,) = await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        self.h.joiner.controls[STUDENT] = "outside.other_courses"
+        with patch.object(report, "sentry_sdk") as sentry:
+            status, body = await guarded(
+                "open", lambda: self.h.open(STUDENT, inv["invitation_id"])
+            )
+        self.assertEqual(status, 403)
+        self.assertEqual(body["errcode"], "M_FORBIDDEN")
+        self.assertEqual(body["org.pangea.control"], "outside.other_courses")
+        # The student opened their own link: their own course refused.
+        self.assertEqual(body["org.pangea.control_by"], "you")
+        sentry.capture_exception.assert_not_called()
+        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
 
 
 class TestOpen(_Base):
@@ -1269,14 +1296,23 @@ class TestAddAndSend(_Base):
         self.assertEqual((await self.h.row(a["invitation_id"]))["send_count"], 0)
         # A transport failure stops the batch.
         self.h.mailer.fail_with = ConnectionRefusedError("smtp down")
-        status, body = await self.h.handlers.send(
-            TEACHER, {"room_id": ROOM, "items": items}
-        )
+        with self.assertLogs(
+            "synapse.module.synapse_pangea_chat.student_invitations", "WARNING"
+        ) as logs:
+            status, body = await self.h.handlers.send(
+                TEACHER, {"room_id": ROOM, "items": items}
+            )
+            report.report_failure("send", ValueError(), invitation=a["invitation_id"])
         self.assertEqual(
             [(r["invitation_id"], r["outcome"], r["reason"]) for r in body["results"]],
             [(a["invitation_id"], "failed", "mail_error")],
         )
         self.assertEqual(body["stopped_reason"], "mail_error")
+        # The full id reads the address through the public hint.
+        self.assertEqual(len(logs.output), 2)
+        for line in logs.output:
+            self.assertIn(a["invitation_id"][:8], line)
+            self.assertNotIn(a["invitation_id"], line)
         self.assertEqual((await self.h.row(b["invitation_id"]))["send_count"], 0)
 
     async def test_send_validates_items(self):
@@ -1401,7 +1437,7 @@ class TestInviteMember(_Base):
 
 
 class TestHint(_Base):
-    async def test_hint_lookup_returns_only_course_name_and_masked_email_hint_for_a_live_invitation_nothing_for_revoked_or_joined(
+    async def test_hint_lookup_returns_only_course_name_and_invited_email_for_a_live_invitation_nothing_for_revoked_or_joined(
         self,
     ):
         live, revoked, joined, left = await self.h.add(
@@ -1427,6 +1463,7 @@ class TestHint(_Base):
                 200,
                 {
                     "course_name": "Spanish 101",
+                    "invited_email": "student@school.example",
                     "masked_email_hint": "s***@school.example",
                 },
             ),

@@ -70,6 +70,7 @@ class TestActivitySessionPreviewsE2E(BaseSynapseE2ETest):
         await self._test_pending_invites(
             member_id, member_token, outsider_token, space_id
         )
+        await self._test_live_only(member_id, member_token, outsider_id)
 
     # --- scenario helpers -------------------------------------------------
 
@@ -218,6 +219,55 @@ class TestActivitySessionPreviewsE2E(BaseSynapseE2ETest):
         rooms = self._get_previews(member_token, rooms=space_id, activity="act-invite")
         self.assertEqual(rooms[session]["invited"], [])
 
+    async def _test_live_only(
+        self, member_id: str, member_token: str, outsider_id: str
+    ) -> None:
+        """?live=true keeps only sessions someone seated is still in and has
+        not finished; without it every session comes back. ?active_since
+        drops sessions whose seats changed before then and lists
+        followed_rooms."""
+        space = await self._create_space(member_token)
+        live = await self._create_session_room(
+            member_token, "act-live", roles={"r1": {"user_id": member_id}}
+        )
+        finished = await self._create_session_room(
+            member_token,
+            "act-live",
+            roles={"r1": {"user_id": member_id, "finished_at": "2026-12-01T00:00:00Z"}},
+        )
+        # The seat holder is not in the room: abandoned.
+        abandoned = await self._create_session_room(
+            member_token, "act-live", roles={"r1": {"user_id": outsider_id}}
+        )
+        no_seats = await self._create_session_room(member_token, "act-live")
+        for child in (live, finished, abandoned, no_seats):
+            self._add_child(member_token, space, child)
+
+        everything = self._get_previews(member_token, rooms=space)
+        self.assertEqual(set(everything), {live, finished, abandoned, no_seats})
+
+        body = self._get_body(member_token, rooms=space, live="true")
+        self.assertEqual(set(body["rooms"]), {live})
+        self.assertNotIn("followed_rooms", body)
+
+        body = self._get_body(member_token, rooms=space, live="true", active_since="0")
+        self.assertEqual(set(body["rooms"]), {live})
+        self.assertEqual(set(body["followed_rooms"]), {live, finished, abandoned})
+
+        far_future = str(2**53)
+        body = self._get_body(
+            member_token, rooms=space, live="true", active_since=far_future
+        )
+        self.assertEqual(body, {"rooms": {}, "followed_rooms": []})
+
+        response = requests.get(
+            self.previews_url,
+            headers={"Authorization": f"Bearer {member_token}"},
+            params={"rooms": space, "live": "true", "active_since": "soon"},
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 400)
+
     # --- request helpers --------------------------------------------------
 
     def _get_previews(
@@ -234,6 +284,16 @@ class TestActivitySessionPreviewsE2E(BaseSynapseE2ETest):
         )
         self.assertEqual(response.status_code, 200)
         return response.json()["rooms"]
+
+    def _get_body(self, token: str, **params: str) -> Dict[str, Any]:
+        response = requests.get(
+            self.previews_url,
+            headers={"Authorization": f"Bearer {token}"},
+            params=params,
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.json()
 
     async def _create_space(self, token: str) -> str:
         response = requests.post(

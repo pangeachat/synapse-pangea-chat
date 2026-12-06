@@ -15,7 +15,6 @@ from twisted.web.resource import Resource
 from synapse_pangea_chat.email_invite.build_join_url import build_join_url
 from synapse_pangea_chat.email_invite.course_claim_emails import (
     unsubscribe_url_problem,
-    validate_claimed,
     validate_rendered,
 )
 from synapse_pangea_chat.email_invite.course_invitations import invitation_kind
@@ -32,7 +31,6 @@ from synapse_pangea_chat.notice_delivery.contact_refusal import (
     ContactRefusals,
     ContactRefusalUnavailable,
 )
-from synapse_pangea_chat.notice_delivery.request import Destination
 from synapse_pangea_chat.room_code.code_lookup import new_unique_code
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 from synapse_pangea_chat.set_course_plan.set_course_plan import parse_request
@@ -375,7 +373,6 @@ class CourseInvitationAPI(Resource):
                 raise SynapseError(400, problem)
             rendered["unsubscribe_url"] = body["unsubscribe_url"]
         send_to = _email_field(body, "send_to")
-        claimed = self._claimed_email(body, self.config.notice_external_link_hosts)
         invitation = await self.invitations.get(ident)
         if not invitation:
             raise SynapseError(404, "Invitation not found")
@@ -388,71 +385,11 @@ class CourseInvitationAPI(Resource):
             ident, send_to
         ):
             raise SynapseError(409, "The invitation is no longer prepared")
-        if claimed is not None:
-            # Stored before the send, so the share kit at claim is the caller's whatever this
-            # delivery's outcome.
-            await self.invitations.store_claimed_email(
-                ident, claimed, self.api._hs.get_clock().time_msec()
-            )
+        # ``claimed_email`` is accepted from older callers and ignored: the email at the
+        # claim is the CMS's published copy, read then (claim_email_copy.py).
         address = send_to or await self.invitations.delivery_address(ident)
         await self.send(ident, await self.code(), address, rendered=rendered)
         return await self.invitations.status(ident)
-
-    @staticmethod
-    def _claimed_email(body, external_link_hosts):
-        """The caller-rendered email to send at the claim, validated, or None."""
-        given = body.get("claimed_email")
-        if given is None:
-            return None
-        if not isinstance(given, dict):
-            raise SynapseError(400, "claimed_email must be an object")
-        email = {
-            "subject": _text_field(given, "subject", 200),
-            "html": _text_field(given, "html", 384_000),
-            "text": _text_field(given, "text", 128_000),
-        }
-        if not all(email.values()):
-            raise SynapseError(400, "claimed_email needs subject, html and text")
-        for field in ("destination", "secondary_destination"):
-            if given.get(field) is None:
-                email[field] = None
-                continue
-            try:
-                # Stored before the course exists: a course or dashboard destination may
-                # leave its course out for the claim to fill.
-                email[field] = Destination.parse(
-                    given[field],
-                    external_link_hosts,
-                    name=f"claimed_email.{field}",
-                    claimed_course=True,
-                ).as_request()
-            except ValueError as error:
-                raise SynapseError(400, str(error)) from error
-        if email["secondary_destination"] is not None and email["destination"] is None:
-            raise SynapseError(
-                400, "claimed_email.secondary_destination needs a destination"
-            )
-        problem = validate_claimed(
-            email["html"],
-            email["text"],
-            destination=email["destination"] is not None,
-            secondary=email["secondary_destination"] is not None,
-        )
-        if problem:
-            raise SynapseError(400, "claimed_email: " + problem)
-        reason = given.get("receiving_reason", "")
-        if not isinstance(reason, str) or len(reason) > 2000:
-            raise SynapseError(400, "Invalid claimed_email.receiving_reason")
-        email["receiving_reason"] = reason.strip()
-        email["unsubscribe_url"] = None
-        if given.get("unsubscribe_url") is not None:
-            problem = unsubscribe_url_problem(
-                given["unsubscribe_url"], email["html"], email["text"]
-            )
-            if problem:
-                raise SynapseError(400, "claimed_email: " + problem)
-            email["unsubscribe_url"] = given["unsubscribe_url"]
-        return email
 
     async def send(self, ident, code, email, spec=None, rendered=None):
         clock = self.api._hs.get_clock()

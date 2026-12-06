@@ -16,6 +16,7 @@ from synapse.module_api import ModuleApi
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.config import PangeaChatConfig
+from synapse_pangea_chat.protected_refusal import CONTROL_BY_FIELD, CONTROL_FIELD, YOU
 from synapse_pangea_chat.public_courses.get_public_courses import (
     InvalidCatalogParamError,
     central_course_admins,
@@ -28,7 +29,6 @@ from synapse_pangea_chat.public_courses.is_rate_limited import (
 from synapse_pangea_chat.public_courses.types import CourseFilters
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.public_courses")
-CONTROL_FIELD = "org.pangea.control"
 
 
 async def _none(_: str) -> Optional[str]:
@@ -71,6 +71,8 @@ class PublicCourses(Resource):
                         "error": "Browsing courses is off for this account",
                         "errcode": "M_FORBIDDEN",
                         CONTROL_FIELD: control,
+                        # Browsing is refused only by the caller's own course.
+                        CONTROL_BY_FIELD: YOU,
                     },
                     send_cors=True,
                 )

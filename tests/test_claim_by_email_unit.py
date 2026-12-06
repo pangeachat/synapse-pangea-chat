@@ -104,7 +104,6 @@ class TestClaimByEmail(unittest.IsolatedAsyncioTestCase):
                 "synapse_pangea_chat.email_invite.provision_course.new_unique_code",
                 side_effect=_free_code,
             ),
-            patch("synapse.logging.context.run_in_background"),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

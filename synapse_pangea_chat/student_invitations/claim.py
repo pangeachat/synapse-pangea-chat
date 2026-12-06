@@ -27,9 +27,16 @@ import logging
 import time
 from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 
+from synapse_pangea_chat.protected_refusal import (
+    CONTROL_BY_FIELD,
+    CONTROL_FIELD,
+    THEM,
+    YOU,
+    acting_for,
+)
 from synapse_pangea_chat.student_invitations.accounts import Accounts
 from synapse_pangea_chat.student_invitations.events import SYSTEM
-from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.report import log_id, report_failure
 from synapse_pangea_chat.student_invitations.store import (
     CLAIMED,
     DECISION_GRANTED,
@@ -67,7 +74,16 @@ class CourseAdmins(Protocol):
 
 
 class ClaimJoinFailed(Exception):
-    """The account could not be joined to the course (banned, no inviter)."""
+    """The account could not be joined to the course (banned, no inviter),
+    or a Protected course managing it refused the join: ``control`` names
+    the refusing control then (protected_refusal)."""
+
+    def __init__(
+        self, action: str, control: Optional[str] = None, by: str = THEM
+    ) -> None:
+        super().__init__(action)
+        self.control = control
+        self.by = by
 
 
 def now_ms() -> int:
@@ -86,9 +102,9 @@ class StudentClaims:
         self._accounts = accounts
         self._joiner = joiner
         self._admins = admins
-        # Runs after a claim of a Protected course, with the claimant: its
-        # controls apply to the rooms they are already in.
-        self.claimed: Callable[[str], None] = lambda _: None
+        # Runs after a claim of a Protected course, with the course and the
+        # claimant: a graduate managed again gets back what graduation took.
+        self.regained: Callable[[str, str], None] = lambda _room, _user: None
 
     async def claim(
         self,
@@ -149,9 +165,16 @@ class StudentClaims:
             and request["consented_ms"] is None
             and await self.needs_consent(row, user_id)
         )
-        joined = await self._joiner.force_join(room_id, user_id)
+        # Judged for the claim's requester: the actor, or the student
+        # themself when no one else acts (opening the link).
+        with acting_for(user_id if actor == SYSTEM else actor):
+            joined = await self._joiner.force_join(room_id, user_id)
         if not joined.get("success"):
-            raise ClaimJoinFailed(joined.get("action", "failed"))
+            raise ClaimJoinFailed(
+                joined.get("action", "failed"),
+                control=joined.get(CONTROL_FIELD),
+                by=joined.get(CONTROL_BY_FIELD, YOU),
+            )
 
         # A course admin claiming an invitation in their own course is
         # joined but never managed by it (owner amendment 2026-10-09), and a
@@ -169,11 +192,11 @@ class StudentClaims:
             ask=ask,
         )
         if outcome == CLAIMED and claimed is not None:
-            logger.info("Claimed student invitation %s", invitation_id)
+            logger.info("Claimed student invitation %s", log_id(invitation_id))
             await self._release_if_gone(room_id, user_id)
             await self._recheck_managed(claimed)
             if not is_admin and await self._admins.is_protected(room_id):
-                self.claimed(user_id)
+                self.regained(room_id, user_id)
         return outcome, claimed if claimed is not None else row
 
     async def needs_consent(self, row: Dict[str, Any], user_id: str) -> bool:
@@ -216,7 +239,7 @@ class StudentClaims:
             if released is not None:
                 logger.info(
                     "Released student invitation %s: its claimant left during the claim",
-                    released,
+                    log_id(released),
                 )
 
     async def apply_managed_rule(self, row: Dict[str, Any]) -> None:
@@ -237,7 +260,7 @@ class StudentClaims:
                 "Managed record %s in %s (invitation %s)",
                 result,
                 room_id,
-                row["id"],
+                log_id(row["id"]),
             )
 
     async def apply_managed_rule_in_room(self, room_id: str) -> None:
@@ -301,6 +324,6 @@ class StudentClaims:
             if outcome != CLAIMED:
                 logger.info(
                     "Student invitation %s not claimed at sign-in: %s",
-                    row["id"],
+                    log_id(row["id"]),
                     outcome,
                 )

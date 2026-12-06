@@ -38,7 +38,7 @@ Emails never leave this file in a log line or an exception message.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from synapse.storage.engines import PostgresEngine
 
@@ -60,17 +60,22 @@ from synapse_pangea_chat.student_invitations.events import (
     record_event,
 )
 from synapse_pangea_chat.student_invitations.managed_events import (
+    CONTROL_CHANGED,
     GRADUATION,
     MANAGED_EVENT_SCHEMA,
     MANAGEMENT_ASKED,
     MANAGEMENT_DECLINED,
     MANAGEMENT_STARTED,
     MOVED,
+    REMOVED,
     VIA_CANVAS,
     VIA_EMAIL,
     VIA_GRANT,
     VIA_UNKNOWN,
     record_managed_event,
+)
+from synapse_pangea_chat.student_invitations.managed_events import (
+    LEFT as MANAGED_LEFT,
 )
 
 STATE_INVITED = "invited"
@@ -199,10 +204,14 @@ _RECORD_SELECT = "SELECT " + ", ".join(RECORD_COLUMNS) + " FROM pangea_managed_a
 MANAGED = "managed"
 ASKED = "asked"
 DECLINED = "declined"
+GRADUATED = "graduated"
 EVENTS_PAGE = 100
 
 # (lti_issuer, lti_context_id, lti_user_id): a Canvas identity.
 CanvasIdentity = Tuple[str, str, str]
+# Called inside a transaction that may have changed these users' managed
+# records (``watch_managed``).
+ManagedWatcher = Callable[[Any, Sequence[str]], None]
 
 SOURCE_CANVAS = "canvas"
 # A concurrent import can beat this one to a row once per learner it shares;
@@ -266,6 +275,20 @@ class StudentInvitationStore:
     def __init__(self, homeserver: Any) -> None:
         self.db = homeserver.get_datastores().main.db_pool
         self._ready = False
+        self._managed_watchers: List[ManagedWatcher] = []
+
+    def watch_managed(self, watcher: ManagedWatcher) -> None:
+        """Call ``watcher(txn, user_ids)`` inside every transaction that may
+        change whether a ``pangea_managed_account`` record manages those users,
+        so a cache of who is managed is dropped with the write itself, never
+        apart from it (``controls.py``). Every such write is in this file."""
+        self._managed_watchers.append(watcher)
+
+    def _managed_changed(self, txn: Any, user_ids: Sequence[str]) -> None:
+        if not user_ids:
+            return
+        for watcher in self._managed_watchers:
+            watcher(txn, user_ids)
 
     async def ensure(self) -> None:
         if self._ready:
@@ -488,6 +511,37 @@ class StudentInvitationStore:
         rows = await self.db.runInteraction("pangea_managed_account_events", select)
         return _page(rows)
 
+    async def left_since(
+        self, room_id: str, since_ms: int
+    ) -> Tuple[int, Optional[int]]:
+        """How many students' newest row of this course after ``since_ms`` is
+        ``left``, and the newest row's time after it (None when none): the
+        dashboard's count of students who left since an admin last looked. A
+        student who rejoined, graduated or was moved since does not count; a
+        removal or ban is not a leave. "Newest" is the ledger's own order,
+        (time, id), as ``managed_events`` pages it. One statement, read on the
+        (room_id, ts_ms, event_id) index."""
+        await self.ensure()
+
+        def select(txn: Any) -> Tuple[int, Optional[int]]:
+            txn.execute(
+                "SELECT"
+                " (SELECT COUNT(*) FROM pangea_managed_account_event e"
+                "  WHERE e.room_id = ? AND e.ts_ms > ? AND e.action = ?"
+                "  AND e.user_id IS NOT NULL"
+                "  AND NOT EXISTS (SELECT 1 FROM pangea_managed_account_event n"
+                "   WHERE n.room_id = e.room_id AND n.user_id = e.user_id"
+                "   AND (n.ts_ms > e.ts_ms"
+                "    OR (n.ts_ms = e.ts_ms AND n.event_id > e.event_id)))),"
+                " (SELECT MAX(ts_ms) FROM pangea_managed_account_event"
+                "  WHERE room_id = ? AND ts_ms > ?)",
+                (room_id, since_ms, MANAGED_LEFT, room_id, since_ms),
+            )
+            count, newest = txn.fetchone()
+            return int(count), None if newest is None else int(newest)
+
+        return await self.db.runInteraction("pangea_managed_account_left", select)
+
     async def joined_claimants(self, room_id: str) -> Dict[str, str]:
         """claimant -> invitation id, for this course's joined rows."""
         await self.ensure()
@@ -525,19 +579,6 @@ class StudentInvitationStore:
             return [dict(zip(RECORD_COLUMNS, raw)) for raw in txn.fetchall()]
 
         return await self.db.runInteraction("pangea_managed_account_room", select)
-
-    async def managed_rows(self) -> List[Tuple[str, str]]:
-        """Every (user, course) with a managed record."""
-        await self.ensure()
-
-        def select(txn: Any) -> List[Tuple[str, str]]:
-            txn.execute(
-                "SELECT user_id, course_room_id FROM pangea_managed_account"
-                " WHERE status = 'managed'"
-            )
-            return [(row[0], row[1]) for row in txn.fetchall()]
-
-        return await self.db.runInteraction("pangea_managed_account_all", select)
 
     async def managing_courses(self, user_ids: Sequence[str]) -> Dict[str, List[str]]:
         """The courses managing each of ``user_ids``; users not managed are
@@ -580,6 +621,7 @@ class StudentInvitationStore:
         await self.ensure()
 
         def write(txn: Any) -> bool:
+            self._managed_changed(txn, [user_id])
             return _insert_managed(
                 txn,
                 user_id,
@@ -609,6 +651,7 @@ class StudentInvitationStore:
         await self.ensure()
 
         def write(txn: Any) -> List[str]:
+            self._managed_changed(txn, [user_id for user_id, _, _ in members])
             return [
                 user_id
                 for user_id, via, joined_at_ms in members
@@ -641,6 +684,7 @@ class StudentInvitationStore:
         await self.ensure()
 
         def write(txn: Any) -> Optional[str]:
+            self._managed_changed(txn, [user_id])
             record = _record(txn, user_id, room_id)
             if record is None or record["status"] not in from_statuses:
                 return None
@@ -670,6 +714,40 @@ class StudentInvitationStore:
 
         return await self.db.runInteraction("pangea_managed_account_answer", write)
 
+    async def record_removal(self, room_id: str, user_id: str, now_ms: int) -> bool:
+        """The ``removed`` row for a member taken out of the course after
+        declining, once they are out: only while the record is declined, and
+        once per decline, so a retried decline never writes it twice.
+        Returns whether it was written."""
+        await self.ensure()
+
+        def write(txn: Any) -> bool:
+            record = _record(txn, user_id, room_id)
+            if record is None or record["status"] != DECLINED:
+                return False
+            txn.execute(
+                "SELECT 1 FROM pangea_managed_account_event e"
+                " WHERE e.room_id = ? AND e.user_id = ? AND e.action = ?"
+                " AND e.ts_ms >= (SELECT MAX(d.ts_ms)"
+                " FROM pangea_managed_account_event d"
+                " WHERE d.room_id = ? AND d.user_id = ? AND d.action = ?)",
+                (room_id, user_id, REMOVED, room_id, user_id, MANAGEMENT_DECLINED),
+            )
+            if txn.fetchone() is not None:
+                return False
+            record_managed_event(
+                txn,
+                room_id=room_id,
+                user_id=user_id,
+                actor=SYSTEM,
+                action=REMOVED,
+                via=record["joined_via"] or VIA_UNKNOWN,
+                now_ms=now_ms,
+            )
+            return True
+
+        return await self.db.runInteraction("pangea_managed_account_removal", write)
+
     async def record_managed(
         self,
         room_id: str,
@@ -677,37 +755,55 @@ class StudentInvitationStore:
         actor: str,
         now_ms: int,
         *,
-        user_id: Optional[str] = None,
-        details: Sequence[Optional[str]] = (None,),
+        user_id: str,
     ) -> int:
-        """A ledger row per detail for the managed student ``user_id``, or for
-        every managed student of the course when None (a control change).
+        """A ledger row for ``user_id`` while this course manages them.
         Returns the rows written; none for a student not managed here."""
         await self.ensure()
 
         def write(txn: Any) -> int:
             txn.execute(
-                "SELECT user_id, joined_via FROM pangea_managed_account"
-                " WHERE course_room_id = ? AND status = 'managed'"
-                " AND (? IS NULL OR user_id = ?) ORDER BY user_id",
-                (room_id, user_id, user_id),
+                "SELECT joined_via FROM pangea_managed_account"
+                " WHERE course_room_id = ? AND user_id = ? AND status = 'managed'",
+                (room_id, user_id),
             )
-            rows = txn.fetchall()
-            for student, via in rows:
-                for detail in details:
-                    record_managed_event(
-                        txn,
-                        room_id=room_id,
-                        user_id=student,
-                        actor=actor,
-                        action=action,
-                        via=via or VIA_UNKNOWN,
-                        now_ms=now_ms,
-                        detail=detail,
-                    )
-            return len(rows) * len(details)
+            row = txn.fetchone()
+            if row is None:
+                return 0
+            record_managed_event(
+                txn,
+                room_id=room_id,
+                user_id=user_id,
+                actor=actor,
+                action=action,
+                via=row[0] or VIA_UNKNOWN,
+                now_ms=now_ms,
+            )
+            return 1
 
         return await self.db.runInteraction("pangea_managed_account_record", write)
+
+    async def record_control_change(
+        self, room_id: str, actor: str, now_ms: int, details: Sequence[str]
+    ) -> None:
+        """One course-level ledger row (no student) per control changed, e.g.
+        ``outside.dms=on``, whether or not anyone is managed yet."""
+        await self.ensure()
+
+        def write(txn: Any) -> None:
+            for detail in details:
+                record_managed_event(
+                    txn,
+                    room_id=room_id,
+                    user_id=None,
+                    actor=actor,
+                    action=CONTROL_CHANGED,
+                    via=None,
+                    now_ms=now_ms,
+                    detail=detail,
+                )
+
+        await self.db.runInteraction("pangea_managed_account_control", write)
 
     # --- graduation and support moves ---
 
@@ -729,6 +825,7 @@ class StudentInvitationStore:
                 (room_id,),
             )
             rows = [r for r in txn.fetchall() if user_ids is None or r[0] in user_ids]
+            self._managed_changed(txn, [user_id for user_id, _ in rows])
             graduated: List[str] = []
             for user_id, via in rows:
                 # Still managed: a concurrent graduation or move since the
@@ -776,6 +873,20 @@ class StudentInvitationStore:
 
         return await self.db.runInteraction("pangea_managed_account_graduates", select)
 
+    async def asked_courses(self, user_id: str) -> List[str]:
+        """The courses whose question the student has not answered yet."""
+        await self.ensure()
+
+        def select(txn: Any) -> List[str]:
+            txn.execute(
+                "SELECT course_room_id FROM pangea_managed_account"
+                " WHERE user_id = ? AND status = 'asked' ORDER BY course_room_id",
+                (user_id,),
+            )
+            return [room_id for (room_id,) in txn.fetchall()]
+
+        return await self.db.runInteraction("pangea_managed_account_asked", select)
+
     async def unseen_graduations(self, user_id: str) -> List[Dict[str, Any]]:
         await self.ensure()
 
@@ -817,6 +928,7 @@ class StudentInvitationStore:
         await self.ensure()
 
         def write(txn: Any) -> bool:
+            self._managed_changed(txn, [user_id])
             txn.execute(
                 "UPDATE pangea_managed_account SET status = 'moved'"
                 " WHERE user_id = ? AND course_room_id = ? AND status = 'managed'",
@@ -1318,6 +1430,7 @@ class StudentInvitationStore:
                 return "not_joined"
             if row["claimant"] != user_id:
                 return "not_joined"
+            self._managed_changed(txn, [user_id])
             # A claimant who was an admin at the claim: management starts
             # now, recorded with how they joined (unknown for a claim made
             # before that was kept).
@@ -1516,6 +1629,8 @@ class StudentInvitationStore:
                 now_ms=now_ms,
                 invitation_id=invitation_id,
             )
+            if managed:
+                self._managed_changed(txn, [user_id])
             if managed and ask:
                 _ask(
                     txn,
@@ -1580,7 +1695,11 @@ def migrate(txn: Any) -> None:
       waiting to send, which is empty at this point;
     - managed records gain ``status`` (existing ones are ``managed``),
       ``joined_via``, ``joined_at_ms`` and the graduation columns, and their
-      ledger ``detail``.
+      ledger ``detail``;
+    - the ledger's ``user_id`` and ``via`` become nullable, for the
+      course-level row of a control change: on Postgres in place, on SQLite
+      (the local stack) by rebuilding the table once, rows kept, as SQLite
+      cannot drop NOT NULL in place.
     """
     request = _columns(txn, "pangea_invitation_ack")
     if "acked_at_ms" in request and "requested_at_ms" not in request:
@@ -1621,11 +1740,52 @@ def migrate(txn: Any) -> None:
                 + ("IF NOT EXISTS " if postgres else "")
                 + f"{column} {kind}"
             )
+    _ledger_course_rows(txn)
     txn.execute(
         "CREATE INDEX IF NOT EXISTS pangea_seat_invitation_due"
         " ON pangea_seat_invitation (send_at_ms)"
         " WHERE state = 'invited' AND send_at_ms IS NOT NULL"
     )
+
+
+def _ledger_course_rows(txn: Any) -> None:
+    """Make the ledger's ``user_id`` and ``via`` nullable where still NOT NULL."""
+    if isinstance(getattr(txn, "database_engine", None), PostgresEngine):
+        txn.execute(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_schema = current_schema()"
+            " AND table_name = 'pangea_managed_account_event'"
+            " AND column_name IN ('user_id', 'via') AND is_nullable = 'NO'"
+        )
+        for (column,) in txn.fetchall():
+            txn.execute(
+                "ALTER TABLE pangea_managed_account_event"
+                f" ALTER COLUMN {column} DROP NOT NULL"
+            )
+        return
+    txn.execute(
+        "SELECT 1 FROM pragma_table_info('pangea_managed_account_event')"
+        " WHERE name IN ('user_id', 'via') AND \"notnull\" = 1"
+    )
+    if not txn.fetchall():
+        return
+    create, index = MANAGED_EVENT_SCHEMA
+    txn.execute(
+        "ALTER TABLE pangea_managed_account_event"
+        " RENAME TO pangea_managed_account_event_old"
+    )
+    # The old table's index keeps its name through the rename: drop it so the
+    # current CREATE INDEX builds it on the new table.
+    txn.execute("DROP INDEX IF EXISTS pangea_managed_account_event_room")
+    txn.execute(create)
+    txn.execute(
+        "INSERT INTO pangea_managed_account_event"
+        " (event_id, room_id, user_id, actor, action, via, ts_ms, detail)"
+        " SELECT event_id, room_id, user_id, actor, action, via, ts_ms, detail"
+        " FROM pangea_managed_account_event_old"
+    )
+    txn.execute("DROP TABLE pangea_managed_account_event_old")
+    txn.execute(index)
 
 
 def _record(txn: Any, user_id: str, room_id: str) -> Optional[Dict[str, Any]]:

@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 from unittest.mock import patch
 
 from synapse_pangea_chat.joined_via import JOINED_VIA, module_write
+from synapse_pangea_chat.student_invitations import protected_api
 from synapse_pangea_chat.student_invitations.controls import Controls
 from synapse_pangea_chat.student_invitations.protected import (
     COURSE_MANAGEMENT,
@@ -25,6 +26,9 @@ from synapse_pangea_chat.student_invitations.protected import (
 )
 from synapse_pangea_chat.student_invitations.protected_api import (
     ProtectedCourseHandlers,
+)
+from synapse_pangea_chat.student_invitations.verified_educators import (
+    VerificationUnavailable,
 )
 from tests.test_seat_invitations_unit import (
     INVITED,
@@ -105,7 +109,9 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         self.events = EventsMain(self.h.main)
         self.store = self.h.store
 
-    async def ledger(self) -> List[Tuple[str, str, str, str, Optional[str]]]:
+    async def ledger(
+        self,
+    ) -> List[Tuple[Optional[str], str, str, Optional[str], Optional[str]]]:
         rows = await self.h.managed_events()
         return [
             (e["user_id"], e["actor"], e["action"], e["via"], e["detail"])
@@ -174,6 +180,42 @@ class TestRules(_Base):
             e = event("m.room.redaction", {}, state_key=None, redacts=target)
             self.assertEqual(await self.allowed(e, protected), ok, target)
 
+    async def test_a_protected_course_always_requires_analytics_access(self):
+        settings = "pangea.course_settings"
+        for content, protected, ok in (
+            ({"require_analytics_access": False}, True, False),
+            ({}, True, False),
+            ({"require_analytics_access": "yes"}, True, False),
+            ({"require_analytics_access": True, "central": True}, True, True),
+            ({"require_analytics_access": False}, False, True),
+        ):
+            e = event(settings, content)
+            self.assertEqual(await self.allowed(e, protected), ok, (content, protected))
+            # Not even the module turns it off.
+            with module_write():
+                self.assertEqual(await self.allowed(e, protected), ok)
+        self.events.add(
+            event(settings, {"require_analytics_access": True}, event_id="$s")
+        )
+        redaction = event("m.room.redaction", {}, state_key=None, redacts="$s")
+        self.assertFalse(await self.allowed(redaction, True))
+        self.assertTrue(await self.allowed(redaction, False))
+
+    async def test_a_course_is_protected_only_once_it_requires_analytics(self):
+        flag = event(COURSE_MANAGEMENT, PROTECTED)
+        settings = ("pangea.course_settings", "")
+        for content, ok in (
+            (None, False),
+            ({"require_analytics_access": False}, False),
+            ({"require_analytics_access": True}, True),
+        ):
+            given = state(False)
+            if content is not None:
+                given[settings] = event(settings[0], content)
+            with module_write():
+                allowed, _ = await self.rules.check_event_allowed(flag, given)
+            self.assertEqual(allowed, ok, content)
+
     async def test_a_protected_course_is_never_listed(self):
         check = self.rules.check_visibility_can_be_modified
         self.assertFalse(await check(ROOM, state(True), "public"))
@@ -210,9 +252,12 @@ class TestHowJoined(_Base):
 class TestJoinRecords(_Base):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
-        self.started: List[str] = []
+        self.regained: List[Tuple[str, str]] = []
         self.callback = ManagedMembership(
-            self.h.api, self.store, self.h.claims.unmanaged, self.started.extend
+            self.h.api,
+            self.store,
+            self.h.claims.unmanaged,
+            lambda room, user: self.regained.append((room, user)),
         )
         self.events.add(
             member(STUDENT, "invite", event_id="$code", content={JOINED_VIA: "code"})
@@ -234,13 +279,8 @@ class TestJoinRecords(_Base):
             await self.ledger(),
             [(STUDENT, "system", "management_started", "code", None)],
         )
-        # Starting management applies the controls to the student's rooms.
-        self.assertEqual(self.started, [STUDENT])
-        # So does a power level change, which can make a student an admin.
-        levels = event("m.room.power_levels", {"users": {STUDENT: 100}})
-        await self.callback.on_new_event(levels, state(True))
-        await self.callback.on_new_event(levels, state(False))
-        self.assertEqual(self.started, [STUDENT, STUDENT])
+        # Starting management gives back anything graduation took.
+        self.assertEqual(self.regained, [(ROOM, STUDENT)])
 
     async def test_a_failed_record_is_retried_once_then_reported(self):
         real, calls = self.store.start_managed, []
@@ -335,13 +375,8 @@ class TestAskingExistingMembers(_Base):
         self.assertEqual(
             await self.store.ask(ROOM, [(STUDENT, "x", 1)], TEACHER, 11), []
         )
-        # Controls change: no row for a member who is only asked.
-        self.assertEqual(
-            await self.store.record_managed(
-                ROOM, "control_changed", TEACHER, 12, details=["outside.dms=on"]
-            ),
-            0,
-        )
+        # Controls change with nobody managed yet: still one course-level row.
+        await self.store.record_control_change(ROOM, TEACHER, 12, ["outside.dms=on"])
         answer = self.store.answer
         self.assertEqual(
             await answer(ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=20),
@@ -378,11 +413,9 @@ class TestAskingExistingMembers(_Base):
                 THIRD: ("asked", "unknown", 5),
             },
         )
-        self.assertEqual(
-            await self.store.record_managed(
-                ROOM, "control_changed", TEACHER, 30, details=["outside.dms=on"]
-            ),
-            2,
+        # Two managed students now: one change is still one course-level row.
+        await self.store.record_control_change(
+            ROOM, TEACHER, 30, ["outside.dms=on", "in_course.calls=off"]
         )
         self.assertEqual(
             await self.ledger(),
@@ -390,11 +423,12 @@ class TestAskingExistingMembers(_Base):
                 (STUDENT, TEACHER, "management_asked", "code", None),
                 (OTHER, TEACHER, "management_asked", "invite", None),
                 (THIRD, TEACHER, "management_asked", "unknown", None),
+                (None, TEACHER, "control_changed", None, "outside.dms=on"),
                 (STUDENT, STUDENT, "management_started", "code", None),
                 (OTHER, OTHER, "management_declined", "invite", None),
                 (OTHER, "@ops:x", "management_started", "invite", None),
-                (OTHER, TEACHER, "control_changed", "invite", "outside.dms=on"),
-                (STUDENT, TEACHER, "control_changed", "code", "outside.dms=on"),
+                (None, TEACHER, "control_changed", None, "outside.dms=on"),
+                (None, TEACHER, "control_changed", None, "in_course.calls=off"),
             ],
         )
 
@@ -486,15 +520,11 @@ class TestExistingAccountConsent(_Base):
         # Sign-in does not claim it either.
         await self.h.claims.claim_matching_for(STUDENT)
         self.assertEqual((await self.h.row(ident))["state"], "invited")
-        claimed: List[str] = []
-        self.h.claims.claimed = claimed.append
         status, body = await self.h.handlers.open(STUDENT, ident, consent=True)
         self.assertEqual((status, body["result"]), (200, "claimed"))
         record = await self.store.managed_record(STUDENT, ROOM)
         assert record is not None
         self.assertEqual((record["status"], record["joined_via"]), ("managed", "email"))
-        # The controls then apply to the rooms the claimant is already in.
-        self.assertEqual(claimed, [STUDENT])
 
     async def test_a_new_account_or_a_course_that_is_not_protected_claims_at_once(
         self,
@@ -504,16 +534,34 @@ class TestExistingAccountConsent(_Base):
         await self.h.claims.claim_matching_for(STUDENT)
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "joined")
 
-    async def test_a_claim_in_a_course_that_is_not_protected_applies_no_controls(
+    async def test_a_claim_in_a_course_that_is_not_protected_gives_nothing_back(
         self,
     ):
         self.h.admins.protected.clear()
-        claimed: List[str] = []
-        self.h.claims.claimed = claimed.append
+        regained: List[Tuple[str, str]] = []
+        self.h.claims.regained = lambda room, user: regained.append((room, user))
         (inv,) = await self.h.add(INVITED)
         await self.h.claims.claim_matching_for(STUDENT)
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "joined")
-        self.assertEqual(claimed, [])
+        self.assertEqual(regained, [])
+
+    async def test_a_claim_gives_back_what_graduation_took(self) -> None:
+        regained: List[Tuple[str, str]] = []
+        self.h.claims.regained = lambda room, user: regained.append((room, user))
+        (inv,) = await self.h.add("someone@else.example")
+        outcome, _ = await self.h.claims.claim(inv["invitation_id"], STUDENT)
+        self.assertEqual((outcome, regained), ("not_eligible", []))
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=1
+        )
+        await self.store.graduate(ROOM, [STUDENT], TEACHER, 2)
+        await self.h.add(INVITED)
+        self.created[STUDENT] = 10**12  # not asked
+        await self.h.claims.claim_matching_for(STUDENT)
+        record = await self.store.managed_record(STUDENT, ROOM)
+        assert record is not None
+        self.assertEqual(record["status"], "managed")
+        self.assertEqual(regained, [(ROOM, STUDENT)])
 
     async def test_the_students_own_canvas_identity_is_not_asked(self):
         identity = ("https://canvas.example", "ctx", "u1")
@@ -549,6 +597,10 @@ class FakeApi:
             ("m.room.join_rules", ""): event(
                 "m.room.join_rules", {"join_rule": "public", "access_code": "c1"}
             ),
+            ("pangea.course_settings", ""): event(
+                "pangea.course_settings",
+                {"require_analytics_access": False, "central": True},
+            ),
             ("m.room.member", TEACHER): member(TEACHER, "join"),
             ("m.room.member", STUDENT): member(STUDENT, "join", ts=3),
             ("m.room.member", OTHER): member(OTHER, "leave"),
@@ -581,40 +633,84 @@ class TestCourseManagementRoute(_Base):
         self.fake = FakeApi(self.h)
         self.controls = FakeControls()
 
-    def handlers(self, enabled: bool) -> ProtectedCourseHandlers:
+    def handlers(self, verified: Any) -> ProtectedCourseHandlers:
+        """``verified``: True or False for every caller, or an exception the
+        verified-educator check raises."""
+        self.asked_verified: List[str] = []
+
+        async def is_verified(user_id: str) -> bool:
+            self.asked_verified.append(user_id)
+            if isinstance(verified, BaseException):
+                raise verified
+            return bool(verified)
+
         return ProtectedCourseHandlers(
             self.fake,
             self.store,
             self.h.admins,
             self.h.accounts,
             self.h.claims.unmanaged,
-            enabled,
+            is_verified,
             cast(Controls, self.controls),
             cast(Any, None),
         )
 
-    async def test_a_course_that_is_not_protected_moves_no_one(self):
-        # Its seat claimants have managed records, but no Protected course.
-        await self.store.start_managed(
-            ROOM, STUDENT, actor="system", via="email", joined_at_ms=1, now_ms=1
-        )
-        status, _ = await self.handlers(True).set(
-            TEACHER, {"room_id": ROOM, "outside": {"other_courses": True}}
-        )
-        self.assertEqual((status, self.controls.reconciled), (200, []))
-
-    async def test_dormant_nobody_can_make_a_course_protected(self):
+    async def test_only_a_verified_educator_makes_a_course_protected(self):
         status, body = await self.handlers(False).set(
             TEACHER, {"room_id": ROOM, "protected": True}
         )
         self.assertEqual(
             (status, body["errcode"]), (403, "ORG.PANGEA.NOT_VERIFIED_EDUCATOR")
         )
+        self.assertEqual(self.asked_verified, [TEACHER])
+        self.assertEqual((self.fake.sent, self.fake.unlisted), ([], []))
+        # A CMS that cannot answer is not a no: the teacher is told to retry,
+        # and nothing is written.
+        with patch.object(protected_api, "report_failure") as report:
+            status, body = await self.handlers(
+                VerificationUnavailable("CMS answered 500")
+            ).set(TEACHER, {"room_id": ROOM, "protected": True})
+        self.assertEqual(
+            (status, body["errcode"]), (503, "ORG.PANGEA.VERIFICATION_UNAVAILABLE")
+        )
+        report.assert_called_once()
         self.assertEqual((self.fake.sent, self.fake.unlisted), ([], []))
         status, _ = await self.handlers(True).set(
             STUDENT, {"room_id": ROOM, "protected": True}
         )
         self.assertEqual(status, 403)
+
+    async def test_the_app_asks_whether_the_caller_is_verified(self):
+        self.assertEqual(
+            await self.handlers(True).verified(TEACHER), (200, {"verified": True})
+        )
+        self.assertEqual(self.asked_verified, [TEACHER])
+        self.assertEqual(
+            await self.handlers(False).verified(STUDENT), (200, {"verified": False})
+        )
+        with patch.object(protected_api, "report_failure") as report:
+            status, body = await self.handlers(
+                VerificationUnavailable("down")
+            ).verified(TEACHER)
+        self.assertEqual(
+            (status, body["errcode"]), (503, "ORG.PANGEA.VERIFICATION_UNAVAILABLE")
+        )
+        report.assert_called_once()
+
+    async def test_a_protected_course_keeps_working_without_asking_again(self):
+        # Only turning a course Protected is gated: its controls change for
+        # an admin whatever the check would answer now.
+        self.assertEqual(
+            (
+                await self.handlers(True).set(
+                    TEACHER, {"room_id": ROOM, "protected": True}
+                )
+            )[0],
+            200,
+        )
+        h = self.handlers(VerificationUnavailable("down"))
+        status, _ = await h.set(TEACHER, {"room_id": ROOM, "outside": {"dms": True}})
+        self.assertEqual((status, self.asked_verified), (200, []))
 
     async def test_private_then_knock_then_the_flag_then_members_are_asked(self):
         h = self.handlers(True)
@@ -624,20 +720,34 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["asked"], [STUDENT])
         self.assertEqual(self.fake.unlisted, [ROOM])
-        (rules, rules_by_module), (flag, flag_by_module) = self.fake.sent
+        (rules, _), (settings, _), (flag, flag_by_module) = self.fake.sent
         self.assertEqual(
             (rules["type"], rules["content"], rules["sender"]),
             ("m.room.join_rules", {"join_rule": "knock", "access_code": "c1"}, TEACHER),
         )
+        # Analytics are shared on joining, over the course's other settings.
+        self.assertEqual(
+            (settings["type"], settings["content"], settings["sender"]),
+            (
+                "pangea.course_settings",
+                {"require_analytics_access": True, "central": True},
+                TEACHER,
+            ),
+        )
         self.assertEqual((flag["type"], flag_by_module), (COURSE_MANAGEMENT, True))
         self.assertEqual(management(flag["content"]), flag["content"])
         self.assertTrue(flag["content"]["outside"]["dms"])
-        # No managed student yet, so the control change writes no row.
+        # No managed student yet: the course made Protected and the control
+        # change are each one course-level row, naming who did it.
         self.assertEqual(
             await self.ledger(),
-            [(STUDENT, TEACHER, "management_asked", "unknown", None)],
+            [
+                (None, TEACHER, "control_changed", None, "protected=on"),
+                (None, TEACHER, "control_changed", None, "outside.dms=on"),
+                (STUDENT, TEACHER, "management_asked", "unknown", None),
+            ],
         )
-        # A control change in the Protected course: one row per managed student
+        # A control change with a managed student: still one course-level row
         # (who answered after the course became Protected at 100, so is not asked again).
         await self.store.answer(ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=1000)
         status, body = await h.set(
@@ -646,13 +756,9 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual((status, body["asked"]), (200, []))
         self.assertEqual(
             (await self.ledger())[-1],
-            (STUDENT, TEACHER, "control_changed", "unknown", "in_course.calls=off"),
+            (None, TEACHER, "control_changed", None, "in_course.calls=off"),
         )
-        self.assertEqual(len(self.fake.sent), 3)  # knock is not rewritten
-        # Only a change to joining courses moves students between rooms.
-        self.assertEqual(self.controls.reconciled, [])
-        await h.set(TEACHER, {"room_id": ROOM, "outside": {"other_courses": True}})
-        self.assertEqual(self.controls.reconciled, [[STUDENT]])
+        self.assertEqual(len(self.fake.sent), 4)  # nor knock nor settings rewritten
         status, body = await h.set(TEACHER, {"room_id": ROOM, "protected": False})
         self.assertEqual((status, body["errcode"]), (409, "ORG.PANGEA.PROTECTED_STAYS"))
         status, _ = await h.set(TEACHER, {"room_id": ROOM, "outside": {"dms": "on"}})
@@ -673,12 +779,55 @@ class TestCourseManagementRoute(_Base):
         assert record is not None
         self.assertEqual(record["status"], "managed")
 
-    async def test_answer_members_and_team_routes(self):
+    async def test_a_course_admin_who_declines_is_not_removed(self):
+        # Admins are never managed: a member made a course admin while still
+        # asked records the decline and stays in their course.
         h = self.handlers(True)
         await h.set(TEACHER, {"room_id": ROOM, "protected": True})
+        self.h.admins.admins.add((ROOM, STUDENT))
         self.assertEqual(
             await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
             (200, {"status": "declined"}),
+        )
+        self.assertEqual(self.controls.removed, [])
+        self.assertEqual(
+            [r[2] for r in await self.ledger() if r[0] == STUDENT][-1],
+            "management_declined",
+        )
+
+    async def test_answer_members_and_team_routes(self):
+        h = self.handlers(True)
+        await h.set(TEACHER, {"room_id": ROOM, "protected": True})
+        # Asked and not yet answered: the app prompts from ``mine``.
+        self.assertEqual(
+            await h.mine(STUDENT),
+            (200, {"user": STUDENT, "graduations": [], "asked": [{"room_id": ROOM}]}),
+        )
+        self.assertEqual(
+            await h.mine(OTHER), (200, {"user": OTHER, "graduations": [], "asked": []})
+        )
+        # Being in a Protected course means being managed: declining removes
+        # the student from the course. ``removed`` is recorded only once they
+        # are out: a removal that fails leaves the decline alone, and
+        # declining again finishes it and records it, once.
+        self.controls.fail_removal = True
+        with self.assertRaises(RuntimeError):
+            await h.answer(STUDENT, {"room_id": ROOM, "accept": False})
+        self.assertEqual((await self.ledger())[-1][2], "management_declined")
+        self.controls.fail_removal = False
+        for _ in range(2):
+            self.assertEqual(
+                await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
+                (200, {"status": "declined"}),
+            )
+        self.assertEqual(self.controls.removed, [(STUDENT, ROOM)] * 3)
+        self.assertEqual(
+            [(r[1], r[2]) for r in (await self.ledger()) if r[0] == STUDENT][-2:],
+            [(STUDENT, "management_declined"), ("system", "removed")],
+        )
+        # A declined student cannot accept afterwards: they rejoin by code.
+        self.assertEqual(
+            (await h.answer(STUDENT, {"room_id": ROOM, "accept": True}))[0], 404
         )
         self.assertEqual(
             (await h.answer(OTHER, {"room_id": ROOM, "accept": True}))[0], 404
@@ -693,18 +842,115 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual((await h.manage(TEACHER, args))[0], 403)
         self.h.main.server_admins.add("@ops:x")
         self.assertEqual(await h.manage("@ops:x", args), (200, {"managed": [STUDENT]}))
-        self.assertEqual(self.controls.reconciled, [[STUDENT]])
         self.assertEqual(
-            await h.mine(STUDENT), (200, {"user": STUDENT, "graduations": []})
+            await h.mine(STUDENT),
+            (200, {"user": STUDENT, "graduations": [], "asked": []}),
         )
+
+
+class TestLeftUnseenRoute(_Base):
+    """``course_management/left_unseen``: the students whose newest ledger row
+    after ``since_ms`` is ``left``, and that newest row's time, for the
+    dashboard's count of students who left since an admin last looked."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.fake = FakeApi(self.h)
+
+        async def not_verified(_user_id: str) -> bool:
+            return False
+
+        self.p = ProtectedCourseHandlers(
+            self.fake,
+            self.store,
+            self.h.admins,
+            self.h.accounts,
+            self.h.claims.unmanaged,
+            not_verified,
+            cast(Controls, FakeControls()),
+            cast(Any, None),
+        )
+
+    async def rows(self, *rows: Tuple[Optional[str], str, int]) -> None:
+        from synapse_pangea_chat.student_invitations.managed_events import (
+            record_managed_event,
+        )
+
+        def write(txn: Any) -> None:
+            for user_id, action, ts in rows:
+                record_managed_event(
+                    txn,
+                    room_id=ROOM,
+                    user_id=user_id,
+                    actor=TEACHER if user_id is None else user_id,
+                    action=action,
+                    via=None if user_id is None else "code",
+                    now_ms=ts,
+                )
+
+        await self.store.ensure()
+        await self.store.db.runInteraction("test_rows", write)
+
+    async def test_counts_each_student_whose_newest_row_since_is_left(self):
+        await self.rows(
+            # Came back since: not waiting on the admin.
+            (STUDENT, "left", 110),
+            (STUDENT, "rejoined", 120),
+            # Left since, twice: once.
+            (OTHER, "left", 95),
+            (OTHER, "left", 130),
+            # Left before the mark only.
+            (THIRD, "left", 90),
+            ("@d:x", "management_started", 101),
+            ("@d:x", "left", 140),
+            # Graduated after leaving; removed and banned are not leaving.
+            ("@g:x", "left", 145),
+            ("@g:x", "graduated", 150),
+            ("@r:x", "removed", 160),
+            ("@b:x", "banned", 165),
+            (None, "control_changed", 170),
+        )
+        self.assertEqual(
+            await self.p.left_unseen(TEACHER, {"room_id": ROOM, "since_ms": "100"}),
+            (200, {"count": 2, "newest_ts_ms": 170}),
+        )
+        # Only rows after the mark: at 140 only @d's leave is at it, so none.
+        self.assertEqual(
+            await self.p.left_unseen(TEACHER, {"room_id": ROOM, "since_ms": "140"}),
+            (200, {"count": 0, "newest_ts_ms": 170}),
+        )
+        self.assertEqual(
+            await self.p.left_unseen(TEACHER, {"room_id": ROOM, "since_ms": "170"}),
+            (200, {"count": 0, "newest_ts_ms": None}),
+        )
+
+    async def test_only_a_course_admin_and_a_time_since(self):
+        self.assertEqual(
+            (await self.p.left_unseen(STUDENT, {"room_id": ROOM, "since_ms": "0"}))[0],
+            403,
+        )
+        for query in (
+            {"room_id": ROOM},
+            {"room_id": ROOM, "since_ms": "-1"},
+            {"room_id": ROOM, "since_ms": "1" * 16},
+            {"room_id": "nope", "since_ms": "0"},
+        ):
+            with self.subTest(query=query):
+                status, _ = await self.p.left_unseen(TEACHER, query)
+                self.assertEqual(status, 400)
 
 
 class FakeControls:
     def __init__(self) -> None:
-        self.reconciled: List[List[str]] = []
+        # (student, course) for each removal after a decline.
+        self.removed: List[Tuple[str, str]] = []
+        self.fail_removal = False
 
-    def reconcile_later(self, user_ids: Any) -> None:
-        self.reconciled.append(list(user_ids))
+    async def remove_from_course(self, user_id: str, course_id: str) -> int:
+        self.removed.append((user_id, course_id))
+        if self.fail_removal:
+            raise RuntimeError("kick failed")
+        return 2
 
     async def status(self, user_id: str) -> Dict[str, Any]:
         return {"user": user_id}
@@ -712,3 +958,117 @@ class FakeControls:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLedgerMigrationOnSqlite(unittest.TestCase):
+    """The ledger as first built named a student and a join method on every
+    row; a control change's course-level row has neither. SQLite (the local
+    stack's database) cannot drop NOT NULL in place, so the table is rebuilt
+    once, keeping its rows; ``test_seat_invitations_e2e`` covers Postgres."""
+
+    def test_the_ledger_takes_a_course_level_row_and_keeps_its_rows(self) -> None:
+        import sqlite3
+
+        from synapse_pangea_chat.student_invitations.store import SCHEMA, migrate
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute(
+            "CREATE TABLE pangea_managed_account_event (event_id TEXT PRIMARY KEY,"
+            " room_id TEXT NOT NULL, user_id TEXT NOT NULL, actor TEXT NOT NULL,"
+            " action TEXT NOT NULL, via TEXT NOT NULL, ts_ms BIGINT NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO pangea_managed_account_event VALUES"
+            " ('e1', 'r', 'u', 't', 'left', 'code', 5)"
+        )
+        for sql in SCHEMA:
+            db.execute(sql)
+
+        class Txn:
+            def __init__(self) -> None:
+                self.cursor = db.cursor()
+
+            def execute(self, sql: str, args: Any = ()) -> None:
+                self.cursor.execute(sql, args)
+
+            def fetchall(self) -> List[Any]:
+                return self.cursor.fetchall()
+
+        migrate(Txn())
+        migrate(Txn())
+        db.execute(
+            "INSERT INTO pangea_managed_account_event VALUES"
+            " ('e2', 'r', NULL, 't', 'control_changed', NULL, 6, 'outside.dms=on')"
+        )
+        self.assertEqual(
+            db.execute(
+                "SELECT * FROM pangea_managed_account_event ORDER BY event_id"
+            ).fetchall(),
+            [
+                ("e1", "r", "u", "t", "left", "code", 5, None),
+                ("e2", "r", None, "t", "control_changed", None, 6, "outside.dms=on"),
+            ],
+        )
+        self.assertIn(
+            "pangea_managed_account_event_room",
+            [
+                r[1]
+                for r in db.execute("PRAGMA index_list(pangea_managed_account_event)")
+            ],
+        )
+
+
+class TestCourseLevelRowRule(unittest.TestCase):
+    """A control change has no student and no join method; every other row has
+    both. A row with only one of them is refused before any write."""
+
+    def test_only_a_control_change_is_course_level_and_never_half_so(self) -> None:
+        from synapse_pangea_chat.student_invitations.managed_events import (
+            record_managed_event,
+        )
+
+        class Txn:
+            def __init__(self) -> None:
+                self.writes = 0
+
+            def execute(self, sql: str, args: Any = ()) -> None:
+                self.writes += 1
+
+        refused = [
+            ("left", None, "code"),
+            ("left", "@s:x", None),
+            ("left", None, None),
+            ("control_changed", "@s:x", "code"),
+            ("control_changed", None, "code"),
+            ("control_changed", "@s:x", None),
+        ]
+        for action, user_id, via in refused:
+            txn = Txn()
+            with self.subTest(action=action, user_id=user_id, via=via):
+                with self.assertRaises(ValueError):
+                    record_managed_event(
+                        txn,
+                        room_id=ROOM,
+                        user_id=user_id,
+                        actor=TEACHER,
+                        action=action,
+                        via=via,
+                        now_ms=1,
+                    )
+                self.assertEqual(txn.writes, 0)
+        for action, user_id, via in [
+            ("left", "@s:x", "code"),
+            ("control_changed", None, None),
+        ]:
+            txn = Txn()
+            record_managed_event(
+                txn,
+                room_id=ROOM,
+                user_id=user_id,
+                actor=TEACHER,
+                action=action,
+                via=via,
+                now_ms=1,
+            )
+            self.assertEqual(txn.writes, 1)
