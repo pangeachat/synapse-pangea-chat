@@ -1,8 +1,13 @@
 import unittest
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+from synapse.api.errors import StoreError
 
 import synapse_pangea_chat.export_user_data.export_user_data as export_module
+from synapse_pangea_chat.config import PangeaChatConfig
 from synapse_pangea_chat.export_user_data.export_user_data import (
+    MAX_SCHEDULE_ATTEMPTS,
     ExportUserData,
     JsonExfiltrationWriter,
     _background_process_args,
@@ -11,13 +16,43 @@ from synapse_pangea_chat.export_user_data.export_user_data import (
 )
 from tests.mock_cms_server import _parse_multipart_export_body
 
+LOGGER_NAME = "synapse.module.synapse_pangea_chat.export_user_data"
+
+
+def _make_handler() -> ExportUserData:
+    api = MagicMock()
+    api._hs.hostname = "my.domain.name"
+    clock = MagicMock()
+    clock.time_msec.return_value = 1_000_000
+    api._hs.get_clock.return_value = clock
+    handler = ExportUserData(api, PangeaChatConfig())
+    handler._ensure_schedule_table = AsyncMock()  # type: ignore[method-assign]
+    handler._upsert_schedule = AsyncMock()  # type: ignore[method-assign]
+    handler._export_user_now = AsyncMock()  # type: ignore[method-assign]
+    return handler
+
+
+def _schedule(
+    user_id: str = "@ghost:my.domain.name",
+    requested_by: str = "@requester:my.domain.name",
+    attempts: int = 0,
+) -> dict:
+    return {
+        "user_id": user_id,
+        "requested_by": requested_by,
+        "requested_by_admin": False,
+        "attempts": attempts,
+    }
+
 
 class TestJsonExfiltrationWriter(unittest.TestCase):
     def setUp(self):
         self.writer = JsonExfiltrationWriter()
 
     def test_write_events(self):
-        event = MagicMock()
+        # spec'd: a real EventBase has no .event attribute, and the writer's
+        # FilteredEvent unwrap must not trip over a mock's phantom one.
+        event = MagicMock(spec=["get_pdu_json"])
         event.get_pdu_json.return_value = {"type": "m.room.message", "content": {}}
         self.writer.write_events("!room:example.com", [event])
         result = self.writer.finished()
@@ -27,10 +62,23 @@ class TestJsonExfiltrationWriter(unittest.TestCase):
             "m.room.message",
         )
 
+    def test_write_events_unwraps_filtered_event_wrappers(self):
+        # Synapse >=1.150 passes FilteredEvent (event + membership annotation)
+        # instead of EventBase; the writer must export the inner event's PDU.
+        inner = MagicMock(spec=["get_pdu_json"])
+        inner.get_pdu_json.return_value = {"type": "m.room.message", "content": {}}
+        wrapper = SimpleNamespace(event=inner, membership="join")
+        self.writer.write_events("!room:example.com", [wrapper])
+        result = self.writer.finished()
+        self.assertEqual(
+            result["rooms"]["!room:example.com"]["events"],
+            [{"type": "m.room.message", "content": {}}],
+        )
+
     def test_write_events_multiple_rooms(self):
-        event1 = MagicMock()
+        event1 = MagicMock(spec=["get_pdu_json"])
         event1.get_pdu_json.return_value = {"room": "1"}
-        event2 = MagicMock()
+        event2 = MagicMock(spec=["get_pdu_json"])
         event2.get_pdu_json.return_value = {"room": "2"}
         self.writer.write_events("!a:x", [event1])
         self.writer.write_events("!b:x", [event2])
@@ -186,3 +234,86 @@ class TestMultipartCmsUploadContract(unittest.TestCase):
         )
 
         self.assertIsNone(parsed)
+
+
+class TestProcessScheduledExportsRetries(unittest.IsolatedAsyncioTestCase):
+    async def test_success_does_not_reschedule(self):
+        handler = _make_handler()
+        handler._claim_due_schedules = AsyncMock(return_value=[_schedule()])
+
+        await handler._process_scheduled_exports()
+
+        handler._export_user_now.assert_awaited_once()
+        handler._upsert_schedule.assert_not_awaited()
+
+    async def test_transient_failure_reschedules_with_incremented_attempts(self):
+        handler = _make_handler()
+        handler._claim_due_schedules = AsyncMock(return_value=[_schedule(attempts=1)])
+        handler._export_user_now = AsyncMock(side_effect=RuntimeError("boom"))
+
+        await handler._process_scheduled_exports()
+
+        handler._upsert_schedule.assert_awaited_once()
+        kwargs = handler._upsert_schedule.await_args.kwargs
+        self.assertEqual(kwargs["user_id"], "@ghost:my.domain.name")
+        self.assertEqual(kwargs["attempts"], 2)
+
+    async def test_transient_failure_preserves_original_requester(self):
+        handler = _make_handler()
+        handler._claim_due_schedules = AsyncMock(return_value=[_schedule()])
+        handler._export_user_now = AsyncMock(side_effect=RuntimeError("boom"))
+
+        await handler._process_scheduled_exports()
+
+        kwargs = handler._upsert_schedule.await_args.kwargs
+        self.assertEqual(kwargs["requested_by"], "@requester:my.domain.name")
+
+    async def test_transient_failure_stops_after_max_attempts(self):
+        handler = _make_handler()
+        handler._claim_due_schedules = AsyncMock(
+            return_value=[_schedule(attempts=MAX_SCHEDULE_ATTEMPTS - 1)]
+        )
+        handler._export_user_now = AsyncMock(side_effect=RuntimeError("boom"))
+
+        with self.assertLogs(LOGGER_NAME, level="ERROR") as logs:
+            await handler._process_scheduled_exports()
+
+        handler._upsert_schedule.assert_not_awaited()
+        self.assertTrue(any("giving up" in line for line in logs.output))
+        self.assertTrue(any("@ghost:my.domain.name" in line for line in logs.output))
+
+    async def test_user_not_found_fails_terminally_on_first_attempt(self):
+        handler = _make_handler()
+        handler._claim_due_schedules = AsyncMock(return_value=[_schedule(attempts=0)])
+        handler._export_user_now = AsyncMock(
+            side_effect=StoreError(404, "No row found (users)")
+        )
+
+        with self.assertLogs(LOGGER_NAME, level="ERROR") as logs:
+            await handler._process_scheduled_exports()
+
+        handler._upsert_schedule.assert_not_awaited()
+        self.assertTrue(any("giving up" in line for line in logs.output))
+
+    async def test_missing_attempts_defaults_to_zero(self):
+        handler = _make_handler()
+        schedule = _schedule()
+        del schedule["attempts"]
+        handler._claim_due_schedules = AsyncMock(return_value=[schedule])
+        handler._export_user_now = AsyncMock(side_effect=RuntimeError("boom"))
+
+        await handler._process_scheduled_exports()
+
+        kwargs = handler._upsert_schedule.await_args.kwargs
+        self.assertEqual(kwargs["attempts"], 1)
+
+    async def test_failure_on_one_schedule_does_not_block_others(self):
+        handler = _make_handler()
+        failing = _schedule(user_id="@ghost:my.domain.name")
+        succeeding = _schedule(user_id="@alive:my.domain.name")
+        handler._claim_due_schedules = AsyncMock(return_value=[failing, succeeding])
+        handler._export_user_now = AsyncMock(side_effect=[RuntimeError("boom"), None])
+
+        await handler._process_scheduled_exports()
+
+        self.assertEqual(handler._export_user_now.await_count, 2)

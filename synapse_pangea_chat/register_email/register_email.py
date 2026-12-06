@@ -13,13 +13,14 @@ from synapse.api.errors import SynapseError
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
+from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
 from synapse.push.mailer import Mailer
 from synapse.util.stringutils import assert_valid_client_secret, random_string
 from synapse.util.threepids import check_3pid_allowed, validate_email
-from twisted.internet import defer
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.email_policy import is_valid_email_address
 from synapse_pangea_chat.register_email.is_rate_limited import is_rate_limited
 
 logger = logging.getLogger(
@@ -59,7 +60,7 @@ class RegisterEmailRequestToken(Resource):
             self._registration_mailer = None
 
     def render_POST(self, request: SynapseRequest):
-        defer.ensureDeferred(self._async_render_POST(request))
+        run_in_background(self._async_render_POST, request)
         return server.NOT_DONE_YET
 
     async def _async_render_POST(self, request: SynapseRequest):
@@ -111,6 +112,7 @@ class RegisterEmailRequestToken(Resource):
             # --- Validate client_secret ---
             try:
                 assert_valid_client_secret(client_secret)
+            # silent-ok: validation error answered with its own status - the caller's error
             except SynapseError as e:
                 respond_with_json(
                     request,
@@ -131,6 +133,7 @@ class RegisterEmailRequestToken(Resource):
                     localpart=username,
                     inhibit_user_in_use_error=inhibit_user_in_use,
                 )
+            # silent-ok: validation error answered with its own status - the caller's error
             except SynapseError as e:
                 respond_with_json(
                     request,
@@ -159,11 +162,28 @@ class RegisterEmailRequestToken(Resource):
 
             try:
                 email = validate_email(email_raw)
+            # silent-ok: validation error answered with its own status - the caller's error
             except ValueError as e:
                 respond_with_json(
                     request,
                     400,
                     {"errcode": "M_INVALID_PARAM", "error": str(e)},
+                    send_cors=True,
+                )
+                return
+
+            # The homeserver-wide policy callback below refuses this address
+            # too, but its refusal cannot say why. Running the same check here
+            # first is what lets the app tell the learner their address is
+            # malformed rather than that their domain is not authorized.
+            if not is_valid_email_address(email):
+                respond_with_json(
+                    request,
+                    400,
+                    {
+                        "errcode": "M_INVALID_PARAM",
+                        "error": "Invalid email address",
+                    },
                     send_cors=True,
                 )
                 return
@@ -181,6 +201,13 @@ class RegisterEmailRequestToken(Resource):
                     send_cors=True,
                 )
                 return
+
+            # Limits how often one address may be mailed, which the module's
+            # own per-IP burst above cannot do. Raises LimitExceededError,
+            # answered as a 429 by the SynapseError handler below.
+            await self._identity_handler.ratelimit_request_token_requests(
+                request, "email", email
+            )
 
             existing_user_id = await self._datastores.main.get_user_id_by_threepid(
                 "email", email
@@ -224,6 +251,7 @@ class RegisterEmailRequestToken(Resource):
                 send_cors=True,
             )
 
+        # silent-ok: a SynapseError carries its own status and is answered with it
         except SynapseError as e:
             respond_with_json(
                 request,
@@ -248,5 +276,6 @@ class RegisterEmailRequestToken(Resource):
         try:
             body = request.content.read()
             return json.loads(body.decode("utf-8"))
+        # silent-ok: any failure reading or parsing the body - the caller answers 400
         except Exception:
             return None

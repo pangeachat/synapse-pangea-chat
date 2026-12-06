@@ -1,15 +1,19 @@
 """Mock CMS HTTP server for E2E tests.
 
-Implements Payload-compatible routes for process-token-feedback-logs
-and user-exports, backed by in-memory storage.
+Implements Payload-compatible routes for matrix-users, user-exports,
+activities-v2 (looked up by activity id), media and quest-plans, backed by
+in-memory storage, and the choreographer's activity read
+(``/choreo/v2/activity/<id>?version=``), which a test points the module's
+choreo URL at.
 """
 
 import json
 import threading
+import time
 import uuid
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse
 
 EXPECTED_AUTH_SCHEME = "service-users API-Key "
 
@@ -43,22 +47,22 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
     # --- routing ---
 
     def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/choreo/v2/activity/"):
+            self._handle_choreo_activity(parsed.path.split("/")[-1], parsed.query)
+            return
         if not self._require_service_user_auth():
             return
-        parsed = urlparse(self.path)
-        if parsed.path == "/api/process-token-feedback-logs":
-            self._handle_get_feedback_logs(parsed.query)
+        if parsed.path.startswith("/api/media/"):
+            self._handle_get_media(parsed.path.split("/")[-1])
         elif parsed.path == "/api/matrix-users":
             self._handle_get_matrix_users(parsed.query)
-        else:
-            self._send_json(404, {"error": "Not found"})
-
-    def do_DELETE(self) -> None:
-        if not self._require_service_user_auth():
-            return
-        parsed = urlparse(self.path)
-        if parsed.path == "/api/process-token-feedback-logs":
-            self._handle_delete_feedback_logs(parsed.query)
+        elif parsed.path == "/api/activities-v2":
+            self._handle_get_activities(parsed.query)
+        elif parsed.path.startswith("/api/quest-plans/"):
+            self._handle_get_quest(parsed.path.split("/")[-1])
+        elif parsed.path == "/api/engagement-copy":
+            self._handle_get_engagement_copy(parsed.query)
         else:
             self._send_json(404, {"error": "Not found"})
 
@@ -68,6 +72,10 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/user-exports":
             self._handle_create_export()
+        elif parsed.path == "/api/contacts/refusal":
+            self._handle_contact_refusal()
+        elif parsed.path == "/api/contacts/verified":
+            self._handle_contact_verified()
         else:
             self._send_json(404, {"error": "Not found"})
 
@@ -80,43 +88,6 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "Not found"})
 
-    # --- feedback-logs handlers ---
-
-    def _handle_get_feedback_logs(self, query_string: str) -> None:
-        qs = parse_qs(query_string)
-        user_id = qs.get("where[req.user_id][equals]", [None])[0]
-        page = int(qs.get("page", ["1"])[0])
-        limit = int(qs.get("limit", ["100"])[0])
-
-        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
-        all_logs = state.get_logs(user_id) if user_id else []
-
-        start = (page - 1) * limit
-        end = start + limit
-        page_docs = all_logs[start:end]
-        has_next = end < len(all_logs)
-
-        self._send_json(
-            200,
-            {
-                "docs": page_docs,
-                "totalDocs": len(all_logs),
-                "hasNextPage": has_next,
-                "nextPage": page + 1 if has_next else None,
-                "page": page,
-                "limit": limit,
-            },
-        )
-
-    def _handle_delete_feedback_logs(self, query_string: str) -> None:
-        qs = parse_qs(query_string)
-        user_id = qs.get("where[req.user_id][equals]", [None])[0]
-
-        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
-        deleted = state.delete_logs(user_id) if user_id else []
-
-        self._send_json(200, {"docs": deleted})
-
     def _handle_get_matrix_users(self, query_string: str) -> None:
         qs = parse_qs(query_string)
         username = qs.get("where[username][equals]", [None])[0]
@@ -124,6 +95,117 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
         state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
         docs = state.get_matrix_users(username)
         self._send_json(200, {"docs": docs})
+
+    # --- activities-v2 and quest-plans handlers ---
+
+    def _handle_get_activities(self, query_string: str) -> None:
+        """Answers the lookup of one activity's canonical row by its id."""
+        qs = parse_qs(query_string)
+        activity_id = qs.get("where[res.plan.activity_id][equals]", [None])[0]
+        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
+        status, delay_seconds = state.activity_fault(activity_id)
+        if delay_seconds:
+            time.sleep(delay_seconds)
+        if status is not None:
+            self._send_json(status, {"errors": [{"message": "CMS fault"}]})
+            return
+        self._send_json(200, {"docs": state.get_activities(activity_id)})
+
+    def _handle_get_media(self, upload_id: str) -> None:
+        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
+        found = state.get_media(unquote(upload_id))
+        if found is None:
+            self._send_json(404, {"errors": [{"message": "Not found"}]})
+            return
+        doc, delay_seconds = found
+        if delay_seconds:
+            time.sleep(delay_seconds)
+        self._send_json(200, doc)
+
+    def _handle_choreo_activity(self, activity_id: str, query_string: str) -> None:
+        """The choreographer's read of one activity at a pinned version: the
+        pinned version when it is one of the activity's, else the latest with
+        ``used_fallback_version``. Any Matrix token is accepted, as choreo
+        checks it against the homeserver."""
+        if not self.headers.get("Authorization", "").startswith("Bearer "):
+            self._send_json(401, {"detail": "Unauthorized"})
+            return
+        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
+        versions = state.get_activity_versions(unquote(activity_id))
+        if not versions:
+            self._send_json(404, {"detail": "No canonical activity"})
+            return
+        requested = parse_qs(query_string).get("version", [""])[0]
+        known = requested in versions
+        self._send_json(
+            200,
+            {
+                "plan": {},
+                "version_id": requested if known else versions[0],
+                "requested_version_id": requested or None,
+                "used_fallback_version": bool(requested) and not known,
+            },
+        )
+
+    def _handle_get_quest(self, quest_id: str) -> None:
+        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
+        quest = state.get_quest(quest_id)
+        if quest is None:
+            self._send_json(404, {"errors": [{"message": "Not found"}]})
+        else:
+            self._send_json(200, quest)
+
+    def _handle_get_engagement_copy(self, query_string: str) -> None:
+        """A listing by key, as Payload answers ``where[key][equals]``; a seeded
+        document is a published one."""
+        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
+        with state._lock:
+            status = state.engagement_copy_status
+            state.engagement_copy_asks.append(query_string)
+            key = parse_qs(query_string).get("where[key][equals]", [""])[0]
+            doc = state.engagement_copy.get(key)
+        if status != 200:
+            self._send_json(status, {"errors": [{"message": "unavailable"}]})
+        else:
+            self._send_json(200, {"docs": [doc] if doc is not None else []})
+
+    # --- contacts/refusal (the CMS's answer to Synapse) ---
+
+    def _handle_contact_refusal(self) -> None:
+        state: _MockCmsState = self.server._state  # type: ignore[attr-defined]
+        body = self._read_json_body()
+        state.record_refusal_ask(self.headers.get("Authorization", ""), body)
+        if state.refusal_status != 200:
+            self._send_json(state.refusal_status, {"error": "unavailable"})
+            return
+        emails = [str(e).strip().lower() for e in body.get("emails") or []]
+        category = body.get("category")
+        refused = suppressed = False
+        for email in emails:
+            contact = state.contact_refusals.get(email)
+            if contact is None:
+                continue
+            refused = refused or category in contact["categories"]
+            suppressed = suppressed or contact["suppressed"]
+        self._send_json(200, {"refused": refused, "suppressed": suppressed})
+
+    # --- contacts/verified: is a verified educator at any of these addresses ---
+
+    def _handle_contact_verified(self) -> None:
+        state: _MockCmsState = self.server._state  # type: ignore[attr-defined]
+        body = self._read_json_body()
+        emails = [str(e).strip().lower() for e in body.get("emails") or []]
+        state.verified_asks.append(emails)
+        if state.verified_status != 200:
+            self._send_json(state.verified_status, {"error": "unavailable"})
+            return
+        if not emails or len(emails) > 20:
+            self._send_json(400, {"error": "emails_required"})
+            return
+        hit = any(email in state.verified_emails for email in emails)
+        self._send_json(
+            200, {"verified": hit, "granted_at": "2026-11-01" if hit else None}
+        )
 
     # --- user-exports handlers ---
 
@@ -178,18 +260,45 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
 
 
 class _MockCmsState:
-    """Thread-safe in-memory store for feedback logs, matrix users, and exports."""
+    """Thread-safe in-memory store for matrix users and exports."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._logs: Dict[str, List[Dict[str, Any]]] = {}
         self._matrix_users_by_username: Dict[str, Dict[str, Any]] = {}
         self._matrix_users_by_id: Dict[str, Dict[str, Any]] = {}
         self._exports_by_id: Dict[str, Dict[str, Any]] = {}
+        self.contact_refusals: Dict[str, Dict[str, Any]] = {}
+        self.refusal_asks: List[Tuple[str, Dict[str, Any]]] = []
+        self.refusal_status = 200
+        self.verified_emails: set = set()
+        self.verified_asks: List[List[str]] = []
+        self.verified_status = 200
+        self._activities_by_id: Dict[str, List[Dict[str, Any]]] = {}
+        self._activity_faults: Dict[str, Tuple[Optional[int], float]] = {}
+        self._quests_by_id: Dict[str, Dict[str, Any]] = {}
+        self.engagement_copy: Dict[str, Dict[str, Any]] = {}
+        self.engagement_copy_asks: List[str] = []
+        self.engagement_copy_status = 200
+        self._activity_versions: Dict[str, List[str]] = {}
+        self._media_by_id: Dict[str, Tuple[Dict[str, Any], float]] = {}
 
-    def seed(self, user_id: str, logs: List[Dict[str, Any]]) -> None:
+    def seed_activity_versions(self, activity_id: str, versions: List[str]) -> None:
         with self._lock:
-            self._logs.setdefault(user_id, []).extend(logs)
+            self._activity_versions[activity_id] = list(versions)
+
+    def get_activity_versions(self, activity_id: str) -> List[str]:
+        with self._lock:
+            return list(self._activity_versions.get(activity_id, []))
+
+    def seed_media(
+        self, upload_id: str, doc: Dict[str, Any], delay_seconds: float
+    ) -> None:
+        with self._lock:
+            self._media_by_id[upload_id] = (dict(doc), delay_seconds)
+
+    def get_media(self, upload_id: str) -> Optional[Tuple[Dict[str, Any], float]]:
+        with self._lock:
+            return self._media_by_id.get(upload_id)
 
     def seed_matrix_user(self, username: str) -> Dict[str, Any]:
         with self._lock:
@@ -208,6 +317,38 @@ class _MockCmsState:
                 return []
             doc = self._matrix_users_by_username.get(username)
             return [dict(doc)] if doc is not None else []
+
+    def seed_activity(self, doc: Dict[str, Any]) -> None:
+        """Adds an ``activities-v2`` row; a second row for one activity id is
+        kept, so a lookup can answer two."""
+        activity_id = doc["res"]["plan"]["activity_id"]
+        with self._lock:
+            self._activities_by_id.setdefault(activity_id, []).append(dict(doc))
+
+    def get_activities(self, activity_id: Optional[str]) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [
+                dict(doc) for doc in self._activities_by_id.get(activity_id or "", [])
+            ]
+
+    def set_activity_fault(
+        self, activity_id: str, status: Optional[int], delay_seconds: float
+    ) -> None:
+        with self._lock:
+            self._activity_faults[activity_id] = (status, delay_seconds)
+
+    def activity_fault(self, activity_id: Optional[str]) -> Tuple[Optional[int], float]:
+        with self._lock:
+            return self._activity_faults.get(activity_id or "", (None, 0.0))
+
+    def seed_quest(self, quest: Dict[str, Any]) -> None:
+        with self._lock:
+            self._quests_by_id[quest["id"]] = dict(quest)
+
+    def get_quest(self, quest_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            quest = self._quests_by_id.get(quest_id)
+            return dict(quest) if quest is not None else None
 
     def has_matrix_user_id(self, matrix_user_id: str) -> bool:
         with self._lock:
@@ -267,6 +408,10 @@ class _MockCmsState:
 
             return dict(doc)
 
+    def record_refusal_ask(self, authorization: str, body: Dict[str, Any]) -> None:
+        with self._lock:
+            self.refusal_asks.append((authorization, body))
+
     def get_exports_for_matrix_user_id(
         self, matrix_user_id: str
     ) -> List[Dict[str, Any]]:
@@ -277,20 +422,11 @@ class _MockCmsState:
                 if doc.get("user") == matrix_user_id
             ]
 
-    def get_logs(self, user_id: Optional[str]) -> List[Dict[str, Any]]:
-        with self._lock:
-            if user_id is None:
-                return []
-            return list(self._logs.get(user_id, []))
 
-    def delete_logs(self, user_id: Optional[str]) -> List[Dict[str, Any]]:
-        with self._lock:
-            if user_id is None:
-                return []
-            return self._logs.pop(user_id, [])
-
-    def get_remaining_logs(self, user_id: str) -> List[Dict[str, Any]]:
-        return self.get_logs(user_id)
+class _CmsHttpServer(ThreadingHTTPServer):
+    # A class tapping at once opens many connections together; the default
+    # backlog of 5 resets the rest, which a real CMS would not.
+    request_queue_size = 64
 
 
 class MockCmsServer:
@@ -298,11 +434,8 @@ class MockCmsServer:
 
     def __init__(self) -> None:
         self._state = _MockCmsState()
-        self._server: Optional[HTTPServer] = None
+        self._server: Optional[_CmsHttpServer] = None
         self._thread: Optional[threading.Thread] = None
-
-    def seed_feedback_logs(self, user_id: str, logs: List[Dict[str, Any]]) -> None:
-        self._state.seed(user_id, logs)
 
     def seed_matrix_user(self, username: str) -> Dict[str, Any]:
         return self._state.seed_matrix_user(username)
@@ -312,12 +445,83 @@ class MockCmsServer:
     ) -> List[Dict[str, Any]]:
         return self._state.get_exports_for_matrix_user_id(matrix_user_id)
 
-    def get_remaining_logs(self, user_id: str) -> List[Dict[str, Any]]:
-        return self._state.get_remaining_logs(user_id)
+    def seed_activity(self, doc: Dict[str, Any]) -> None:
+        self._state.seed_activity(doc)
+
+    def set_contact_refusal(
+        self, address: str, categories=(), *, suppressed: bool = False
+    ) -> None:
+        """The contact holding ``address`` refuses ``categories``."""
+        self._state.contact_refusals[address.lower()] = {
+            "categories": set(categories),
+            "suppressed": suppressed,
+        }
+
+    def verify_educator(self, address: str) -> None:
+        """A contact at ``address`` is a verified educator."""
+        self._state.verified_emails.add(address.strip().lower())
+
+    def set_verified_status(self, status: int) -> None:
+        """Answer every verified ask with ``status``: a CMS that is failing."""
+        self._state.verified_status = status
+
+    def set_refusal_status(self, status: int) -> None:
+        """Answer every refusal ask with ``status``: a CMS that is failing."""
+        self._state.refusal_status = status
+
+    @property
+    def refusal_asks(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """Each refusal ask as (Authorization header, body)."""
+        return list(self._state.refusal_asks)
+
+    def seed_quest(self, quest: Dict[str, Any]) -> None:
+        self._state.seed_quest(quest)
+
+    def seed_engagement_copy(self, key: str, email: Optional[Dict[str, Any]]) -> None:
+        """Publish a notice's email copy, or with None unpublish it."""
+        with self._state._lock:
+            if email is None:
+                self._state.engagement_copy.pop(key, None)
+            else:
+                self._state.engagement_copy[key] = {
+                    "key": key,
+                    "_status": "published",
+                    "copies": [{"copy_key": key.split("/")[-1], "email": email}],
+                }
+
+    def set_engagement_copy_status(self, status: int) -> None:
+        with self._state._lock:
+            self._state.engagement_copy_status = status
+
+    def engagement_copy_asks(self) -> List[str]:
+        with self._state._lock:
+            return list(self._state.engagement_copy_asks)
+
+    def seed_activity_versions(self, activity_id: str, versions: List[str]) -> None:
+        """The versions choreo knows for an activity, latest first."""
+        self._state.seed_activity_versions(activity_id, versions)
+
+    def seed_media(
+        self, upload_id: str, doc: Dict[str, Any], *, delay_seconds: float = 0.0
+    ) -> None:
+        """A ``media`` row, answered after ``delay_seconds``."""
+        self._state.seed_media(upload_id, doc, delay_seconds)
+
+    def set_activity_fault(
+        self,
+        activity_id: str,
+        *,
+        status: Optional[int] = None,
+        delay_seconds: float = 0.0,
+    ) -> None:
+        """Answer ``status`` for this activity's lookup, after waiting
+        ``delay_seconds``: a CMS that is down or slow."""
+        self._state.set_activity_fault(activity_id, status, delay_seconds)
 
     def start(self) -> str:
         """Start the server and return its base URL (e.g. http://127.0.0.1:PORT)."""
-        self._server = HTTPServer(("127.0.0.1", 0), _MockCmsHandler)
+        # Threaded, so a request held open (a slow CMS) never stalls the rest.
+        self._server = _CmsHttpServer(("127.0.0.1", 0), _MockCmsHandler)
         self._server._state = self._state  # type: ignore[attr-defined]
         port = self._server.server_address[1]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)

@@ -22,8 +22,8 @@ from synapse.api.errors import (
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
+from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from twisted.internet import defer
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.user_directory_search.is_rate_limited import is_rate_limited
@@ -51,7 +51,7 @@ class UserDirectorySearch(Resource):
     # ── Twisted entry-point ──────────────────────────────────────────
 
     def render_POST(self, request: SynapseRequest):
-        defer.ensureDeferred(self._async_render_POST(request))
+        run_in_background(self._async_render_POST, request)
         return server.NOT_DONE_YET
 
     # ── Async handler ────────────────────────────────────────────────
@@ -118,6 +118,9 @@ class UserDirectorySearch(Resource):
                 whitelist_requester_id_patterns=(
                     self._config.limit_user_directory_whitelist_requester_id_patterns
                 ),
+                whitelist_candidate_user_id_patterns=(
+                    self._config.limit_user_directory_whitelist_candidate_user_id_patterns
+                ),
                 show_locked_users=self._api._hs.config.userdirectory.show_locked_users,
             )
 
@@ -157,5 +160,6 @@ class UserDirectorySearch(Resource):
             if not isinstance(parsed, dict):
                 return None
             return parsed
+        # silent-ok: any failure reading or parsing the body - the caller answers 400
         except Exception:
             return None

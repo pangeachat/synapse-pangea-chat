@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 import time
@@ -8,7 +9,17 @@ from typing import Any, Dict, List, Optional, Set
 from synapse.module_api import ModuleApi
 from synapse.storage.databases.main.room import RoomStore
 
-logger = logging.getLogger("synapse_pangea_chat.user_activity.get_users")
+logger = logging.getLogger("synapse.module.synapse_pangea_chat.user_activity.get_users")
+
+USER_ACTIVITY_SORT_BY_VALUES = {
+    "user_id",
+    "last_login_ts",
+    "last_message_ts",
+    "latest_activity",
+}
+USER_ACTIVITY_SORT_ORDER_VALUES = {"asc", "desc"}
+DEFAULT_USER_ACTIVITY_SORT_BY = "user_id"
+DEFAULT_USER_ACTIVITY_SORT_ORDER = "asc"
 
 
 async def get_users(
@@ -22,8 +33,14 @@ async def get_users(
     notification_cooldown_ms: Optional[int] = None,
     bot_user_id: Optional[str] = None,
     api: Optional[ModuleApi] = None,
+    sort_by: str = DEFAULT_USER_ACTIVITY_SORT_BY,
+    sort_order: str = DEFAULT_USER_ACTIVITY_SORT_ORDER,
 ) -> Dict[str, Any]:
     """Return paginated list of local users with basic activity metadata.
+
+    The activity times come from ``pangea_user_activity``, the table the module keeps up to date
+    (``activity_cache``): no call aggregates ``user_ips`` or scans ``events``. A user with no row
+    there has no recorded activity (0).
 
     Filter params (all optional, composable):
       user_ids               - restrict to these user IDs
@@ -32,9 +49,14 @@ async def get_users(
                                is older than this many days, or who have no activity
       notification_cooldown_ms - exclude users who have a p.room.notice from
                                bot_user_id in their bot DM room within the last N ms.
-                               Requires api and bot_user_id to be set.
-                               WARNING: performs O(N candidates) account-data lookups
-                               when no user_ids/course_ids narrow the set.
+                               Requires api and bot_user_id to be set. Resolved with
+                               two set-based queries regardless of candidate count,
+                               then applied as a SQL exclusion so counting and
+                               pagination stay in the database.
+
+    Sort params are opt-in and non-breaking. Defaults preserve the historical
+    user_id ascending order. latest_activity means max(last_login_ts,
+    last_message_ts).
 
     When user_ids and course_ids are both provided the result is their intersection.
 
@@ -43,7 +65,7 @@ async def get_users(
     Response shape:
         {
             "docs": [ { user_id, display_name, last_login_ts,
-                        last_message_ts } , … ],
+                        last_message_ts, latest_activity_ts } , … ],
             "page": 1,
             "limit": 50,
             "totalDocs": 200,
@@ -52,6 +74,16 @@ async def get_users(
 
     Course memberships are available via the separate user_courses endpoint.
     """
+    sort_by = (
+        sort_by
+        if sort_by in USER_ACTIVITY_SORT_BY_VALUES
+        else DEFAULT_USER_ACTIVITY_SORT_BY
+    )
+    sort_order = (
+        sort_order
+        if sort_order in USER_ACTIVITY_SORT_ORDER_VALUES
+        else DEFAULT_USER_ACTIVITY_SORT_ORDER
+    )
 
     # ------------------------------------------------------------------
     # Step 1 — resolve id_filter from user_ids / course_ids
@@ -82,7 +114,22 @@ async def get_users(
     # else id_filter remains None → no ID filter
 
     # ------------------------------------------------------------------
-    # Step 2 — build shared WHERE clause and CTE fragments
+    # Step 2 — resolve recently-notified exclusions
+    # ------------------------------------------------------------------
+    # Resolved up front as a set so the cooldown becomes an ordinary SQL
+    # predicate. That keeps COUNT and LIMIT/OFFSET in the database instead of
+    # forcing a full candidate fetch and in-Python pagination.
+    excluded_user_ids: Set[str] = set()
+    if notification_cooldown_ms is not None:
+        excluded_user_ids = await _recently_notified_user_ids(
+            room_store=room_store,
+            api=api,
+            bot_user_id=bot_user_id,
+            cooldown_threshold_ms=int(time.time() * 1000) - notification_cooldown_ms,
+        )
+
+    # ------------------------------------------------------------------
+    # Step 3 — build the shared WHERE clause
     # ------------------------------------------------------------------
     # inactive_days threshold: epoch-ms before which last activity must fall
     inactivity_threshold_ms: Optional[int] = None
@@ -109,284 +156,64 @@ async def get_users(
 
         if inactivity_threshold_ms is not None:
             clauses.append(
-                "COALESCE(ll.last_login_ts, 0) < ?"
-                " AND COALESCE(lm.last_message_ts, 0) < ?"
+                "COALESCE(a.last_login_ts, 0) < ?"
+                " AND COALESCE(a.last_message_ts, 0) < ?"
             )
             args.extend([inactivity_threshold_ms, inactivity_threshold_ms])
+
+        if excluded_user_ids:
+            excluded_placeholders = ",".join(["?" for _ in excluded_user_ids])
+            clauses.append(f"u.name NOT IN ({excluded_placeholders})")
+            args.extend(sorted(excluded_user_ids))  # sort for stable query plans
 
         if clauses:
             return " AND " + " AND ".join(clauses), args
         return "", args
 
-    needs_inactive_ctes = inactivity_threshold_ms is not None
-
-    def _inactive_ctes() -> str:
-        return """
-    WITH last_logins AS (
-        SELECT user_id, MAX(last_seen) AS last_login_ts
-        FROM user_ips
-        GROUP BY user_id
-    ),
-    last_messages AS (
-        SELECT sender, MAX(origin_server_ts) AS last_message_ts
-        FROM events
-        WHERE type = 'm.room.message'
-        GROUP BY sender
-    )
-    """
-
-    def _login_cte() -> str:
-        return """
-    WITH last_logins AS (
-        SELECT user_id, MAX(last_seen) AS last_login_ts
-        FROM user_ips
-        GROUP BY user_id
-    )
-    """
-
     # ------------------------------------------------------------------
-    # Path A — no notification_cooldown_ms: SQL handles count + pagination
+    # Step 4 — count + page entirely in SQL, over the kept activity table
     # ------------------------------------------------------------------
-    if notification_cooldown_ms is None:
-        extra_where, filter_args = _build_extra_where()
-
-        if needs_inactive_ctes:
-            count_query = f"""
-            {_inactive_ctes()}
-            SELECT COUNT(*)
-            FROM users u
-            LEFT JOIN last_logins ll ON ll.user_id = u.name
-            LEFT JOIN last_messages lm ON lm.sender = u.name
-            WHERE u.deactivated = 0 AND u.is_guest = 0{extra_where}
-            """
-        else:
-            count_query = f"""
-            SELECT COUNT(*)
-            FROM users u
-            WHERE u.deactivated = 0 AND u.is_guest = 0{extra_where}
-            """
-
-        count_rows = await room_store.db_pool.execute(
-            "get_users_count", count_query, *filter_args
-        )
-        total_docs: int = count_rows[0][0] if count_rows else 0
-
-        max_page = max(1, math.ceil(total_docs / limit))
-        if page < 1:
-            page = 1
-        if page > max_page:
-            page = max_page
-        offset = (page - 1) * limit
-
-        if needs_inactive_ctes:
-            users_query = f"""
-            {_inactive_ctes()}
-            SELECT
-                u.name AS user_id,
-                p.displayname AS display_name,
-                COALESCE(ll.last_login_ts, 0) AS last_login_ts,
-                COALESCE(lm.last_message_ts, 0) AS last_message_ts
-            FROM users u
-            LEFT JOIN profiles p ON p.full_user_id = u.name
-            LEFT JOIN last_logins ll ON ll.user_id = u.name
-            LEFT JOIN last_messages lm ON lm.sender = u.name
-            WHERE u.deactivated = 0 AND u.is_guest = 0{extra_where}
-            ORDER BY u.name
-            LIMIT ? OFFSET ?
-            """
-            user_rows = await room_store.db_pool.execute(
-                "get_users_page", users_query, *filter_args, limit, offset
-            )
-        else:
-            users_query = f"""
-            {_login_cte()}
-            SELECT
-                u.name AS user_id,
-                p.displayname AS display_name,
-                COALESCE(ll.last_login_ts, 0) AS last_login_ts
-            FROM users u
-            LEFT JOIN profiles p ON p.full_user_id = u.name
-            LEFT JOIN last_logins ll ON ll.user_id = u.name
-            WHERE u.deactivated = 0 AND u.is_guest = 0{extra_where}
-            ORDER BY u.name
-            LIMIT ? OFFSET ?
-            """
-            user_rows = await room_store.db_pool.execute(
-                "get_users_page", users_query, *filter_args, limit, offset
-            )
-
-        if not user_rows:
-            return {
-                "docs": [],
-                "page": page,
-                "limit": limit,
-                "totalDocs": total_docs,
-                "maxPage": max_page,
-            }
-
-        users: List[Dict[str, Any]] = []
-        page_user_ids: List[str] = []
-
-        if needs_inactive_ctes:
-            for row in user_rows:
-                uid, display_name, last_login_ts, last_message_ts = row
-                users.append(
-                    {
-                        "user_id": uid,
-                        "display_name": display_name,
-                        "last_login_ts": last_login_ts or 0,
-                        "last_message_ts": last_message_ts or 0,
-                    }
-                )
-                page_user_ids.append(uid)
-        else:
-            for row in user_rows:
-                uid, display_name, last_login_ts = row
-                users.append(
-                    {
-                        "user_id": uid,
-                        "display_name": display_name,
-                        "last_login_ts": last_login_ts or 0,
-                        "last_message_ts": 0,
-                    }
-                )
-                page_user_ids.append(uid)
-
-            # Fetch last message ts separately (path A without inactive filter)
-            user_placeholders = ",".join(["?" for _ in page_user_ids])
-            last_message_query = f"""
-            SELECT e.sender, MAX(e.origin_server_ts) AS last_message_ts
-            FROM events e
-            WHERE e.type = 'm.room.message'
-              AND e.sender IN ({user_placeholders})
-            GROUP BY e.sender
-            """
-            message_rows = await room_store.db_pool.execute(
-                "get_users_last_message", last_message_query, *page_user_ids
-            )
-            users_by_id = {u["user_id"]: u for u in users}
-            for row in message_rows:
-                sender, last_message_ts = row
-                if sender in users_by_id:
-                    users_by_id[sender]["last_message_ts"] = last_message_ts or 0
-
-        return {
-            "docs": users,
-            "page": page,
-            "limit": limit,
-            "totalDocs": total_docs,
-            "maxPage": max_page,
-        }
-
-    # ------------------------------------------------------------------
-    # Path B — notification_cooldown_ms: full-scan then per-user filter
-    # ------------------------------------------------------------------
-    # 1. Fetch all matching candidate user IDs (SQL-filtered, no LIMIT)
     extra_where, filter_args = _build_extra_where()
 
-    if needs_inactive_ctes:
-        candidates_query = f"""
-        {_inactive_ctes()}
-        SELECT u.name
-        FROM users u
-        LEFT JOIN last_logins ll ON ll.user_id = u.name
-        LEFT JOIN last_messages lm ON lm.sender = u.name
-        WHERE u.deactivated = 0 AND u.is_guest = 0{extra_where}
-        ORDER BY u.name
-        """
-    else:
-        candidates_query = f"""
-        SELECT u.name
-        FROM users u
-        WHERE u.deactivated = 0 AND u.is_guest = 0{extra_where}
-        ORDER BY u.name
-        """
-
-    candidate_rows = await room_store.db_pool.execute(
-        "get_users_candidates", candidates_query, *filter_args
+    count_query = f"""
+    SELECT COUNT(*)
+    FROM users u
+    LEFT JOIN pangea_user_activity a ON a.user_id = u.name
+    WHERE u.deactivated = 0 AND u.is_guest = 0{extra_where}
+    """
+    count_rows = await room_store.db_pool.execute(
+        "get_users_count", count_query, *filter_args
     )
-    candidate_ids: List[str] = [row[0] for row in candidate_rows]
+    total_docs: int = count_rows[0][0] if count_rows else 0
 
-    # 2. Filter by notification cooldown
-    cooldown_threshold_ms = int(time.time() * 1000) - notification_cooldown_ms
-    filtered_ids: List[str] = []
-
-    for uid in candidate_ids:
-        recently_notified = await _user_recently_notified(
-            room_store=room_store,
-            api=api,
-            user_id=uid,
-            bot_user_id=bot_user_id,
-            cooldown_threshold_ms=cooldown_threshold_ms,
-        )
-        if not recently_notified:
-            filtered_ids.append(uid)
-
-    # 3. Paginate in Python now that we have the exact filtered list
-    total_docs = len(filtered_ids)
     max_page = max(1, math.ceil(total_docs / limit))
     if page < 1:
         page = 1
     if page > max_page:
         page = max_page
+    offset = (page - 1) * limit
 
-    page_ids = filtered_ids[(page - 1) * limit : page * limit]
-
-    if not page_ids:
-        return {
-            "docs": [],
-            "page": page,
-            "limit": limit,
-            "totalDocs": total_docs,
-            "maxPage": max_page,
-        }
-
-    # 4. Fetch display_name + last_login_ts + last_message_ts for page_ids
-    page_placeholders = ",".join(["?" for _ in page_ids])
-    page_users_query = f"""
-    {_login_cte()}
+    users_query = f"""
     SELECT
         u.name AS user_id,
         p.displayname AS display_name,
-        COALESCE(ll.last_login_ts, 0) AS last_login_ts
+        COALESCE(a.last_login_ts, 0) AS last_login_ts,
+        COALESCE(a.last_message_ts, 0) AS last_message_ts,
+        GREATEST(
+            COALESCE(a.last_login_ts, 0),
+            COALESCE(a.last_message_ts, 0)
+        ) AS latest_activity_ts
     FROM users u
     LEFT JOIN profiles p ON p.full_user_id = u.name
-    LEFT JOIN last_logins ll ON ll.user_id = u.name
-    WHERE u.name IN ({page_placeholders})
-    ORDER BY u.name
+    LEFT JOIN pangea_user_activity a ON a.user_id = u.name
+    WHERE u.deactivated = 0 AND u.is_guest = 0{extra_where}
+    ORDER BY {_sql_order_by(sort_by, sort_order)}
+    LIMIT ? OFFSET ?
     """
-    page_user_rows = await room_store.db_pool.execute(
-        "get_users_page_b", page_users_query, *page_ids
+    user_rows = await room_store.db_pool.execute(
+        "get_users_page", users_query, *filter_args, limit, offset
     )
-
-    users = []
-    for row in page_user_rows:
-        uid, display_name, last_login_ts = row
-        users.append(
-            {
-                "user_id": uid,
-                "display_name": display_name,
-                "last_login_ts": last_login_ts or 0,
-                "last_message_ts": 0,
-            }
-        )
-
-    # Fetch last message ts
-    last_message_query = f"""
-    SELECT e.sender, MAX(e.origin_server_ts) AS last_message_ts
-    FROM events e
-    WHERE e.type = 'm.room.message'
-      AND e.sender IN ({page_placeholders})
-    GROUP BY e.sender
-    """
-    message_rows = await room_store.db_pool.execute(
-        "get_users_last_message_b", last_message_query, *page_ids
-    )
-    users_by_id = {u["user_id"]: u for u in users}
-    for row in message_rows:
-        sender, last_message_ts = row
-        if sender in users_by_id:
-            users_by_id[sender]["last_message_ts"] = last_message_ts or 0
+    users = [_user_from_activity_row(row) for row in user_rows]
 
     return {
         "docs": users,
@@ -397,53 +224,122 @@ async def get_users(
     }
 
 
-async def _user_recently_notified(
+async def _recently_notified_user_ids(
     *,
     room_store: RoomStore,
     api: Optional[ModuleApi],
-    user_id: str,
     bot_user_id: Optional[str],
     cooldown_threshold_ms: int,
-) -> bool:
-    """Return True if the user has a p.room.notice from bot_user_id in their
-    bot DM room with an origin_server_ts > cooldown_threshold_ms.
+) -> Set[str]:
+    """Return local users notified by bot_user_id since cooldown_threshold_ms.
 
-    Returns False (do not exclude) when api/bot_user_id are None or when no
-    bot DM rooms are found.
+    A user counts as notified when bot_user_id sent a p.room.notice newer than
+    the threshold into a room the user lists under bot_user_id in their m.direct
+    account data.
+
+    Two queries total, independent of how many users are being considered:
+    the notice lookup is scoped by sender and timestamp (so it never scans the
+    whole events table), and it runs first because an empty result makes the
+    account-data read unnecessary.
+
+    Returns an empty set (exclude nobody) when api or bot_user_id are unset.
     """
     if api is None or not bot_user_id:
-        return False
+        return set()
 
-    try:
-        m_direct = await api.account_data_manager.get_global(user_id, "m.direct")
-    except Exception:
-        logger.debug(
-            "Could not fetch m.direct account data for %s, treating as not notified",
-            user_id,
-        )
-        return False
-
-    if not m_direct:
-        return False
-
-    bot_dm_rooms: List[str] = m_direct.get(bot_user_id, [])
-    if not bot_dm_rooms:
-        return False
-
-    room_placeholders = ",".join(["?" for _ in bot_dm_rooms])
-    notice_query = f"""
-    SELECT 1 FROM events
-    WHERE room_id IN ({room_placeholders})
-      AND sender = ?
-      AND type = 'p.room.notice'
-      AND origin_server_ts > ?
-    LIMIT 1
-    """
-    notice_rows = await room_store.db_pool.execute(
-        "get_users_recent_notice",
-        notice_query,
-        *bot_dm_rooms,
+    notified_room_rows = await room_store.db_pool.execute(
+        "get_users_recent_bot_notice_rooms",
+        """
+        SELECT DISTINCT room_id
+        FROM events
+        WHERE sender = ?
+          AND type = 'p.room.notice'
+          AND origin_server_ts > ?
+        """,
         bot_user_id,
         cooldown_threshold_ms,
     )
-    return bool(notice_rows)
+    notified_rooms: Set[str] = {row[0] for row in notified_room_rows}
+    if not notified_rooms:
+        return set()
+
+    direct_rows = await room_store.db_pool.execute(
+        "get_users_direct_account_data",
+        """
+        SELECT user_id, content
+        FROM account_data
+        WHERE account_data_type = 'm.direct'
+        """,
+    )
+
+    notified_users: Set[str] = set()
+    for user_id, content in direct_rows:
+        bot_rooms = _bot_dm_rooms(user_id, content, bot_user_id)
+        if any(room_id in notified_rooms for room_id in bot_rooms):
+            notified_users.add(user_id)
+    return notified_users
+
+
+def _bot_dm_rooms(user_id: str, content: Any, bot_user_id: str) -> List[str]:
+    """Return the room IDs a user lists under bot_user_id in m.direct content.
+
+    Unparsable or unexpectedly shaped account data yields no rooms, which means
+    the user is not excluded — matching the previous per-user lookup, which
+    treated a failed fetch as "not notified".
+    """
+    if not content:
+        return []
+    if isinstance(content, (str, bytes, bytearray)):
+        try:
+            parsed = json.loads(content)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Could not parse m.direct account data for %s, treating as not notified",
+                user_id,
+            )
+            return []
+    else:
+        parsed = content
+
+    if not isinstance(parsed, dict):
+        return []
+
+    bot_rooms = parsed.get(bot_user_id)
+    if not isinstance(bot_rooms, list):
+        return []
+    return [room_id for room_id in bot_rooms if isinstance(room_id, str)]
+
+
+def _sql_order_by(sort_by: str, sort_order: str) -> str:
+    direction = _sql_direction(sort_order)
+    if sort_by == "user_id":
+        return f"u.name {direction}"
+    if sort_by == "last_login_ts":
+        return f"COALESCE(a.last_login_ts, 0) {direction}, u.name ASC"
+    if sort_by == "last_message_ts":
+        return f"COALESCE(a.last_message_ts, 0) {direction}, u.name ASC"
+    if sort_by == "latest_activity":
+        return (
+            "GREATEST(COALESCE(a.last_login_ts, 0), "
+            f"COALESCE(a.last_message_ts, 0)) {direction}, u.name ASC"
+        )
+    raise ValueError(f"Unsupported user_activity sort_by: {sort_by}")
+
+
+def _sql_direction(sort_order: str) -> str:
+    if sort_order == "asc":
+        return "ASC"
+    if sort_order == "desc":
+        return "DESC"
+    raise ValueError(f"Unsupported user_activity sort_order: {sort_order}")
+
+
+def _user_from_activity_row(row: Any) -> Dict[str, Any]:
+    uid, display_name, last_login_ts, last_message_ts, latest_activity_ts = row
+    return {
+        "user_id": uid,
+        "display_name": display_name,
+        "last_login_ts": last_login_ts or 0,
+        "last_message_ts": last_message_ts or 0,
+        "latest_activity_ts": latest_activity_ts or 0,
+    }

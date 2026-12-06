@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import zipfile
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Sequence, cast
 from urllib.parse import quote
 
 from synapse.api.errors import (
@@ -21,15 +21,16 @@ from synapse.handlers.admin import ExfiltrationWriter
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
+from synapse.logging.context import make_deferred_yieldable, run_in_background
 from synapse.media.filepath import MediaFilePaths
 from synapse.metrics.background_process_metrics import run_as_background_process
 from synapse.module_api import ModuleApi
 from synapse.types import JsonMapping, StateMap
-from twisted.internet import defer
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.export_user_data.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.schema_lock import lock_schema
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -39,6 +40,11 @@ logger = logging.getLogger("synapse.module.synapse_pangea_chat.export_user_data"
 SCHEDULE_TABLE = "pangea_export_user_data_schedule"
 VALID_ACTIONS = {"schedule", "cancel", "force", "status"}
 CMS_AUTH_COLLECTION = "service-users"
+
+# A scheduled export is retried at most this many times before the schedule
+# is dropped as terminally failed.
+MAX_SCHEDULE_ATTEMPTS = 5
+
 _RUN_AS_BG_SUPPORTS_SERVER_NAME = (
     "server_name" in inspect.signature(run_as_background_process).parameters
 )
@@ -80,9 +86,14 @@ class JsonExfiltrationWriter(ExfiltrationWriter):
             "media_ids": [],
         }
 
-    def write_events(self, room_id: str, events: List[EventBase]) -> None:
+    def write_events(self, room_id: str, events: Sequence[Any]) -> None:
+        # Synapse >=1.150 passes FilteredEvent wrappers (the event plus a
+        # per-user membership annotation); 1.124 passes EventBase directly.
+        # Unwrap by capability, per the compatibility contract.
         room = self._data["rooms"].setdefault(room_id, {})
-        room.setdefault("events", []).extend(e.get_pdu_json() for e in events)
+        room.setdefault("events", []).extend(
+            getattr(e, "event", e).get_pdu_json() for e in events
+        )
 
     def write_state(
         self, room_id: str, event_id: str, state: StateMap[EventBase]
@@ -158,9 +169,12 @@ class ExportUserData(Resource):
         self._filepaths = MediaFilePaths(media_store_path)
 
         self._clock.looping_call(
-            run_as_background_process,
-            _looping_call_interval_seconds(
-                self._config.export_user_data_processor_interval_seconds
+            cast(Any, run_as_background_process),
+            cast(
+                Any,
+                _looping_call_interval_seconds(
+                    self._config.export_user_data_processor_interval_seconds
+                ),
             ),
             *_background_process_args(
                 self._api._hs,
@@ -170,7 +184,7 @@ class ExportUserData(Resource):
         )
 
     def render_POST(self, request: SynapseRequest):
-        defer.ensureDeferred(self._async_render_POST(request))
+        run_in_background(self._async_render_POST, request)
         return server.NOT_DONE_YET
 
     async def _async_render_POST(self, request: SynapseRequest):
@@ -366,11 +380,6 @@ class ExportUserData(Resource):
         await self._admin_handler.export_user_data(user_id, writer)
         export_data = writer.finished()
 
-        # Step 1b: Fetch CMS feedback logs and attach to export data
-        export_data[
-            "cms_process_token_feedback_logs"
-        ] = await self._cms_fetch_token_feedback_logs(user_id)
-
         # Step 2: Build ZIP
         zip_bytes = await self._build_export_zip(user_id, export_data)
 
@@ -475,69 +484,6 @@ class ExportUserData(Resource):
 
         return buf.getvalue()
 
-    async def _cms_fetch_token_feedback_logs(
-        self, user_id: str
-    ) -> List[Dict[str, Any]]:
-        """Fetch all process-token-feedback-logs for *user_id* from CMS.
-
-        Paginates through all pages. Returns [] on any failure (non-blocking).
-        """
-        cms_base_url = self._config.cms_base_url
-        cms_api_key = self._config.cms_service_api_key
-        if not cms_base_url or not cms_api_key:
-            return []
-
-        try:
-            from twisted.internet import reactor
-            from twisted.web.client import Agent, readBody
-            from twisted.web.http_headers import Headers
-
-            agent = Agent(reactor)
-            all_docs: List[Dict[str, Any]] = []
-            page = 1
-
-            while True:
-                encoded_uid = quote(user_id, safe="")
-                url = (
-                    f"{cms_base_url}/api/process-token-feedback-logs"
-                    f"?where[req.user_id][equals]={encoded_uid}"
-                    f"&limit=100&page={page}"
-                ).encode("utf-8")
-
-                response = await agent.request(
-                    b"GET",
-                    url,
-                    Headers(
-                        {
-                            b"Authorization": [
-                                f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode(
-                                    "utf-8"
-                                )
-                            ],
-                        }
-                    ),
-                )
-                resp_body = await readBody(response)
-                if response.code >= 400:
-                    logger.warning(
-                        "CMS feedback-logs fetch failed (%s): %s",
-                        response.code,
-                        resp_body.decode("utf-8", errors="replace"),
-                    )
-                    return all_docs
-
-                data = json.loads(resp_body)
-                all_docs.extend(data.get("docs", []))
-
-                if not data.get("hasNextPage"):
-                    break
-                page = data.get("nextPage", page + 1)
-
-            return all_docs
-        except Exception as e:
-            logger.warning("Failed to fetch CMS feedback logs for %s: %s", user_id, e)
-            return []
-
     # ---- CMS API helpers ----
 
     async def _cms_create_export_record(
@@ -578,25 +524,29 @@ class ExportUserData(Resource):
             ],
         )
 
-        response = await agent.request(
-            b"POST",
-            f"{cms_base_url}/api/user-exports".encode("utf-8"),
-            Headers(
-                {
-                    b"Content-Type": [
-                        f"multipart/form-data; boundary={boundary.decode()}".encode(
-                            "utf-8"
-                        )
-                    ],
-                    b"Authorization": [
-                        f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode("utf-8")
-                    ],
-                }
-            ),
-            _BytesProducer(multipart_body),
+        response = await make_deferred_yieldable(
+            agent.request(
+                b"POST",
+                f"{cms_base_url}/api/user-exports".encode("utf-8"),
+                Headers(
+                    {
+                        b"Content-Type": [
+                            f"multipart/form-data; boundary={boundary.decode()}".encode(
+                                "utf-8"
+                            )
+                        ],
+                        b"Authorization": [
+                            f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode(
+                                "utf-8"
+                            )
+                        ],
+                    }
+                ),
+                _BytesProducer(multipart_body),
+            )
         )
 
-        resp_body = await readBody(response)
+        resp_body = await make_deferred_yieldable(readBody(response))
         if response.code >= 400:
             raise RuntimeError(
                 f"CMS create export record failed ({response.code}): "
@@ -657,23 +607,27 @@ class ExportUserData(Resource):
         agent = Agent(reactor)
         encoded_user_id = quote(user_id, safe="")
 
-        response = await agent.request(
-            b"GET",
-            (
-                f"{cms_base_url}/api/matrix-users"
-                f"?where[username][equals]={encoded_user_id}&limit=1"
-            ).encode("utf-8"),
-            Headers(
-                {
-                    b"Authorization": [
-                        f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode("utf-8")
-                    ],
-                }
-            ),
-            None,
+        response = await make_deferred_yieldable(
+            agent.request(
+                b"GET",
+                (
+                    f"{cms_base_url}/api/matrix-users"
+                    f"?where[username][equals]={encoded_user_id}&limit=1"
+                ).encode("utf-8"),
+                Headers(
+                    {
+                        b"Authorization": [
+                            f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode(
+                                "utf-8"
+                            )
+                        ],
+                    }
+                ),
+                None,
+            )
         )
 
-        resp_body = await readBody(response)
+        resp_body = await make_deferred_yieldable(readBody(response))
         if response.code >= 400:
             raise RuntimeError(
                 f"CMS matrix-user lookup failed ({response.code}): "
@@ -711,21 +665,25 @@ class ExportUserData(Resource):
             payload["error"] = error
         body_bytes = json.dumps(payload).encode("utf-8")
 
-        response = await agent.request(
-            b"PATCH",
-            f"{cms_base_url}/api/user-exports/{record_id}".encode("utf-8"),
-            Headers(
-                {
-                    b"Content-Type": [b"application/json"],
-                    b"Authorization": [
-                        f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode("utf-8")
-                    ],
-                }
-            ),
-            _BytesProducer(body_bytes),
+        response = await make_deferred_yieldable(
+            agent.request(
+                b"PATCH",
+                f"{cms_base_url}/api/user-exports/{record_id}".encode("utf-8"),
+                Headers(
+                    {
+                        b"Content-Type": [b"application/json"],
+                        b"Authorization": [
+                            f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode(
+                                "utf-8"
+                            )
+                        ],
+                    }
+                ),
+                _BytesProducer(body_bytes),
+            )
         )
 
-        resp_body = await readBody(response)
+        resp_body = await make_deferred_yieldable(readBody(response))
         if response.code >= 400:
             raise RuntimeError(
                 f"CMS update export status failed ({response.code}): "
@@ -739,6 +697,7 @@ class ExportUserData(Resource):
             return
 
         def _create_table(txn: Any) -> None:
+            lock_schema(txn)
             txn.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS {SCHEDULE_TABLE} (
@@ -746,8 +705,17 @@ class ExportUserData(Resource):
                     execute_at_ms BIGINT NOT NULL,
                     requested_at_ms BIGINT NOT NULL,
                     requested_by TEXT NOT NULL,
-                    requested_by_admin BOOLEAN NOT NULL DEFAULT FALSE
+                    requested_by_admin BOOLEAN NOT NULL DEFAULT FALSE,
+                    attempts INTEGER NOT NULL DEFAULT 0
                 )
+                """
+            )
+            # Migrate pre-existing installs that created the table without
+            # the attempts column.
+            txn.execute(
+                f"""
+                ALTER TABLE {SCHEDULE_TABLE}
+                ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0
                 """
             )
             txn.execute(
@@ -769,19 +737,22 @@ class ExportUserData(Resource):
         execute_at_ms: int,
         requested_by: str,
         requested_by_admin: bool,
+        attempts: int = 0,
     ) -> None:
         def _upsert(txn: Any) -> None:
             txn.execute(
                 f"""
                 INSERT INTO {SCHEDULE_TABLE}
-                    (user_id, execute_at_ms, requested_at_ms, requested_by, requested_by_admin)
-                VALUES (%s, %s, %s, %s, %s)
+                    (user_id, execute_at_ms, requested_at_ms, requested_by,
+                     requested_by_admin, attempts)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 ON CONFLICT (user_id)
                 DO UPDATE SET
                     execute_at_ms = EXCLUDED.execute_at_ms,
                     requested_at_ms = EXCLUDED.requested_at_ms,
                     requested_by = EXCLUDED.requested_by,
-                    requested_by_admin = EXCLUDED.requested_by_admin
+                    requested_by_admin = EXCLUDED.requested_by_admin,
+                    attempts = EXCLUDED.attempts
                 """,
                 (
                     user_id,
@@ -789,6 +760,7 @@ class ExportUserData(Resource):
                     self._clock.time_msec(),
                     requested_by,
                     requested_by_admin,
+                    attempts,
                 ),
             )
 
@@ -842,13 +814,19 @@ class ExportUserData(Resource):
                 f"""
                 DELETE FROM {SCHEDULE_TABLE}
                 WHERE execute_at_ms <= %s
-                RETURNING user_id, requested_by_admin
+                RETURNING user_id, requested_by, requested_by_admin, attempts
                 """,
                 (now_ms,),
             )
             rows = txn.fetchall()
             return [
-                {"user_id": row[0], "requested_by_admin": bool(row[1])} for row in rows
+                {
+                    "user_id": row[0],
+                    "requested_by": row[1],
+                    "requested_by_admin": bool(row[2]),
+                    "attempts": int(row[3] or 0),
+                }
+                for row in rows
             ]
 
         return await self._datastores.main.db_pool.runInteraction(
@@ -866,12 +844,32 @@ class ExportUserData(Resource):
             try:
                 await self._export_user_now(user_id)
             except Exception as e:
-                logger.error(
-                    "Failed to process scheduled export for %s: %s",
+                attempts = int(schedule.get("attempts") or 0) + 1
+                # A 404 means the user row is already gone; retrying can
+                # never succeed, so fail the schedule immediately.
+                permanently_failed = isinstance(e, SynapseError) and e.code == 404
+                if permanently_failed or attempts >= MAX_SCHEDULE_ATTEMPTS:
+                    logger.error(
+                        "Scheduled export for %s failed terminally after "
+                        "%d attempt(s) (%s), giving up: %s",
+                        user_id,
+                        attempts,
+                        (
+                            "permanent error"
+                            if permanently_failed
+                            else "max attempts reached"
+                        ),
+                        e,
+                    )
+                    continue
+                logger.warning(
+                    "Failed to process scheduled export for %s "
+                    "(attempt %d of %d), will retry: %s",
                     user_id,
+                    attempts,
+                    MAX_SCHEDULE_ATTEMPTS,
                     e,
                 )
-                # Re-schedule for retry
                 retry_at_ms = (
                     self._clock.time_msec()
                     + self._config.export_user_data_processor_interval_seconds * 1000
@@ -879,8 +877,9 @@ class ExportUserData(Resource):
                 await self._upsert_schedule(
                     user_id=user_id,
                     execute_at_ms=retry_at_ms,
-                    requested_by=user_id,
+                    requested_by=schedule.get("requested_by") or user_id,
                     requested_by_admin=bool(schedule["requested_by_admin"]),
+                    attempts=attempts,
                 )
 
 

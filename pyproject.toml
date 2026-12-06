@@ -10,21 +10,36 @@ requires-python = ">=3.10"
 
 classifiers = ["License :: OSI Approved :: Apache Software License"]
 
-dependencies = ["attrs"]
+dependencies = [
+  "attrs",
+  "phonenumbers",
+  # LTI 1.3 launch validation and the tool's RS256 signing (synapse_pangea_chat/lti).
+  # Pinned: it is on the security-critical path, so upgrades are deliberate.
+  "PyJWT[crypto] == 2.15.0",
+  # The share kit's QR code. Pure Python with no dependencies; writes PNG itself.
+]
 
 [project.optional-dependencies]
 dev = [
   # for tests
-  "matrix-synapse == 1.124.0",
+  "matrix-synapse == 1.159.0",
   "prometheus-client == 0.22.1",
   "tox",
   "twisted == 26.4.0",
   "aiounittest",
   "aiohttp",
   "psycopg2",
+  "requests",
   "testing.postgresql",
+  "locust == 2.42.0",
+  # For the Tier 1 collision gate (tests/test_moderation_tier1_terms.py) only.
+  # NEVER a runtime dependency: it carries ~324 MB of frequency data with the
+  # [cjk] extra, which is what supplies the Japanese, Korean and Chinese
+  # tokenizers. Without that extra those three languages raise
+  # ModuleNotFoundError and drop out of the gate's coverage silently.
+  "wordfreq[cjk] == 3.1.1",
   # for type checking
-  "mypy == 1.6.1",
+  "mypy == 2.4.1",
   # for linting
   "black == 23.10.0",
   "ruff == 0.1.1",
@@ -36,6 +51,22 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["synapse_pangea_chat*"]
+
+# The moderation wordlist and the Tier 1 classification are data the module
+# reads at runtime. Without this they are left out of the wheel, so an
+# installed build raises FileNotFoundError inside the Tier 1 profanity rule -
+# and because that tier fails open, the only symptom is a warning per message
+# and a moderation tier that is quietly not running.
+[tool.setuptools.package-data]
+synapse_pangea_chat = [
+  "moderation/*.json",
+  # Notice email and unsubscribe page templates, read at runtime.
+  "notice_delivery/templates/*.html",
+  "notice_delivery/templates/*.txt",
+  # The requested-course claim emails (course ready, course claimed).
+  "email_invite/templates/*.html",
+  "email_invite/templates/*.txt",
+]
 
 [tool.setuptools_scm]
 

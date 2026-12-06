@@ -1,14 +1,19 @@
 import asyncio
+import atexit
 import gc
+import json
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import warnings
-from typing import IO, Any, Dict, Optional, Tuple, Union
+from dataclasses import dataclass, field
+from typing import IO, Any, Dict, Optional, Tuple, Union, cast
 from unittest.mock import patch
 
 import aiounittest
@@ -17,8 +22,11 @@ import requests
 import testing.postgresql
 import yaml
 from psycopg2.extensions import parse_dsn
+from synapse._scripts.register_new_matrix_user import request_registration
 
 logger = logging.getLogger(__name__)
+
+SERVER_NAME = "my.domain.name"
 
 
 def _is_ignorable_resource_warning(warning: warnings.WarningMessage) -> bool:
@@ -29,13 +37,209 @@ def _is_ignorable_resource_warning(warning: warnings.WarningMessage) -> bool:
     )
 
 
-class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
-    """Base class for Synapse E2E tests with shared infrastructure methods."""
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
-    server_url = "http://localhost:8008"
+
+def _config_key(
+    module_config: Optional[Dict[str, Any]],
+    synapse_config_overrides: Optional[Dict[str, Any]],
+) -> str:
+    return json.dumps(
+        [module_config or {}, synapse_config_overrides or {}],
+        sort_keys=True,
+        default=str,
+    )
+
+
+class _Database:
+    """One homeserver's database, in the PostgreSQL this process shares."""
+
+    def __init__(self, admin_url: str, name: str) -> None:
+        self._admin_url = admin_url
+        self.name = name
+        dsn = parse_dsn(admin_url)
+        dsn["dbname"] = name
+        self.url = psycopg2.extensions.make_dsn(**dsn)
+
+    def stop(self) -> None:
+        """Drop the database; a failure is logged, as teardown must not raise."""
+        try:
+            conn = psycopg2.connect(self._admin_url)
+            try:
+                conn.autocommit = True
+                with conn.cursor() as cur:
+                    cur.execute(f"DROP DATABASE IF EXISTS {self.name} WITH (FORCE)")
+            finally:
+                conn.close()
+        except psycopg2.Error:
+            logger.warning("Could not drop test database %s", self.name, exc_info=True)
+
+
+_postgres: Optional[testing.postgresql.Postgresql] = None
+_databases_created = 0
+
+
+def _new_database() -> _Database:
+    """A fresh, empty database for one homeserver.
+
+    Starting PostgreSQL, initdb included, costs most of a second; a database
+    in a running one costs milliseconds. So a test process starts one
+    PostgreSQL on first use, stops it at exit, and gives every homeserver a
+    database of its own in it.
+    """
+    global _postgres, _databases_created
+    if _postgres is None:
+        _postgres = testing.postgresql.Postgresql()
+        atexit.register(_postgres.stop)
+    _databases_created += 1
+    database = _Database(_postgres.url(), f"homeserver{_databases_created}")
+    conn = psycopg2.connect(_postgres.url())
+    try:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute(
+                f"CREATE DATABASE {database.name} WITH TEMPLATE template0 "
+                "LC_COLLATE 'C' LC_CTYPE 'C'"
+            )
+    finally:
+        conn.close()
+    return database
+
+
+_config_template: Optional[str] = None
+
+
+def _write_generated_config(synapse_dir: str) -> str:
+    """Write Synapse's generated config into `synapse_dir`; returns homeserver.yaml.
+
+    Generating imports Synapse in a subprocess, a second or more, so a process
+    generates once and gives each server a copy, with the paths that pointed
+    into the template directory pointed into the server's own. The servers
+    share keys and secrets, which matters to nothing a test does: each has its
+    own database, so a token from one means nothing to another.
+    """
+    global _config_template
+    if _config_template is None:
+        template = tempfile.mkdtemp()
+        subprocess.check_call(
+            [
+                sys.executable,
+                "-m",
+                "synapse.app.homeserver",
+                f"--server-name={SERVER_NAME}",
+                f"--config-path={os.path.join(template, 'homeserver.yaml')}",
+                "--report-stats=no",
+                "--generate-config",
+            ]
+        )
+        atexit.register(shutil.rmtree, template, True)
+        _config_template = template
+    for name in os.listdir(_config_template):
+        source = os.path.join(_config_template, name)
+        if not os.path.isfile(source):
+            continue
+        with open(source, "r", encoding="utf-8") as f:
+            text = f.read()
+        with open(os.path.join(synapse_dir, name), "w", encoding="utf-8") as f:
+            f.write(text.replace(_config_template, synapse_dir))
+    return os.path.join(synapse_dir, "homeserver.yaml")
+
+
+def _stop(
+    *,
+    server_process: Optional[subprocess.Popen] = None,
+    stdout_thread: Optional[threading.Thread] = None,
+    stderr_thread: Optional[threading.Thread] = None,
+    synapse_dir: Optional[str] = None,
+    database: Optional[_Database] = None,
+) -> None:
+    if server_process is not None:
+        server_process.terminate()
+        try:
+            server_process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            server_process.kill()
+            server_process.wait(timeout=30)
+    if stdout_thread is not None:
+        stdout_thread.join(timeout=10)
+    if stderr_thread is not None:
+        stderr_thread.join(timeout=10)
+    if synapse_dir is not None and os.path.exists(synapse_dir):
+        shutil.rmtree(synapse_dir)
+    if database is not None:
+        database.stop()
+
+
+@dataclass
+class Homeserver:
+    """One running test Synapse, its database, and where it lives."""
+
+    url: str
+    key: str
+    config_path: str
+    synapse_dir: str
+    database_url: str
+    registration_shared_secret: str
+    database: _Database
+    server_process: subprocess.Popen
+    stdout_thread: threading.Thread
+    stderr_thread: threading.Thread
+    stdout_lines: list[str] = field(default_factory=list)
+    stderr_lines: list[str] = field(default_factory=list)
+
+    def running(self) -> bool:
+        return self.server_process.poll() is None
+
+    def log_tail(self, lines: int = 20) -> str:
+        return (
+            "stdout_tail=\n"
+            + "\n".join(self.stdout_lines[-lines:])
+            + "\nstderr_tail=\n"
+            + "\n".join(self.stderr_lines[-lines:])
+        )
+
+    def stop(self) -> None:
+        _stop(
+            server_process=self.server_process,
+            stdout_thread=self.stdout_thread,
+            stderr_thread=self.stderr_thread,
+            synapse_dir=self.synapse_dir,
+            database=self.database,
+        )
+
+
+class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
+    """Base class for Synapse E2E tests with shared infrastructure methods.
+
+    The tests of one class share one homeserver (see `homeserver`), because
+    booting Synapse and PostgreSQL is most of what an E2E test costs. Sharing
+    means a test runs on a server that earlier tests in its class have used, so
+    each test registers its own users through `new_user`, whose localparts are
+    unique to the test, and asserts only on what it created itself — never on
+    server-wide contents such as "the directory holds two users".
+    """
+
+    server_url: str
+    database_url: str
+    # Set on each concrete class the first time one of its tests asks for a
+    # homeserver; read through `cls.__dict__` so a subclass never inherits
+    # its parent's server.
+    _shared_homeserver: Optional[Homeserver] = None
 
     def setUp(self) -> None:
         super().setUp()
+
+        cls = type(self)
+        cls._tests_started = cls.__dict__.get("_tests_started", 0) + 1
+        # Unique among the tests of this class, so among everything on the
+        # shared homeserver: suffix it onto anything that must not collide
+        # with an earlier test's (localparts, aliases, email addresses).
+        self.tag = f"t{cls._tests_started}"
+        self._attached: Optional[Homeserver] = None
+        self._log_marks = (0, 0)
 
         self._resource_warning_context = warnings.catch_warnings(record=True)
         self._caught_resource_warnings = self._resource_warning_context.__enter__()
@@ -83,24 +287,212 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
                 "ResourceWarning emitted during E2E test:\n" f"{warning_messages}"
             )
 
+        # A shared homeserver that died during this test is this test's
+        # failure, not the next one's: report it here, with the server's last
+        # words, and let the next test boot a fresh one.
+        shared: Optional[Homeserver] = type(self).__dict__.get("_shared_homeserver")
+        if shared is not None and shared is self._attached and not shared.running():
+            type(self)._shared_homeserver = None
+            shared.stop()
+            self.fail(
+                "The shared homeserver exited during this test "
+                f"(exit_code={shared.server_process.returncode}).\n"
+                f"{shared.log_tail()}"
+            )
+
+    async def homeserver(
+        self,
+        *,
+        module_config: Optional[Dict[str, Any]] = None,
+        synapse_config_overrides: Optional[Dict[str, Any]] = None,
+    ) -> Homeserver:
+        """This class's shared homeserver, started on first use.
+
+        A test asking for a different configuration from the one running
+        restarts it, so a class whose tests need different configurations is
+        still correct, but pays a boot at every change. Give each
+        configuration its own class instead. Anything the configuration
+        points at (an SMTP sink, a mock CMS) must outlive the test, so start
+        it in ``setUpClass`` rather than per test; a per-test port in the
+        configuration means a boot per test.
+        """
+        cls = type(self)
+        key = _config_key(module_config, synapse_config_overrides)
+        current = cls.__dict__.get("_shared_homeserver")
+        if current is not None and (current.key != key or not current.running()):
+            cls._shared_homeserver = None
+            current.stop()
+            current = None
+        if current is None:
+            current = await self._boot_homeserver(
+                module_config, synapse_config_overrides, key
+            )
+            cls._shared_homeserver = current
+            if not cls.__dict__.get("_shared_cleanup_registered", False):
+                cls._shared_cleanup_registered = True
+                cls.addClassCleanup(cls._stop_shared_homeserver)
+        self._attach_homeserver(current)
+        return current
+
+    @classmethod
+    def _stop_shared_homeserver(cls) -> None:
+        shared = cls.__dict__.get("_shared_homeserver")
+        cls._shared_homeserver = None
+        if shared is not None:
+            shared.stop()
+
+    def stop_homeserver(self) -> None:
+        """Stop the class's homeserver now, for a test of the shutdown itself.
+
+        The server's output stays readable through `server_log()`; the next
+        test to ask for a homeserver boots a fresh one.
+        """
+        type(self)._stop_shared_homeserver()
+
+    def _attach_homeserver(self, homeserver: Homeserver) -> None:
+        self._attached = homeserver
+        self.server_url = homeserver.url
+        # Exposed so a test can read the module's own tables back out of the
+        # database Synapse is actually using. The shared PostgreSQL's own URL
+        # points at its default database, not this server's, so a test that
+        # reaches for it queries an empty schema and reports a missing row as
+        # a missing feature.
+        self.database_url = homeserver.database_url
+        # The whole of the server's output, for the per-test servers of
+        # `start_test_synapse`; a test on a shared server reads `server_log`.
+        self.server_stdout_lines = homeserver.stdout_lines
+        self.server_stderr_lines = homeserver.stderr_lines
+        self._log_marks = (len(homeserver.stdout_lines), len(homeserver.stderr_lines))
+
+    def server_log(self) -> list[str]:
+        """What the homeserver has written since this test attached to it.
+
+        On a shared server the earlier tests' output is still in the buffers,
+        so a test asserting on log lines must read only its own.
+        """
+        if self._attached is None:
+            raise AssertionError("No homeserver is attached to this test")
+        stdout_mark, stderr_mark = self._log_marks
+        return (
+            self._attached.stdout_lines[stdout_mark:]
+            + self._attached.stderr_lines[stderr_mark:]
+        )
+
+    def localpart(self, name: str) -> str:
+        """The localpart `new_user(name)` registers in this test."""
+        return f"{name}_{self.tag}"
+
+    async def new_user(
+        self, name: str, *, admin: bool = False, password: str = "pw"
+    ) -> Tuple[str, str]:
+        """Register a user unique to this test; returns (user_id, access_token).
+
+        The localpart is `localpart(name)`, so the same name in two tests of a
+        class is two users.
+        """
+        return await self._register_localpart(self.localpart(name), password, admin)
+
+    async def _register_localpart(
+        self, localpart: str, password: str, admin: bool
+    ) -> Tuple[str, str]:
+        """Register through Synapse's own shared-secret client, then log in.
+
+        The client `register_new_matrix_user` runs, called in-process rather
+        than in a subprocess that imports Synapse for every user.
+        """
+        if self._attached is None:
+            raise AssertionError("Start a homeserver before registering users")
+        output: list[str] = []
+
+        def failed(_code: int) -> None:
+            raise AssertionError(
+                f"Registering {localpart} failed: " + " | ".join(output)
+            )
+
+        request_registration(
+            localpart,
+            password,
+            self.server_url,
+            self._attached.registration_shared_secret,
+            admin=admin,
+            _print=output.append,
+            exit=failed,
+        )
+        return await self.login_user(localpart, password)
+
+    async def _wait_for_background_updates(
+        self, db_url: str, timeout_seconds: float = 60.0
+    ) -> None:
+        """Block until Synapse has drained its startup background updates.
+
+        See the `background_updates` note in `_boot_homeserver`: until the user-directory
+        rebuild has run, a test can watch its own registrations vanish from
+        the directory. Synapse deletes a row from `background_updates` as each
+        update completes, so an empty table is the done signal.
+        """
+        deadline = time.monotonic() + timeout_seconds
+        conn = psycopg2.connect(db_url)
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                while True:
+                    cur.execute("SELECT update_name FROM background_updates")
+                    remaining = [row[0] for row in cur.fetchall()]
+                    if not remaining:
+                        return
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(
+                            "Synapse background updates still pending after "
+                            f"{timeout_seconds}s: {remaining}"
+                        )
+                    await asyncio.sleep(0.25)
+        finally:
+            conn.close()
+
     async def start_test_synapse(
         self,
         *,
         module_config: Optional[Dict[str, Any]] = None,
         synapse_config_overrides: Optional[Dict[str, Any]] = None,
     ) -> Tuple[
-        testing.postgresql.Postgresql,
+        _Database,
         str,
         str,
         subprocess.Popen,
         threading.Thread,
         threading.Thread,
     ]:
-        """Start a test Synapse server backed by PostgreSQL.
+        """Start a homeserver of this test's own, which the test must stop.
 
-        Returns (postgres, synapse_dir, config_path, server_process, stdout_thread, stderr_thread).
+        For a test about the boot and teardown cycle itself; every other test
+        uses the class's shared `homeserver`.
+
+        Returns (database, synapse_dir, config_path, server_process, stdout_thread, stderr_thread);
+        pass them all to `stop_synapse`.
         """
-        postgres: Optional[testing.postgresql.Postgresql] = None
+        homeserver = await self._boot_homeserver(
+            module_config,
+            synapse_config_overrides,
+            _config_key(module_config, synapse_config_overrides),
+        )
+        self._attach_homeserver(homeserver)
+        return (
+            homeserver.database,
+            homeserver.synapse_dir,
+            homeserver.config_path,
+            homeserver.server_process,
+            homeserver.stdout_thread,
+            homeserver.stderr_thread,
+        )
+
+    async def _boot_homeserver(
+        self,
+        module_config: Optional[Dict[str, Any]],
+        synapse_config_overrides: Optional[Dict[str, Any]],
+        key: str,
+    ) -> Homeserver:
+        """Start a test Synapse server backed by PostgreSQL, on a free port."""
+        database: Optional[_Database] = None
         synapse_dir: Optional[str] = None
         server_process: Optional[subprocess.Popen] = None
         stdout_thread: Optional[threading.Thread] = None
@@ -108,20 +500,11 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
         try:
-            postgres, db_url = await self._start_postgres()
+            database = _new_database()
+            db_url = database.url
 
             synapse_dir = tempfile.mkdtemp()
-            config_path = os.path.join(synapse_dir, "homeserver.yaml")
-            generate_config_cmd = [
-                sys.executable,
-                "-m",
-                "synapse.app.homeserver",
-                "--server-name=my.domain.name",
-                f"--config-path={config_path}",
-                "--report-stats=no",
-                "--generate-config",
-            ]
-            subprocess.check_call(generate_config_cmd)
+            config_path = _write_generated_config(synapse_dir)
 
             with open(config_path, "r", encoding="utf-8") as f:
                 config = yaml.safe_load(f)
@@ -133,6 +516,9 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
                 ),
                 "cms_base_url": "http://127.0.0.1:9",
                 "cms_service_api_key": "test-cms-api-key",
+                # No app is waiting on a test's claim; a test of the hold
+                # sets its own.
+                "course_claim_response_hold_seconds": 0,
             }
             if module_config:
                 effective_module_config.update(module_config)
@@ -149,6 +535,19 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
                 "name": "psycopg2",
                 "args": dsn_params,
             }
+
+            # A free port per server rather than the generated 8008, so a test
+            # run never collides with a local-stack Synapse, and two runs can
+            # proceed side by side. A caller that brings its own listeners
+            # (to know the URL before the server starts) keeps them.
+            if synapse_config_overrides and "listeners" in synapse_config_overrides:
+                port = synapse_config_overrides["listeners"][0]["port"]
+            else:
+                port = _free_port()
+                for listener in config["listeners"]:
+                    listener["port"] = port
+                    listener["bind_addresses"] = ["127.0.0.1"]
+            url = f"http://127.0.0.1:{port}"
 
             workspace_root = os.path.abspath(
                 os.path.join(os.path.dirname(__file__), "..", "..")
@@ -182,9 +581,52 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
             templates_config["custom_template_directory"] = test_template_dir
             config["templates"] = templates_config
 
+            # Synapse 1.126 flipped room_list_publication_rules to deny-all.
+            # Deployment pins the pre-1.126 allow-all rule explicitly
+            # (pangeachat/ansible#235); the test homeserver mirrors it, and
+            # this doubles as the canary for course discovery, which requires
+            # rooms to be publishable to the room directory.
+            config["room_list_publication_rules"] = [{"action": "allow"}]
+
+            # Synapse 1.159 added rc_room_creation (default: 1 room/min,
+            # burst 10) — far below what the suite creates. Unknown key on
+            # 1.124, where Synapse ignores it.
+            config["rc_room_creation"] = {"per_second": 1000, "burst_count": 1000}
+
+            # These limits are keyed by client address, and every test talks
+            # from 127.0.0.1, so on a shared homeserver each test would inherit
+            # the buckets earlier tests drained. A test's own override of one
+            # of these keys still wins.
+            unlimited = {"per_second": 9999, "burst_count": 9999}
+            config["rc_login"] = {
+                "address": unlimited,
+                "account": unlimited,
+                "failed_attempts": unlimited,
+            }
+            config["rc_registration"] = unlimited
+            config["rc_3pid_validation"] = unlimited
+
+            # Every registration and login hashes a password; the default 12
+            # rounds cost a quarter of a second each, and nothing under test
+            # depends on the hash's strength.
+            config["bcrypt_rounds"] = 4
+
+            # A fresh database boots with ~54 pending background updates, run
+            # one batch per sleep interval (1 s by default). Four of them
+            # rebuild the user directory, and `populate_user_directory_process_rooms`
+            # starts by deleting every row of user_directory /
+            # user_directory_search / users_who_share_private_rooms — about
+            # 5 s after startup locally, later and wider on a slow CI runner.
+            # A test registering users or sharing a room inside that window
+            # searches an empty directory, and a room created after the
+            # staging snapshot is never rebuilt into the shared-rooms table
+            # (CI runs 35238063832 attempts 1 and 2; main's runs for #191 and
+            # #207). Run the queue back-to-back so it drains before the first
+            # request, and `_wait_for_background_updates` below proves it did.
+            config["background_updates"] = {"sleep_enabled": False}
             if synapse_config_overrides:
-                for key, value in synapse_config_overrides.items():
-                    config[key] = value
+                for key_name, value in synapse_config_overrides.items():
+                    config[key_name] = value
 
             with open(config_path, "w", encoding="utf-8") as f:
                 yaml.dump(config, f)
@@ -229,25 +671,21 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
             stdout_thread.start()
             stderr_thread.start()
 
-            max_wait_time = 30
-            wait_interval = 1
-            total_wait_time = 0
+            deadline = time.monotonic() + 30
             server_ready = False
-            while not server_ready and total_wait_time < max_wait_time:
-                if server_process.poll() is not None:
-                    break
+            while time.monotonic() < deadline and server_process.poll() is None:
                 try:
-                    response = requests.get(f"{self.server_url}/health", timeout=10)
+                    response = requests.get(f"{url}/health", timeout=10)
                     if response.status_code == 200:
                         server_ready = True
                         break
                 except requests.exceptions.ConnectionError:
                     pass
-                finally:
-                    await asyncio.sleep(wait_interval)
-                    total_wait_time += wait_interval
+                await asyncio.sleep(0.1)
 
-            if not server_ready:
+            # A server that failed to bind its port exits; anything still
+            # answering /health then is some other process.
+            if not server_ready or server_process.poll() is not None:
                 if server_process.poll() is None:
                     server_process.terminate()
                     try:
@@ -270,99 +708,39 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
                     f"stderr_tail=\n{stderr_tail}"
                 )
 
-            return (
-                postgres,
-                synapse_dir,
-                config_path,
-                server_process,
-                stdout_thread,
-                stderr_thread,
+            await self._wait_for_background_updates(db_url)
+            return Homeserver(
+                url=url,
+                key=key,
+                config_path=config_path,
+                synapse_dir=synapse_dir,
+                database_url=db_url,
+                registration_shared_secret=config["registration_shared_secret"],
+                database=database,
+                server_process=server_process,
+                stdout_thread=stdout_thread,
+                stderr_thread=stderr_thread,
+                stdout_lines=stdout_lines,
+                stderr_lines=stderr_lines,
             )
         except Exception as e:
-            if server_process is not None:
-                server_process.terminate()
-                try:
-                    server_process.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    server_process.kill()
-                    server_process.wait(timeout=30)
-            if stdout_thread is not None:
-                stdout_thread.join(timeout=10)
-            if stderr_thread is not None:
-                stderr_thread.join(timeout=10)
-            if synapse_dir is not None and os.path.exists(synapse_dir):
-                shutil.rmtree(synapse_dir)
-            if postgres is not None:
-                postgres.stop()
-            raise e
-
-    async def _start_postgres(
-        self,
-    ) -> Tuple[testing.postgresql.Postgresql, str]:
-        postgresql = None
-        try:
-            postgresql = testing.postgresql.Postgresql()
-            postgres_url = postgresql.url()
-
-            max_waiting_time = 10
-            wait_interval = 1
-            total_wait_time = 0
-            postgres_is_up = False
-            while total_wait_time < max_waiting_time and not postgres_is_up:
-                try:
-                    conn = psycopg2.connect(postgres_url)
-                    conn.close()
-                    postgres_is_up = True
-                    break
-                except psycopg2.OperationalError:
-                    await asyncio.sleep(wait_interval)
-                    total_wait_time += wait_interval
-
-            if not postgres_is_up:
-                postgresql.stop()
-                self.fail("Postgres did not start successfully")
-
-            dbname = "testdb"
-            conn = psycopg2.connect(postgres_url)
-            conn.autocommit = True
-            cursor = conn.cursor()
-            cursor.execute(
-                f"""
-                CREATE DATABASE {dbname}
-                WITH TEMPLATE template0
-                LC_COLLATE 'C'
-                LC_CTYPE 'C';
-            """
+            _stop(
+                server_process=server_process,
+                stdout_thread=stdout_thread,
+                stderr_thread=stderr_thread,
+                synapse_dir=synapse_dir,
+                database=database,
             )
-            cursor.close()
-            conn.close()
-
-            dsn_params = parse_dsn(postgres_url)
-            dsn_params["dbname"] = dbname
-            postgres_url_testdb = psycopg2.extensions.make_dsn(**dsn_params)
-
-            return postgresql, postgres_url_testdb
-        except Exception as e:
-            if postgresql is not None:
-                postgresql.stop()
             raise e
 
     async def register_user(
         self, config_path: str, dir: str, user: str, password: str, admin: bool
     ) -> None:
-        register_user_cmd = [
-            sys.executable,
-            "-m",
-            "synapse._scripts.register_new_matrix_user",
-            f"-c={config_path}",
-            f"--user={user}",
-            f"--password={password}",
-        ]
-        if admin:
-            register_user_cmd.append("--admin")
-        else:
-            register_user_cmd.append("--no-admin")
-        subprocess.check_call(register_user_cmd, cwd=dir)
+        """Register `user` exactly as named, on the homeserver this test started.
+
+        For a test that needs a particular localpart; prefer `new_user`.
+        """
+        await self._register_localpart(user, password, admin)
 
     async def login_user(self, user: str, password: str) -> Tuple[str, str]:
         """Returns (user_id, access_token)."""
@@ -390,22 +768,17 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
         synapse_dir: Optional[str] = None,
         postgres: Any = None,
     ) -> None:
-        """Clean up Synapse server resources. Call in finally blocks."""
-        if server_process is not None:
-            server_process.terminate()
-            try:
-                server_process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                server_process.kill()
-                server_process.wait(timeout=30)
-        if stdout_thread is not None:
-            stdout_thread.join(timeout=10)
-        if stderr_thread is not None:
-            stderr_thread.join(timeout=10)
-        if synapse_dir is not None and os.path.exists(synapse_dir):
-            shutil.rmtree(synapse_dir)
-        if postgres is not None:
-            postgres.stop()
+        """Clean up a `start_test_synapse` server. Call in finally blocks.
+
+        `postgres` is the database `start_test_synapse` returned first.
+        """
+        _stop(
+            server_process=server_process,
+            stdout_thread=stdout_thread,
+            stderr_thread=stderr_thread,
+            synapse_dir=synapse_dir,
+            database=postgres,
+        )
 
     async def create_private_room(self, access_token: str) -> str:
         headers = {"Authorization": f"Bearer {access_token}"}
@@ -413,7 +786,7 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
         create_room_data = {"visibility": "private", "preset": "private_chat"}
         response = requests.post(
             create_room_url,
-            json=create_room_data,
+            json=cast(Any, create_room_data),
             headers=headers,
         )
         self.assertEqual(response.status_code, 200)
@@ -435,7 +808,7 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
         }
         response = requests.post(
             create_room_url,
-            json=create_room_data,
+            json=cast(Any, create_room_data),
             headers=headers,
         )
         self.assertEqual(response.status_code, 200)

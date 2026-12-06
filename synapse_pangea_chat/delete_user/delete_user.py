@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import inspect
-import json
 import logging
-from typing import TYPE_CHECKING, Any, Dict
-from urllib.parse import quote
+from typing import TYPE_CHECKING, Any, Dict, cast
 
 from synapse.api.errors import (
     AuthError,
@@ -16,19 +14,19 @@ from synapse.api.errors import (
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
+from synapse.logging.context import run_in_background
 from synapse.metrics.background_process_metrics import run_as_background_process
 from synapse.module_api import ModuleApi
 from synapse.types import create_requester
-from twisted.internet import defer
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.delete_user.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.schema_lock import lock_schema
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
 
-CMS_AUTH_COLLECTION = "service-users"
 _RUN_AS_BG_SUPPORTS_SERVER_NAME = (
     "server_name" in inspect.signature(run_as_background_process).parameters
 )
@@ -37,6 +35,10 @@ logger = logging.getLogger("synapse.module.synapse_pangea_chat.delete_user")
 
 SCHEDULE_TABLE = "pangea_delete_user_schedule"
 VALID_ACTIONS = {"schedule", "cancel", "force"}
+
+# A scheduled delete is retried at most this many times before the schedule
+# is dropped as terminally failed.
+MAX_SCHEDULE_ATTEMPTS = 5
 
 
 class _LoopingCallInterval(int):
@@ -76,9 +78,12 @@ class DeleteUser(Resource):
         self._schedule_table_ready = False
 
         self._clock.looping_call(
-            run_as_background_process,
-            _looping_call_interval_seconds(
-                self._config.delete_user_processor_interval_seconds
+            cast(Any, run_as_background_process),
+            cast(
+                Any,
+                _looping_call_interval_seconds(
+                    self._config.delete_user_processor_interval_seconds
+                ),
             ),
             *_background_process_args(
                 self._api._hs,
@@ -88,7 +93,7 @@ class DeleteUser(Resource):
         )
 
     def render_POST(self, request: SynapseRequest):
-        defer.ensureDeferred(self._async_render_POST(request))
+        run_in_background(self._async_render_POST, request)
         return server.NOT_DONE_YET
 
     async def _async_render_POST(self, request: SynapseRequest):
@@ -228,9 +233,6 @@ class DeleteUser(Resource):
                     "user_id": target_user_id,
                     "deleted_external_ids": delete_result["deleted_external_ids"],
                     "deleted_threepids": delete_result["deleted_threepids"],
-                    "deleted_cms_feedback_logs": delete_result[
-                        "deleted_cms_feedback_logs"
-                    ],
                 },
                 send_cors=True,
             )
@@ -281,8 +283,6 @@ class DeleteUser(Resource):
                 threepid.address,
             )
 
-        deleted_cms_feedback_logs = await self._cms_delete_token_feedback_logs(user_id)
-
         await self._deactivate_account_handler.deactivate_account(
             user_id=user_id,
             erase_data=True,
@@ -293,64 +293,14 @@ class DeleteUser(Resource):
         return {
             "deleted_external_ids": len(external_ids),
             "deleted_threepids": len(threepids),
-            "deleted_cms_feedback_logs": deleted_cms_feedback_logs,
         }
-
-    async def _cms_delete_token_feedback_logs(self, user_id: str) -> int:
-        """Bulk-delete all feedback logs for *user_id* from CMS.
-
-        Returns number of deleted docs, or 0 on failure (non-blocking).
-        """
-        cms_base_url = self._config.cms_base_url
-        cms_api_key = self._config.cms_service_api_key
-        if not cms_base_url or not cms_api_key:
-            return 0
-
-        try:
-            from twisted.internet import reactor
-            from twisted.web.client import Agent, readBody
-            from twisted.web.http_headers import Headers
-
-            agent = Agent(reactor)
-            encoded_uid = quote(user_id, safe="")
-            url = (
-                f"{cms_base_url}/api/process-token-feedback-logs"
-                f"?where[req.user_id][equals]={encoded_uid}"
-            ).encode("utf-8")
-
-            response = await agent.request(
-                b"DELETE",
-                url,
-                Headers(
-                    {
-                        b"Authorization": [
-                            f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode(
-                                "utf-8"
-                            )
-                        ],
-                    }
-                ),
-            )
-            resp_body = await readBody(response)
-            if response.code >= 400:
-                logger.warning(
-                    "CMS feedback-logs delete failed (%s): %s",
-                    response.code,
-                    resp_body.decode("utf-8", errors="replace"),
-                )
-                return 0
-
-            data = json.loads(resp_body)
-            return len(data.get("docs", []))
-        except Exception as e:
-            logger.warning("Failed to delete CMS feedback logs for %s: %s", user_id, e)
-            return 0
 
     async def _ensure_schedule_table(self) -> None:
         if self._schedule_table_ready:
             return
 
         def _create_table(txn: Any) -> None:
+            lock_schema(txn)
             txn.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS {SCHEDULE_TABLE} (
@@ -358,8 +308,17 @@ class DeleteUser(Resource):
                     execute_at_ms BIGINT NOT NULL,
                     requested_at_ms BIGINT NOT NULL,
                     requested_by TEXT NOT NULL,
-                    requested_by_admin BOOLEAN NOT NULL DEFAULT FALSE
+                    requested_by_admin BOOLEAN NOT NULL DEFAULT FALSE,
+                    attempts INTEGER NOT NULL DEFAULT 0
                 )
+                """
+            )
+            # Migrate pre-existing installs that created the table without
+            # the attempts column.
+            txn.execute(
+                f"""
+                ALTER TABLE {SCHEDULE_TABLE}
+                ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0
                 """
             )
             txn.execute(
@@ -381,19 +340,22 @@ class DeleteUser(Resource):
         execute_at_ms: int,
         requested_by: str,
         requested_by_admin: bool,
+        attempts: int = 0,
     ) -> None:
         def _upsert(txn: Any) -> None:
             txn.execute(
                 f"""
                 INSERT INTO {SCHEDULE_TABLE}
-                    (user_id, execute_at_ms, requested_at_ms, requested_by, requested_by_admin)
-                VALUES (%s, %s, %s, %s, %s)
+                    (user_id, execute_at_ms, requested_at_ms, requested_by,
+                     requested_by_admin, attempts)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT (user_id)
                 DO UPDATE SET
                     execute_at_ms = EXCLUDED.execute_at_ms,
                     requested_at_ms = EXCLUDED.requested_at_ms,
                     requested_by = EXCLUDED.requested_by,
-                    requested_by_admin = EXCLUDED.requested_by_admin
+                    requested_by_admin = EXCLUDED.requested_by_admin,
+                    attempts = EXCLUDED.attempts
                 """,
                 (
                     user_id,
@@ -401,6 +363,7 @@ class DeleteUser(Resource):
                     self._clock.time_msec(),
                     requested_by,
                     requested_by_admin,
+                    attempts,
                 ),
             )
 
@@ -412,7 +375,7 @@ class DeleteUser(Resource):
     async def _delete_schedule(self, user_id: str) -> bool:
         def _delete(txn: Any) -> bool:
             txn.execute(
-                f"DELETE FROM {SCHEDULE_TABLE} WHERE user_id = %s",
+                f"DELETE FROM {SCHEDULE_TABLE} WHERE user_id = ?",
                 (user_id,),
             )
             return bool(txn.rowcount)
@@ -428,7 +391,7 @@ class DeleteUser(Resource):
                 f"""
                 SELECT user_id, execute_at_ms, requested_at_ms, requested_by, requested_by_admin
                 FROM {SCHEDULE_TABLE}
-                WHERE user_id = %s
+                WHERE user_id = ?
                 """,
                 (user_id,),
             )
@@ -453,14 +416,20 @@ class DeleteUser(Resource):
             txn.execute(
                 f"""
                 DELETE FROM {SCHEDULE_TABLE}
-                WHERE execute_at_ms <= %s
-                RETURNING user_id, requested_by_admin
+                WHERE execute_at_ms <= ?
+                RETURNING user_id, requested_by, requested_by_admin, attempts
                 """,
                 (now_ms,),
             )
             rows = txn.fetchall()
             return [
-                {"user_id": row[0], "requested_by_admin": bool(row[1])} for row in rows
+                {
+                    "user_id": row[0],
+                    "requested_by": row[1],
+                    "requested_by_admin": bool(row[2]),
+                    "attempts": int(row[3] or 0),
+                }
+                for row in rows
             ]
 
         return await self._datastores.main.db_pool.runInteraction(
@@ -481,9 +450,30 @@ class DeleteUser(Resource):
                     by_admin=bool(schedule["requested_by_admin"]),
                 )
             except Exception as e:
-                logger.error(
-                    "Failed to process scheduled delete for %s: %s",
+                attempts = int(schedule.get("attempts") or 0) + 1
+                # A 404 means the user row is already gone; retrying can
+                # never succeed, so fail the schedule immediately.
+                permanently_failed = isinstance(e, SynapseError) and e.code == 404
+                if permanently_failed or attempts >= MAX_SCHEDULE_ATTEMPTS:
+                    logger.error(
+                        "Scheduled delete for %s failed terminally after "
+                        "%d attempt(s) (%s), giving up: %s",
+                        user_id,
+                        attempts,
+                        (
+                            "permanent error"
+                            if permanently_failed
+                            else "max attempts reached"
+                        ),
+                        e,
+                    )
+                    continue
+                logger.warning(
+                    "Failed to process scheduled delete for %s "
+                    "(attempt %d of %d), will retry: %s",
                     user_id,
+                    attempts,
+                    MAX_SCHEDULE_ATTEMPTS,
                     e,
                 )
                 retry_at_ms = (
@@ -493,6 +483,7 @@ class DeleteUser(Resource):
                 await self._upsert_schedule(
                     user_id=user_id,
                     execute_at_ms=retry_at_ms,
-                    requested_by=user_id,
+                    requested_by=schedule.get("requested_by") or user_id,
                     requested_by_admin=bool(schedule["requested_by_admin"]),
+                    attempts=attempts,
                 )

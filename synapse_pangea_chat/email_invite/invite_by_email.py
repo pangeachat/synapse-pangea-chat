@@ -21,10 +21,12 @@ from synapse.api.errors import (
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
+from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from twisted.internet import defer
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.email_invite.build_join_url import build_join_url
+from synapse_pangea_chat.room_code.code_lookup import new_unique_code
 from synapse_pangea_chat.room_code.constants import (
     ACCESS_CODE_JOIN_RULE_CONTENT_KEY,
     EVENT_TYPE_M_ROOM_JOIN_RULES,
@@ -52,10 +54,13 @@ REQUIRED_POWER_LEVEL = 50
 class InviteByEmail(Resource):
     isLeaf = True
 
-    def __init__(self, api: ModuleApi, config: PangeaChatConfig):
+    def __init__(self, api: ModuleApi, config: PangeaChatConfig, claim_store=None):
         super().__init__()
         self._api = api
         self._config = config
+        # The claim store carries the student invitation store and the collision check a new
+        # code passes (knock-with-code.instructions.md); None only in tests of the old path.
+        self._claim_store = claim_store
         self._auth = self._api._hs.get_auth()
         self._send_email_handler = self._api._hs.get_send_email_handler()
         self._app_name = self._api._hs.config.email.email_app_name
@@ -66,7 +71,7 @@ class InviteByEmail(Resource):
         )
 
     def render_POST(self, request: SynapseRequest):
-        defer.ensureDeferred(self._async_render_POST(request))
+        run_in_background(self._async_render_POST, request)
         return server.NOT_DONE_YET
 
     async def _async_render_POST(self, request: SynapseRequest):
@@ -150,16 +155,19 @@ class InviteByEmail(Resource):
                 )
                 return
 
-            base = self._config.app_base_url.rstrip("/")
-            join_url = f"{base}/#/join_with_link?classcode={access_code}"
-
             # Send emails
             emailed: List[str] = []
             errors: List[Dict[str, str]] = []
+            invitations: List[Dict[str, str]] = []
 
             for email in emails:
                 email = email.strip()
                 try:
+                    # Each address gets its own invitation code as the link, so a join
+                    # names the invitation it came from (invite-by-email.instructions.md).
+                    invitation_id, join_url = await self._invitation_link(
+                        room_id, email, requester_id, access_code
+                    )
                     template_vars = {
                         "course_title": room_name or "a course",
                         "course_description": room_topic or "",
@@ -182,6 +190,10 @@ class InviteByEmail(Resource):
                         text=text,
                     )
                     emailed.append(email)
+                    if invitation_id:
+                        invitations.append(
+                            {"email": email, "invitation_id": invitation_id}
+                        )
                 except Exception as e:
                     logger.warning("Failed to send invite to %s: %s", email, e)
                     errors.append({"email": email, "error": str(e)})
@@ -189,10 +201,11 @@ class InviteByEmail(Resource):
             respond_with_json(
                 request,
                 200,
-                {"emailed": emailed, "errors": errors},
+                {"emailed": emailed, "errors": errors, "invitations": invitations},
                 send_cors=True,
             )
 
+        # silent-ok: the caller's auth failure, answered 403
         except (
             MissingClientTokenError,
             InvalidClientTokenError,
@@ -214,6 +227,23 @@ class InviteByEmail(Resource):
                 send_cors=True,
             )
 
+    async def _invitation_link(
+        self, room_id: str, email: str, inviter_id: str, class_code: str
+    ) -> "tuple[Optional[str], str]":
+        """The invitation's id and the link the email carries: a fresh code of its own,
+        stored against the address, or the class link when no store is wired."""
+        if self._claim_store is None:
+            return None, build_join_url(self._config.app_base_url, class_code)
+        code = await new_unique_code(
+            self._api._hs.get_datastores().main, self._claim_store
+        )
+        if code is None:
+            raise RuntimeError("could not mint an invitation code")
+        invitation_id = await self._claim_store.students.create(
+            room_id, email, code, inviter_id, self._api._hs.get_clock().time_msec()
+        )
+        return invitation_id, build_join_url(self._config.app_base_url, code)
+
     async def _get_user_power_level(self, room_id: str, user_id: str) -> int:
         """Get a user's power level in a room."""
         state_events = await self._api.get_room_state(
@@ -227,11 +257,21 @@ class InviteByEmail(Resource):
                     try:
                         return int(users[user_id])
                     except (ValueError, TypeError):
-                        pass
+                        logger.warning(
+                            "Non-integer power level %r for %s in %s; using users_default",
+                            users[user_id],
+                            user_id,
+                            room_id,
+                        )
                 # Return users_default if user not explicitly listed
                 try:
                     return int(event.content.get("users_default", 0))
                 except (ValueError, TypeError):
+                    logger.warning(
+                        "Non-integer users_default %r in %s; treating as 0",
+                        event.content.get("users_default"),
+                        room_id,
+                    )
                     return 0
         return 0
 
@@ -321,6 +361,12 @@ class InviteByEmail(Resource):
             try:
                 pl_int = int(pl)
             except (ValueError, TypeError):
+                logger.warning(
+                    "Non-integer power level %r for %s in %s; skipping",
+                    pl,
+                    user_id,
+                    room_id,
+                )
                 continue
             if pl_int > highest_pl:
                 highest_pl = pl_int
@@ -338,6 +384,7 @@ class InviteByEmail(Resource):
                 continue
             try:
                 pl_int = int(pl)
+            # silent-ok: already reported by the first pass above
             except (ValueError, TypeError):
                 continue
             if pl_int == highest_pl:

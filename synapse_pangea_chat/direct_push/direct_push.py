@@ -5,7 +5,7 @@ import logging
 import secrets
 import time
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, cast
 
 from synapse.api.errors import (
     AuthError,
@@ -15,8 +15,9 @@ from synapse.api.errors import (
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
+from synapse.logging.context import make_deferred_yieldable, run_in_background
 from synapse.module_api import ModuleApi
-from twisted.internet import defer, reactor
+from twisted.internet import reactor
 from twisted.web.client import Agent, FileBodyProducer, readBody
 from twisted.web.http_headers import Headers
 from twisted.web.resource import Resource
@@ -40,7 +41,14 @@ class DirectPush(Resource):
     This path intentionally bypasses Matrix event persistence so callers can
     deliver a push payload without attaching it to any room. The tradeoff is
     that event-driven notification behavior, including normal email delivery,
-    is not triggered automatically by default.
+    is not triggered automatically by default. Callers who want channel
+    selection, refusals, the email leg or the click record use deliver_notice,
+    which uses this as its push leg.
+
+    The push names its sender: for a notice, the account that sent the notice
+    event; for a bare send_push, the calling admin. It is never taken from the
+    request body, because the client follows a notice's link only when its
+    sender is that environment's bot (client notices.instructions.md).
     """
 
     isLeaf = True
@@ -53,7 +61,7 @@ class DirectPush(Resource):
         self._datastores = self._api._hs.get_datastores()
 
     def render_POST(self, request: SynapseRequest):
-        defer.ensureDeferred(self._async_render_POST(request))
+        run_in_background(self._async_render_POST, request)
         return server.NOT_DONE_YET
 
     async def _async_render_POST(self, request: SynapseRequest):
@@ -104,9 +112,14 @@ class DirectPush(Resource):
                 )
                 return
 
+            # The push names its sender: the admin that asked for it, never a
+            # caller-supplied or hardcoded account. The client follows a notice's
+            # app path only when this is its environment's bot.
+            body["sender"] = requester_id
             response = await self._send_push(target_user_id, device_id, body)
             respond_with_json(request, 200, response, send_cors=True)
 
+        # silent-ok: the caller's auth failure, answered 401 (logged at INFO)
         except (AuthError, InvalidClientTokenError, MissingClientTokenError) as e:
             logger.info("Authentication failed: %s", e)
             respond_with_json(
@@ -127,23 +140,25 @@ class DirectPush(Resource):
         try:
             content = request.content.read()
             if not content:
-                return {}
+                return cast(SendPushRequest, {})
             parsed = json.loads(content)
+        # silent-ok: malformed body - the caller answers 400
         except (json.JSONDecodeError, ValueError):
             return None
 
         if not isinstance(parsed, dict):
             return None
 
-        return parsed
+        return cast(SendPushRequest, parsed)
 
     async def _send_push(
         self,
         target_user_id: str,
         device_id: Optional[str],
         req_body: SendPushRequest,
+        pusher_kinds: Optional[tuple[str, ...]] = None,
     ) -> SendPushResponse:
-        pushers = await self._get_pushers(target_user_id, device_id)
+        pushers = await self._get_pushers(target_user_id, device_id, pusher_kinds)
 
         response: SendPushResponse = {
             "user_id": target_user_id,
@@ -172,7 +187,9 @@ class DirectPush(Resource):
 
             try:
                 payload = self._build_payload(event_id, req_body, pusher)
-                success = await self._post_to_sygnal(payload)
+                success = await self._post_to_sygnal(
+                    self._sygnal_url_for(pusher), payload
+                )
 
                 if success:
                     status["sent"] = True
@@ -193,12 +210,23 @@ class DirectPush(Resource):
         return response
 
     async def _get_pushers(
-        self, user_id: str, device_id: Optional[str]
+        self,
+        user_id: str,
+        device_id: Optional[str],
+        pusher_kinds: Optional[tuple[str, ...]] = None,
     ) -> list[Dict[str, Any]]:
+        """The user's enabled pushers, optionally only of the given kinds
+        (``"http"`` for push devices; ``"email"`` pushers cannot be posted to
+        Sygnal and only ever count as failures)."""
         pushers_iter = await self._datastores.main.get_pushers_by_user_id(user_id)
         pushers = []
         for pusher in pushers_iter:
             if not pusher.enabled:
+                continue
+            if (
+                pusher_kinds is not None
+                and getattr(pusher, "kind", None) not in pusher_kinds
+            ):
                 continue
             if device_id and pusher.device_id != device_id:
                 continue
@@ -225,8 +253,8 @@ class DirectPush(Resource):
                 "event_id": event_id,
                 "room_id": req_body.get("room_id"),
                 "type": req_body.get("type", "m.room.message"),
-                "sender": "@bot:pangea.chat",
-                "sender_display_name": "Pangea Bot",
+                "sender": req_body.get("sender"),
+                "sender_display_name": req_body.get("title") or "Pangea Bot",
                 "room_name": "",
                 "room_avatar_url": None,
                 "prio": req_body.get("prio", "high"),
@@ -248,28 +276,72 @@ class DirectPush(Resource):
             }
         }
 
-    async def _post_to_sygnal(self, payload: Dict[str, Any]) -> bool:
+    @staticmethod
+    def _sygnal_accepted(payload: Dict[str, Any], raw_body: bytes) -> bool:
+        """A 200 from Sygnal is not a delivery: its body lists pushkeys the
+        gateway rejected (an expired or unregistered device token). A push to
+        a rejected key was not sent, so the caller must not count it, or the
+        notice delivery would report ``push`` and skip its email fallback."""
+        if not raw_body.strip():
+            return True
+        try:
+            parsed = json.loads(raw_body)
+        except ValueError:
+            logger.warning("Sygnal returned a non-JSON body; counting as failed")
+            return False
+        rejected = parsed.get("rejected") if isinstance(parsed, dict) else None
+        if not rejected:
+            return True
+        devices = payload.get("notification", {}).get("devices", [])
+        sent_keys = {d.get("pushkey") for d in devices if isinstance(d, dict)}
+        if sent_keys & set(rejected):
+            logger.warning("Sygnal rejected pushkey(s) for this device; not sent")
+            return False
+        return True
+
+    def _sygnal_url_for(self, pusher: Dict[str, Any]) -> Optional[str]:
+        """The Sygnal the device registered when it is an allowed one, else the
+        configured default. A push token belongs to the Firebase project of the
+        app build that registered it, and only the Sygnal holding that project's
+        credentials can deliver to it: a production build signed in to staging
+        registers production Sygnal (client deployment.instructions.md,
+        "Environment switcher"). The allowlist exists because the device chooses
+        this address and this transport skips Synapse's block on internal
+        addresses; without it any account could aim the server at an internal
+        host."""
+        registered_url = (pusher.get("data") or {}).get("url")
+        if registered_url in self._config.send_push_allowed_sygnal_urls:
+            return registered_url
+        return self._config.send_push_sygnal_url
+
+    async def _post_to_sygnal(
+        self, sygnal_url: Optional[str], payload: Dict[str, Any]
+    ) -> bool:
         try:
             agent = Agent(reactor)
-            url = self._config.send_push_sygnal_url.encode("utf-8")
+            if sygnal_url is None:
+                return False
+            url = sygnal_url.encode("utf-8")
             body_bytes = json.dumps(payload).encode("utf-8")
 
             producer = FileBodyProducer(BytesIO(body_bytes))
 
-            response = await agent.request(
-                b"POST",
-                url,
-                Headers({b"Content-Type": [b"application/json"]}),
-                producer,
+            response = await make_deferred_yieldable(
+                agent.request(
+                    b"POST",
+                    url,
+                    Headers({b"Content-Type": [b"application/json"]}),
+                    producer,
+                )
             )
 
-            await readBody(response)
+            raw_body = await make_deferred_yieldable(readBody(response))
 
             if response.code >= 400:
                 logger.warning("Sygnal returned %s", response.code)
                 return False
 
-            return True
+            return self._sygnal_accepted(payload, raw_body)
         except Exception:  # noqa: BLE001
             logger.exception("Error posting to Sygnal")
             return False

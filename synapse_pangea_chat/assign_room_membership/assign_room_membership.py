@@ -13,11 +13,28 @@ from synapse.api.errors import (
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
+from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
 from synapse.types import RoomID
-from twisted.internet import defer
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.analytics_push_suppression import (
+    ANALYTICS_INVITE_REASON,
+    ensure_analytics_invite_push_rule,
+    is_analytics_room,
+)
+from synapse_pangea_chat.blocked_join_gate import (
+    server_initiated_join,
+    set_membership,
+)
+from synapse_pangea_chat.joined_via import VIA_CLAIM
+from synapse_pangea_chat.protected_refusal import (
+    CONTROL_BY_FIELD,
+    CONTROL_FIELD,
+    acting_for,
+    control_by,
+    control_of,
+)
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 
 if TYPE_CHECKING:
@@ -44,7 +61,7 @@ class AssignRoomMembership(Resource):
         self._storage_controllers = self._api._hs.get_storage_controllers()
 
     def render_POST(self, request: SynapseRequest):
-        defer.ensureDeferred(self._async_render_POST(request))
+        run_in_background(self._async_render_POST, request)
         return server.NOT_DONE_YET
 
     async def _async_render_POST(self, request: SynapseRequest):
@@ -127,14 +144,15 @@ class AssignRoomMembership(Resource):
 
             results = []
             for user_id in canonical_user_ids:
-                results.append(
-                    await self._assign_user(
+                # Judged for the admin caller, a party to neither side.
+                with acting_for(requester_id):
+                    result = await self._assign_user(
                         requester=requester,
                         room_id=room_id,
                         user_id=user_id,
                         force_join=force_join,
                     )
-                )
+                results.append(result)
 
             respond_with_json(
                 request,
@@ -146,6 +164,7 @@ class AssignRoomMembership(Resource):
                 },
                 send_cors=True,
             )
+        # silent-ok: the caller's auth failure, answered 401 (logged at INFO)
         except (
             MissingClientTokenError,
             InvalidClientTokenError,
@@ -165,9 +184,32 @@ class AssignRoomMembership(Resource):
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
 
+    async def force_join(
+        self,
+        room_id: str,
+        user_id: str,
+        via: str | None = VIA_CLAIM,
+        ratelimit: bool = True,
+    ) -> dict[str, Any]:
+        """Join a local account to a room server-side, as this endpoint's
+        ``force_join`` does: a no-op when already joined, refused when banned.
+        Shared with the student invitation claim, so the join names it
+        (``joined_via``): the claim records its own management.
+        ``ratelimit`` False joins without the rate limit
+        (``set_membership``)."""
+        return await self._assign_user(
+            requester=None,
+            room_id=room_id,
+            user_id=user_id,
+            force_join=True,
+            via=via,
+            ratelimit=ratelimit,
+        )
+
     def _is_valid_room_id(self, room_id: str) -> bool:
         try:
             RoomID.from_string(room_id)
+        # silent-ok: validation only - the caller answers 400 for an invalid id
         except Exception:
             return False
         return True
@@ -212,6 +254,8 @@ class AssignRoomMembership(Resource):
         room_id: str,
         user_id: str,
         force_join: bool,
+        via: str | None = None,
+        ratelimit: bool = True,
     ) -> dict[str, Any]:
         (
             current_membership,
@@ -235,6 +279,8 @@ class AssignRoomMembership(Resource):
                     user_id=user_id,
                     room_id=room_id,
                     current_membership=current_membership,
+                    via=via,
+                    ratelimit=ratelimit,
                 )
                 return self._success_result(user_id, "joined")
 
@@ -244,24 +290,45 @@ class AssignRoomMembership(Resource):
             )
             return self._success_result(user_id, "invited")
         except Exception as e:
-            logger.info(
+            logger.warning(
                 "Failed assigning room membership for %s in %s: %s",
                 user_id,
                 room_id,
                 e,
             )
-            return self._failure_result(user_id, str(e) or "Room assignment failed")
+            result = self._failure_result(user_id, str(e) or "Room assignment failed")
+            # A Protected course managing the account refused: say which
+            # control, as the controls do everywhere (protected_refusal).
+            control = control_of(e)
+            if control is not None:
+                result[CONTROL_FIELD] = control
+                # Said for whoever ``acting_for`` names: this endpoint's
+                # caller, or the claim's requester.
+                result[CONTROL_BY_FIELD] = control_by(e)
+            return result
 
-    async def _invite_user_as_admin(self, user_id: str, room_id: str) -> None:
+    async def _invite_user_as_admin(
+        self, user_id: str, room_id: str, ratelimit: bool = True
+    ) -> None:
         inviter_user_id = await self._get_local_inviter_user_id(room_id)
         if inviter_user_id is None:
             raise RuntimeError("No local joined inviter with sufficient power")
 
-        await self._api.update_room_membership(
-            sender=inviter_user_id,
-            target=user_id,
-            room_id=room_id,
-            new_membership=MEMBERSHIP_INVITE,
+        # An analytics room must never notify, and the bot's retroactive-grant
+        # script reaches analytics rooms through this endpoint.
+        content: dict[str, Any] | None = None
+        if await is_analytics_room(self._api, room_id):
+            await ensure_analytics_invite_push_rule(self._api, user_id)
+            content = {"reason": ANALYTICS_INVITE_REASON}
+
+        await set_membership(
+            self._api,
+            inviter_user_id,
+            user_id,
+            room_id,
+            MEMBERSHIP_INVITE,
+            content,
+            ratelimit=ratelimit,
         )
 
     async def _join_user_as_admin(
@@ -269,6 +336,8 @@ class AssignRoomMembership(Resource):
         user_id: str,
         room_id: str,
         current_membership: str | None,
+        via: str | None = None,
+        ratelimit: bool = True,
     ) -> None:
         join_rules_event = (
             await self._storage_controllers.state.get_current_state_event(
@@ -283,13 +352,11 @@ class AssignRoomMembership(Resource):
             await self._invite_user_as_admin(
                 user_id=user_id,
                 room_id=room_id,
+                ratelimit=ratelimit,
             )
 
-        await self._api.update_room_membership(
-            sender=user_id,
-            target=user_id,
-            room_id=room_id,
-            new_membership=MEMBERSHIP_JOIN,
+        await server_initiated_join(
+            self._api, room_id, user_id, via=via, ratelimit=ratelimit
         )
 
     async def _get_local_inviter_user_id(self, room_id: str) -> str | None:
@@ -333,9 +400,10 @@ class AssignRoomMembership(Resource):
             if isinstance(raw_users_power_levels, dict):
                 users_power_levels = dict(raw_users_power_levels)
 
-        if (
-            create_event is not None
-            and create_event.room_version.msc4289_creator_power_enabled
+        if create_event is not None and getattr(
+            create_event.room_version,
+            "msc4289_creator_power_enabled",
+            False,
         ):
             creators = create_event.content.get("additional_creators", []) + [
                 create_event.sender
@@ -365,9 +433,12 @@ class AssignRoomMembership(Resource):
         return best_candidate[1]
 
     def _coerce_int(self, value: Any, default: int) -> int:
+        if value is None:
+            return default
         try:
             return int(value)
         except (TypeError, ValueError):
+            logger.warning("Non-integer power level %r; using %d", value, default)
             return default
 
     def _success_result(self, user_id: str, action: str) -> dict[str, Any]:

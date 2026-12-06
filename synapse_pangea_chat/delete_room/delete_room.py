@@ -9,17 +9,22 @@ from synapse.api.errors import (
     InvalidClientTokenError,
     MissingClientTokenError,
 )
+from synapse.handlers.pagination import PURGE_ROOM_ACTION_NAME
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
+from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from twisted.internet import defer
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.delete_room.cleanup_space_relationships import (
     cleanup_space_relationships,
 )
-from synapse_pangea_chat.delete_room.constants import MEMBERSHIP_LEAVE
+from synapse_pangea_chat.delete_room.constants import (
+    MEMBERSHIP_LEAVE,
+    ROOM_DELETED_CONTENT_KEY,
+    ROOM_DELETED_REASON,
+)
 from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.delete_room.get_room_members import get_room_members
 from synapse_pangea_chat.delete_room.is_rate_limited import is_rate_limited
@@ -41,11 +46,11 @@ class DeleteRoom(Resource):
         self._api = api
         self._config = config
         self._auth = self._api._hs.get_auth()
-        self._datastores = self._api._hs.get_datastores()
-        self._pagination_handler = self._api._hs.get_pagination_handler()
+        self._task_scheduler = self._api._hs.get_task_scheduler()
+        self._clock = self._api._hs.get_clock()
 
     def render_POST(self, request: SynapseRequest):
-        defer.ensureDeferred(self._async_render_POST(request))
+        run_in_background(self._async_render_POST, request)
         return server.NOT_DONE_YET
 
     async def _async_render_POST(self, request: SynapseRequest):
@@ -88,18 +93,31 @@ class DeleteRoom(Resource):
             if not is_member:
                 respond_with_json(
                     request,
-                    400,
-                    {"error": "Bad request. Not a member of the room"},
+                    403,
+                    {"error": "Forbidden. Not a member of the room"},
                     send_cors=True,
                 )
                 return
 
-            # Ensure request has highest power level
-            if not await user_has_highest_power_level(self._api, requester_id, room_id):
+            # Ensure request has highest power level. A server admin is compared
+            # only with joined members, so an admin who left does not block the
+            # bot from clearing the room out (delete-room.instructions.md § Who
+            # may delete). This gives server admins nothing new: Synapse's admin
+            # API already lets them delete any room, and this routes them through
+            # this endpoint's cleanup. Everyone else keeps the full comparison,
+            # or a student left alone in a course chat could delete it.
+            joined_members = (
+                room_members_ids
+                if await self._api.is_user_admin(requester_id)
+                else None
+            )
+            if not await user_has_highest_power_level(
+                self._api, requester_id, room_id, joined_members
+            ):
                 respond_with_json(
                     request,
-                    400,
-                    {"error": "Bad request. Not the highest power level"},
+                    403,
+                    {"error": "Forbidden. Not the highest power level"},
                     send_cors=True,
                 )
 
@@ -110,16 +128,40 @@ class DeleteRoom(Resource):
 
             for user in room_members_ids:
                 try:
-                    # Try to use the module API for all users, both local and remote
+                    # Only works for local users; remote members can't be
+                    # removed from here (accepted: single-homeserver deployment)
                     await self._api.update_room_membership(
-                        user, user, room_id, MEMBERSHIP_LEAVE
+                        user,
+                        user,
+                        room_id,
+                        MEMBERSHIP_LEAVE,
+                        content={
+                            "reason": ROOM_DELETED_REASON,
+                            ROOM_DELETED_CONTENT_KEY: True,
+                        },
                     )
                 except Exception as e:
-                    logger.error(
+                    logger.warning(
                         "Failed to remove membership for %s in %s: %s", user, room_id, e
                     )
 
-            await self._pagination_handler.purge_room(room_id, force=True)
+            # Defer the purge so the leave events stay available for members'
+            # clients to sync; without force, the purge fails safe if a local
+            # user rejoins during the delay window
+            await self._task_scheduler.schedule_task(
+                PURGE_ROOM_ACTION_NAME,
+                resource_id=room_id,
+                timestamp=self._clock.time_msec()
+                + self._config.delete_room_purge_delay_seconds * 1000,
+            )
+
+            logger.info(
+                "Room %s deleted by %s (%d members removed, purge in %ds)",
+                room_id,
+                requester_id,
+                len(room_members_ids),
+                self._config.delete_room_purge_delay_seconds,
+            )
 
             respond_with_json(
                 request,

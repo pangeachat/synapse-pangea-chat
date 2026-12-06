@@ -1,3 +1,12 @@
+"""``GET /_synapse/client/pangea/v1/request_room_code`` — a fresh class code.
+
+Bearer auth. Answers ``{"access_code": ...}``, free across join rules, claim
+codes and student invitation codes (``code_lookup.new_unique_code``, up to
+``MAX_CODE_ATTEMPTS`` tries, else 500). The client stores it in the room's
+``m.room.join_rules`` under ``access_code``. Alphabet: ``generate_room_code``.
+Design: knock-with-code.instructions.md, "Codes".
+"""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -16,14 +25,12 @@ from synapse.api.errors import (
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
+from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from twisted.internet import defer
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.room_code.generate_room_code import generate_access_code
-from synapse_pangea_chat.room_code.get_rooms_with_access_code import (
-    get_rooms_with_access_code,
-)
+from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
+from synapse_pangea_chat.room_code.code_lookup import new_unique_code
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.room_code.request_room_code"
@@ -33,34 +40,29 @@ logger = logging.getLogger(
 class RequestRoomCode(Resource):
     isLeaf = True
 
-    def __init__(self, api: ModuleApi, config: PangeaChatConfig):
+    def __init__(
+        self, api: ModuleApi, config: PangeaChatConfig, claim_store: CourseClaimStore
+    ):
         super().__init__()
         self._api = api
         self._config = config
         self._auth = self._api._hs.get_auth()
         self._datastores = self._api._hs.get_datastores()
+        self._claim_store = claim_store
 
     def render_GET(self, request: SynapseRequest):
-        defer.ensureDeferred(self._async_render_GET(request))
+        run_in_background(self._async_render_GET, request)
         return server.NOT_DONE_YET
 
     async def _async_render_GET(self, request: SynapseRequest):
         try:
             await self._auth.get_user_by_req(request)
 
-            access_code = None
-            tries = 0
-            max_tries = 10
-            while access_code is None and tries < max_tries:
-                _access_code = generate_access_code()
-
-                # Get the rooms with the access code
-                room_ids = await get_rooms_with_access_code(
-                    access_code=_access_code, room_store=self._datastores.main
-                )
-                if len(room_ids) == 0:
-                    access_code = _access_code
-                tries += 1
+            # Free in join rules and among claim codes, which are not in join
+            # rules (code_lookup).
+            access_code = await new_unique_code(
+                self._datastores.main, self._claim_store
+            )
             if access_code is None:
                 respond_with_json(
                     request,

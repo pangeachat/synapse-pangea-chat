@@ -1,0 +1,47 @@
+{% extends "notice_preferences_base.html" %}
+{% block content %}
+        <h1>Email preferences</h1>
+        <form method="post">
+          {% if token %}<input type="hidden" name="t" value="{{ token }}" />{% endif %}
+          <input type="hidden" name="scope" value="preferences" />
+          <label class="toggle-row master">
+            <span class="toggle-copy">Reminders and offers</span>
+            <input class="switch" type="checkbox" role="switch" id="reminders" name="reminders_enabled" value="yes" {% if not all_off %}checked{% else %}disabled{% endif %} />
+          </label>
+          <div class="preferences" id="categories">
+            {% for row in preference_rows %}
+            <label class="toggle-row">
+              <span class="toggle-copy">{{ row.label }}{% if not row.enabled %}<small>Unsubscribed</small>{% endif %}</span>
+              <input class="switch" type="checkbox" role="switch" name="enabled" value="{{ row.id }}" {% if row.enabled %}checked{% else %}disabled{% endif %} />
+            </label>
+            {% endfor %}
+          </div>
+          <div class="other-messages">
+            <input type="hidden" name="missed_message_shown" value="yes" />
+            <label class="toggle-row"><span class="toggle-copy">Missed-message emails{% if not missed_message_enabled %}<small>Unsubscribed</small>{% endif %}</span><input class="switch" type="checkbox" role="switch" name="missed_message_enabled" value="yes" {% if missed_message_enabled %}checked{% else %}disabled{% endif %} /></label>
+            <label class="toggle-row"><span class="toggle-copy">Course invitations<small>Managed separately</small></span><input class="switch" type="checkbox" role="switch" disabled /></label>
+            <label class="toggle-row"><span class="toggle-copy">Account emails<small>Always on</small></span><input class="switch" type="checkbox" role="switch" checked disabled /></label>
+          </div>
+          <button class="primary" type="submit">Save preferences</button>
+        </form>
+        <script>
+          const master = document.getElementById('reminders');
+          const switches = document.querySelectorAll('#categories .switch:not(:disabled)');
+          function updateCategories() {
+            switches.forEach(control => {
+              if (!master.checked) {
+                if (!control.disabled) control.dataset.previous = String(control.checked);
+                control.checked = false;
+                control.disabled = true;
+              } else {
+                control.disabled = false;
+                if (control.dataset.previous !== undefined) control.checked = control.dataset.previous === 'true';
+                delete control.dataset.previous;
+              }
+            });
+            document.getElementById('categories').classList.toggle('muted', !master.checked);
+          }
+          master.addEventListener('change', updateCategories);
+          updateCategories();
+        </script>
+{% endblock %}

@@ -1,0 +1,26 @@
+{% extends "_brand_email_base.html" %}
+{% from "_brand_cta_button.html" import cta_button %}
+{% set title = "Get ready for class" %}
+{% set show_unsubscribe = false %}
+{% block content %}
+            <tr>
+              <td class="body-content" style="padding:36px 40px 24px;">
+                <p>
+                  Excellent! {{ course_title }} is now yours.
+                </p>
+                <p style="margin-bottom: 8px">
+                  Now, it's time to get ready for the first day of class! Open your course in the educator dashboard to:
+                </p>
+                <ul style="margin: 0 0 16px; padding-left: 20px">
+                  <li>Add students</li>
+                  <li>(Optional) Review the Pangea Chat safety features</li>
+                  <li>(Optional) Tweak your curriculum</li>
+                  <li>(Optional) Buy student seats to Pangea Pro</li>
+                </ul>
+                {{ cta_button(dashboard_url, "Open dashboard") }}
+                <p>
+                  Need help? <a href="{{ support_url }}" style="color: #5e3acf">Schedule a Teacher Support call</a> with the team.
+                </p>
+              </td>
+            </tr>
+{% endblock %}

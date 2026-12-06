@@ -36,12 +36,19 @@ Two admin-adjacent Pangea endpoints extend Synapse with controlled account lifec
 - Scheduled work is processed asynchronously on a recurring background loop.
 - The scheduling mechanism must preserve existing behavior across supported Synapse versions, including short test-time intervals.
 - Repeated force runs should be idempotent at the API contract level: callers receive a successful operation rather than a route-level failure when the feature is enabled.
+- Retries are bounded, never infinite — for both delete and export. Each schedule persists an attempt counter; after a small fixed number of failed attempts (5) the schedule is dropped as terminally failed with one final error log naming the user and the terminal reason. Failures that can never succeed on retry (a 404: the user row is already gone) terminate the schedule on the first attempt. A terminally failed schedule holds no state — a fresh `schedule` or `force` request starts over cleanly.
 
 ## Side Effects
 
-- `delete_user` must deactivate the Matrix account and remove related CMS feedback-log artifacts when configured.
-- `export_user_data` must produce a complete export payload, including CMS feedback logs when available, and degrade gracefully when CMS is unavailable.
+- `delete_user` deactivates the Matrix account. The deletion does not reach CMS user data today; the erase cascade below is the durable design that closes that gap.
+- `export_user_data` produces a complete export payload from Synapse-side data and degrades gracefully when CMS is unavailable.
 - Failures in optional downstream cleanup or upload work must not silently disable the endpoint itself.
+
+## CMS Erase Cascade (PII on deletion)
+
+On account deletion, a CMS-native erase cascade removes the user's PII held in handler collections: it deletes the rating-comment text and redacts other user-authored text in those collections. The erase step is idempotent and decoupled from — and ordered before — the irreversible Synapse deactivation, so a CMS outage can't wedge the deletion retry loop while PII still lingers (a wedged retry against a dead CMS would otherwise leave PII undeleted with no path forward). The erase endpoint lives in CMS; this module calls it.
+
+Export reciprocally includes the user's rating-ledger rows. The generated export artifact has a 30-day retention and is cascade-deleted when the user is deleted, so a stale export can't outlive the account it describes.
 
 ## Registration
 
