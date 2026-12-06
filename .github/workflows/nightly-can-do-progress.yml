@@ -1,13 +1,13 @@
 # The nightly progress pass of the merged Can-Do switch (pangeachat/.github#832).
 # Temporary: deleted with the migration endpoints (scripts/can_do_switch_data/README.md).
-# Design: .github/instructions/migrate-course-progress.instructions.md, "The nightly pass".
+# Design: the docstring of scripts/nightly_can_do_progress.py.
 #
 # This repository is public, so its Actions logs are too: the runner prints counts
 # only, and nothing is uploaded as an artifact.
 #
 # The schedule runs every environment whose nightly window (ENVIRONMENTS in
-# scripts/nightly_can_do_progress.py) includes today; production has none until a
-# person sets one, so it runs only when started by hand.
+# scripts/nightly_can_do_progress.py) includes today; started by hand, any environment
+# runs until its last night.
 name: Nightly Can-Do progress pass
 run-name: "Can-Do progress pass · ${{ inputs.environment || 'scheduled' }}"
 
@@ -42,7 +42,7 @@ jobs:
       ENVIRONMENT: ${{ matrix.environment }}
       DUE_MODE: ${{ github.event_name == 'workflow_dispatch' && 'manual' || 'scheduled' }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

@@ -21,6 +21,23 @@ class DeliveryConflict(DeliveryLogError):
     """A run/person is already reserved or belongs to another notice."""
 
 
+def _cms_error(payload: Any) -> str:
+    """The CMS's own words for a refusal, so the log names the cause. Only its
+    error messages are read, never the request; one that holds an "@" is
+    withheld, since it could be quoting an address back."""
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    messages = [
+        str(error["message"])[:200]
+        for error in (errors if isinstance(errors, list) else [])[:3]
+        if isinstance(error, dict) and error.get("message")
+    ]
+    if not messages:
+        return "no error message"
+    return "; ".join(
+        "[withheld: holds an @]" if "@" in message else message for message in messages
+    )
+
+
 class DeliveryLog:
     def __init__(self, api: ModuleApi, config: PangeaChatConfig):
         self._http = api.http_client
@@ -135,10 +152,11 @@ class DeliveryLog:
         self, record_id: str, req: NoticeRequest, result: Dict[str, Any]
     ) -> None:
         # Device tokens, bodies and addresses must never enter Notification_Log.
+        # The recipient's id stays out too: the row's subject holds it, and the
+        # CMS refuses a delivery record holding any "@" (#414).
         safe = {
             key: result[key]
             for key in (
-                "user_id",
                 "category",
                 "channel",
                 "reason",
@@ -160,8 +178,10 @@ class DeliveryLog:
             no_send_reason=None if sent else result["reason"],
             delivery={"status": result.get("log_status", "complete"), "response": safe},
         )
-        status, _ = await self._request(
+        status, payload = await self._request(
             "PATCH", "/" + quote(record_id, safe=""), {"decision": decision}
         )
         if not 200 <= status < 300:
-            raise DeliveryLogError(f"CMS delivery update failed ({status})")
+            raise DeliveryLogError(
+                f"CMS delivery update failed ({status}): {_cms_error(payload)}"
+            )

@@ -2,7 +2,7 @@
 
 An account whose Synapse-verified email equals a prepared invitation's
 requesting address claims it without the link, through the same first claim
-(create-course-space.instructions.md, "Who the course is created for").
+(create-course-space.instructions.md, "The experience").
 
 It runs when the account signs in, and when a verified address is added to it:
 email sign-up stores the address during registration and the app signs in from
@@ -12,8 +12,8 @@ The same two moments claim every live student invitation whose address the
 account has verified (``student_invitations.claim``; no confirmation, seats
 amendment 2026-10-10).
 Each sign-in also re-applies the managed-record rule to the account's joined
-invitations (managed exactly while not a course admin there), repairing a
-missed power-level event.
+invitations (managed once not a course admin there), repairing a missed
+power-level event.
 """
 
 from __future__ import annotations

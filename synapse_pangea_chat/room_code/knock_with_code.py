@@ -1,3 +1,37 @@
+"""``POST /_synapse/client/pangea/v1/knock_with_code`` — join a course with a code.
+
+Design: knock-with-code.instructions.md. Not a Matrix knock: the user never
+enters ``knock`` membership; the module invites them as a joined admin.
+
+Bearer auth. Body ``{"access_code": "<7 chars>"}``. Answers:
+
+- 200 ``{rooms, already_joined, banned}``: ``rooms`` were invited now or were
+  already invited (the client's own ``/join`` then succeeds, issue #148);
+  ``already_joined`` includes a claimed or replayed course. A room is in
+  exactly one list. The invite arrives over ``/sync``, and the client hides
+  its invite dialog while the code flow handles the join ("Space invite
+  priority" in the client's joining-courses doc).
+- 400 ``M_INVALID_PARAM``: not seven alphanumerics with a digit. This is the
+  only place the format rule lives. Other 400s (no body, no or non-string
+  ``access_code``) carry no errcode, since only a client bug causes them.
+- 404 ``ORG.PANGEA.CODE_NOT_FOUND``: well-formed, opens nothing; also what a
+  spent, revoked or someone else's claim code answers.
+- 403 ``ORG.PANGEA.BANNED_FROM_ROOM`` with ``banned``: banned from every room
+  the code opens (issue #127 / client#6820).
+- 403 ``M_FORBIDDEN``: every room's admins blocked the requester; no detail,
+  so the block is not revealed (blocked-join-gate).
+- 403 ``M_FORBIDDEN`` with ``org.pangea.control``: the Protected course
+  managing the account refused every room the code opens (protected_refusal).
+- 500 ``ORG.PANGEA.INVITE_FAILED`` with ``failed``: every room failed. Before
+  this an all-failed code answered 200 with empty lists, which clients render
+  as "code not found" (issue #197).
+- 503 ``ORG.PANGEA.CLAIM_RECOVERY_REQUIRED``: a requested course's claim
+  could not complete; the reservation stays with the winning account.
+- 429: rate limited (``is_rate_limited``).
+
+Order matters: a private claim or an admin code is processed before the
+"already a member" shortcut, so a member can still be made an admin.
+"""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -29,6 +63,7 @@ from synapse_pangea_chat.email_invite.course_claims import (
     CourseClaim,
     CourseClaimStore,
 )
+from synapse_pangea_chat.email_invite.course_invitations import invitation_kind
 from synapse_pangea_chat.room_code.burn_admin_code import burn_admin_code
 from synapse_pangea_chat.room_code.constants import (
     ERRCODE_BANNED_FROM_ROOM,
@@ -45,6 +80,18 @@ try:
 except ImportError:
     # Sentry is an optional Synapse extra; without it captures are no-ops.
     sentry_sdk = None
+from synapse_pangea_chat.joined_via import (
+    VIA_CODE,
+    VIA_INSTRUCTOR,
+    module_write,
+    named,
+)
+from synapse_pangea_chat.protected_refusal import (
+    acting_for,
+    control_by,
+    control_of,
+    refusal_body,
+)
 from synapse_pangea_chat.room_code.code_index import RoomCodeMatch
 from synapse_pangea_chat.room_code.code_lookup import rooms_for_code
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
@@ -97,6 +144,28 @@ class KnockWithCode(Resource):
         self._claim_store = claim_store
         self._notifier = notifier
         self._provisioner = provisioner
+
+    async def _hold_after_creation(self) -> None:
+        """Wait before answering a claim that has just created its course.
+
+        Synapse stores a new room's create event and its creator's join before
+        the rest of its state, so the claimant's app receives the room as
+        joined about a second before it receives ``pangea.course_plan``. The
+        released apps open the course page as soon as this endpoint answers,
+        read the plan once, and show "This course is no longer available" when
+        it is not there yet. Answering a few seconds later lets the sync that
+        carries the plan reach the app first. It narrows the race rather than
+        closing it: the app's own fix is to read the plan again when it
+        arrives. The verified-address claim at sign-in does not wait, because
+        no app is waiting on it to open the course. The released apps handle
+        a course answered as already joined before sync catches up only in
+        this narrowed form; end-to-end checks on each supported app are still
+        owed. May deserve a line in knock-with-code.instructions.md,
+        "Claiming a course".
+        """
+        hold = self._config.course_claim_response_hold_seconds
+        if hold > 0:
+            await self._api.sleep(hold)
 
     def render_POST(self, request: SynapseRequest):
         run_in_background(self._async_render_POST, request)
@@ -167,7 +236,17 @@ class KnockWithCode(Resource):
             if self._provisioner is not None:
                 invitation = await self._claim_store.invitations.for_code(access_code)
                 if invitation is not None:
+                    # Read before the claim: a completed invitation is a replay
+                    # of a course that already exists.
+                    # An instructor invitation joins a course that already
+                    # holds its plan.
+                    created_now = (
+                        invitation["status"] != "completed"
+                        and invitation_kind(invitation) == "course"
+                    )
                     room = await self._provisioner.claim(invitation, requester_id)
+                    if created_now:
+                        await self._hold_after_creation()
                     respond_with_json(
                         request,
                         200,
@@ -229,6 +308,9 @@ class KnockWithCode(Resource):
             # narrow window between that account taking the claim and its
             # promotion spending the code. The code is spent either way.
             spent_rooms: List[str] = []
+            # The Protected course control that refused each such room
+            # (protected_refusal): a refusal, not a failure.
+            refused_controls: List[Tuple[str, str]] = []
             for match in matches:
                 try:
                     membership = await get_user_room_membership(
@@ -312,19 +394,30 @@ class KnockWithCode(Resource):
                         # redundant and at worst a failure that hid the room
                         # from every list. Return it in `rooms` so the
                         # client's own /join proceeds (issue #148).
-                        await invite_user_to_room(
-                            api=self._api,
-                            user_id=requester_id,
-                            room_id=match.room_id,
-                        )
+                        # Judged for the code's user: whose control a
+                        # refusal names is said for them (protected_refusal).
+                        with acting_for(requester_id):
+                            await invite_user_to_room(
+                                api=self._api,
+                                user_id=requester_id,
+                                room_id=match.room_id,
+                                # An admin code or a course claim makes an admin.
+                                via=(
+                                    VIA_INSTRUCTOR
+                                    if match.is_admin_code or claim is not None
+                                    else VIA_CODE
+                                ),
+                            )
 
                     if claim is not None and membership != MEMBERSHIP_JOIN:
-                        await self._api.update_room_membership(
-                            sender=requester_id,
-                            target=requester_id,
-                            room_id=match.room_id,
-                            new_membership=MEMBERSHIP_JOIN,
-                        )
+                        with module_write():
+                            await self._api.update_room_membership(
+                                sender=requester_id,
+                                target=requester_id,
+                                room_id=match.room_id,
+                                new_membership=MEMBERSHIP_JOIN,
+                                content=named(VIA_INSTRUCTOR),
+                            )
                         membership = MEMBERSHIP_JOIN
                     # Admin code: promote to admin and burn the code
                     if match.is_admin_code:
@@ -370,9 +463,7 @@ class KnockWithCode(Resource):
                             # could not be retried. The notice is already
                             # recorded as owed; the retry loop covers a send
                             # that does not finish.
-                            run_in_background(
-                                self._notifier.notify, match.room_id, requester_id
-                            )
+                            self._notifier.notify_soon(match.room_id, requester_id)
                     # Listed only once everything for the room has succeeded,
                     # so a room is in exactly one list.
                     if membership == MEMBERSHIP_JOIN:
@@ -380,6 +471,15 @@ class KnockWithCode(Resource):
                     else:
                         invited_rooms.append(match.room_id)
                 except Exception as e:
+                    control = control_of(e)
+                    if control is not None:
+                        logger.info(
+                            "Protected course control %s refused %s",
+                            control,
+                            match.room_id,
+                        )
+                        refused_controls.append((control, control_by(e)))
+                        continue
                     # A failed room must not block the others, but it must
                     # not vanish either: capture it, and count it so an
                     # all-rooms-failed code doesn't answer 200-with-empty-
@@ -416,6 +516,20 @@ class KnockWithCode(Resource):
                         "error": "Failed to invite to any room matching the code",
                         "failed": failed_rooms,
                     },
+                    send_cors=True,
+                )
+                return
+            if refused_controls and not invited_rooms and not already_joined_rooms:
+                # After the failures: a genuine fault in another room is a
+                # server error, not hidden behind the refusal.
+                # The course managing the account does not allow this join
+                # (Protected courses): the same refusal the controls give
+                # everywhere, naming the control, so it reads neither as a
+                # server fault nor as a wrong code.
+                respond_with_json(
+                    request,
+                    403,
+                    refusal_body(*refused_controls[0]),
                     send_cors=True,
                 )
                 return

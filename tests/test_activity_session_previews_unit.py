@@ -8,9 +8,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from synapse_pangea_chat.activity_session_previews.get_activity_session_previews import (
     _activity_session_ids,
     _child_room_ids,
+    _live_session_ids,
     _member_space_ids,
     get_activity_session_previews,
     has_valid_via,
+    is_live_session,
 )
 
 USER = "@learner:my.domain.name"
@@ -169,7 +171,7 @@ class TestGetActivitySessionPreviews(unittest.IsolatedAsyncioTestCase):
             result = await get_activity_session_previews(
                 [SPACE_A], None, USER, MagicMock(), store, MagicMock()
             )
-        self.assertEqual(result, preview)
+        self.assertEqual(result, {"rooms": preview})
         mock_preview.assert_awaited_once()
         self.assertEqual(mock_preview.await_args_list[0].args[0], [SESSION_1])
         # Only this membership-gated read asks for the pending invites, for its
@@ -186,5 +188,152 @@ class TestGetActivitySessionPreviews(unittest.IsolatedAsyncioTestCase):
             result = await get_activity_session_previews(
                 [SPACE_A], None, USER, MagicMock(), store, MagicMock()
             )
-        self.assertEqual(result, {})
+        self.assertEqual(result, {"rooms": {}})
         mock_preview.assert_not_awaited()
+
+
+BOT = "@bot:my.domain.name"
+PEER = "@peer:my.domain.name"
+
+
+def _roles(*seats: Tuple[str, Optional[str]]) -> dict:
+    return {
+        "roles": {
+            f"role{i}": {"user_id": user, "finished_at": finished}
+            for i, (user, finished) in enumerate(seats)
+        }
+    }
+
+
+class TestIsLiveSession(unittest.TestCase):
+    def test_someone_seated_and_present_is_live(self) -> None:
+        self.assertTrue(is_live_session(_roles((USER, None)), {USER}, BOT))
+
+    def test_everyone_left_is_not_live(self) -> None:
+        self.assertFalse(is_live_session(_roles((USER, None)), set(), BOT))
+
+    def test_only_the_bot_present_is_not_live(self) -> None:
+        roles = _roles((USER, None), (BOT, None))
+        self.assertFalse(is_live_session(roles, {BOT}, BOT))
+
+    def test_present_non_role_member_does_not_count(self) -> None:
+        self.assertFalse(is_live_session(_roles((USER, None)), {PEER}, BOT))
+
+    def test_all_present_finished_is_not_live(self) -> None:
+        roles = _roles((USER, "2026-12-01T00:00:00Z"), (PEER, None))
+        # PEER left unfinished, USER finished and stayed: finished.
+        self.assertFalse(is_live_session(roles, {USER}, BOT))
+
+    def test_one_finished_another_still_playing_is_live(self) -> None:
+        roles = _roles((USER, "2026-12-01T00:00:00Z"), (PEER, None))
+        self.assertTrue(is_live_session(roles, {USER, PEER}, BOT))
+
+    def test_camel_case_finished_key(self) -> None:
+        roles = {"roles": {"r": {"user_id": USER, "finishedAt": "2026-12-01"}}}
+        self.assertFalse(is_live_session(roles, {USER}, BOT))
+
+    def test_unfinished_bot_seat_does_not_keep_it_live(self) -> None:
+        roles = _roles((USER, "2026-12-01T00:00:00Z"), (BOT, None))
+        self.assertFalse(is_live_session(roles, {USER, BOT}, BOT))
+
+    def test_no_bot_configured_counts_the_bot_as_a_person(self) -> None:
+        roles = _roles((USER, None), (BOT, None))
+        self.assertTrue(is_live_session(roles, {BOT}, None))
+
+    def test_malformed_content_is_not_live(self) -> None:
+        self.assertFalse(is_live_session(None, {USER}, BOT))
+        self.assertFalse(is_live_session({"roles": "x"}, {USER}, BOT))
+        self.assertFalse(is_live_session({}, {USER}, BOT))
+
+
+def _roles_row(room_id: str, content: Any, ts: int = 1000) -> Tuple[str, str]:
+    return (room_id, json.dumps({"content": content, "origin_server_ts": ts}))
+
+
+class TestLiveSessionIds(unittest.IsolatedAsyncioTestCase):
+    async def test_keeps_live_drops_finished_and_abandoned(self) -> None:
+        store = _room_store()
+        store.db_pool.execute = AsyncMock(
+            side_effect=[
+                [
+                    _roles_row(SESSION_1, _roles((USER, None))),
+                    _roles_row(SESSION_2, _roles((PEER, "2026-12-01"))),
+                ],
+                [(SESSION_1, USER), (SESSION_2, PEER)],
+            ]
+        )
+        live, changed = await _live_session_ids(
+            [SESSION_1, SESSION_2, CHAT], None, BOT, store
+        )
+        self.assertEqual(live, [SESSION_1])
+        self.assertEqual(changed, [SESSION_1, SESSION_2, CHAT])
+
+    async def test_active_since_drops_older_seats(self) -> None:
+        store = _room_store()
+        store.db_pool.execute = AsyncMock(
+            side_effect=[
+                [
+                    _roles_row(SESSION_1, _roles((USER, None)), ts=500),
+                    _roles_row(SESSION_2, _roles((PEER, "2026-12-01")), ts=2000),
+                ],
+                [(SESSION_1, USER), (SESSION_2, PEER)],
+            ]
+        )
+        live, changed = await _live_session_ids(
+            [SESSION_1, SESSION_2], 1000, BOT, store
+        )
+        self.assertEqual(live, [])
+        self.assertEqual(changed, [SESSION_2])
+
+    async def test_no_sessions_no_query(self) -> None:
+        store = _room_store()
+        self.assertEqual(await _live_session_ids([], None, BOT, store), ([], []))
+        store.db_pool.execute.assert_not_awaited()
+
+
+class TestGetLiveActivitySessionPreviews(unittest.IsolatedAsyncioTestCase):
+    def _store(self) -> Any:
+        store = _room_store()
+        store.db_pool.execute = AsyncMock(
+            side_effect=[
+                [
+                    _child_row(SPACE_A, SESSION_1, {"via": ["my.domain.name"]}),
+                    _child_row(SPACE_A, SESSION_2, {"via": ["my.domain.name"]}),
+                ],
+                [(SESSION_1, None), (SESSION_2, None)],
+                [
+                    _roles_row(SESSION_1, _roles((USER, None)), ts=2000),
+                    _roles_row(SESSION_2, _roles((PEER, None)), ts=500),
+                ],
+                [(SESSION_1, USER)],
+            ]
+        )
+        return store
+
+    async def _call(self, **kwargs: Any) -> Tuple[Any, Any]:
+        config = MagicMock()
+        config.user_activity_notification_bot_user_id = BOT
+        with patch(
+            "synapse_pangea_chat.activity_session_previews."
+            "get_activity_session_previews.get_room_preview",
+            new=AsyncMock(return_value={SESSION_1: {}}),
+        ) as mock_preview:
+            result = await get_activity_session_previews(
+                [SPACE_A], None, USER, MagicMock(), self._store(), config, **kwargs
+            )
+        return result, mock_preview
+
+    async def test_live_previews_only_live_sessions(self) -> None:
+        result, mock_preview = await self._call(live=True)
+        self.assertEqual(mock_preview.await_args_list[0].args[0], [SESSION_1])
+        self.assertEqual(result, {"rooms": {SESSION_1: {}}})
+
+    async def test_active_since_adds_followed_rooms(self) -> None:
+        result, _ = await self._call(live=True, active_since=1000)
+        self.assertEqual(result["followed_rooms"], [SESSION_1])
+
+    async def test_unscoped_plan_query_skips_event_json(self) -> None:
+        store = _room_store(rows=[(SESSION_1, None)])
+        await _activity_session_ids([SESSION_1], None, store)
+        query = store.db_pool.execute.await_args_list[0].args[1]
+        self.assertNotIn("event_json", query)

@@ -8,6 +8,7 @@ from urllib.parse import quote
 import requests
 
 from tests.base_e2e import BaseSynapseE2ETest
+from tests.mock_cms_server import MockCmsServer
 from tests.smtp_sink import SmtpSink, body_text
 
 PREFIX = "/_synapse/client/pangea/"
@@ -21,12 +22,17 @@ class ClaimByEmailHelpers:
     that homeserver's config, so it lives as long as the class."""
 
     sink: SmtpSink
+    cms_url: str
 
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()  # type: ignore[misc]
         cls.sink = SmtpSink().start()
         cls.addClassCleanup(cls.sink.stop)
+        # The invitation email asks the CMS whether its address refused it.
+        cms = MockCmsServer()
+        cls.cms_url = cms.start()
+        cls.addClassCleanup(cms.stop)
 
     def request(self, method, path, token, body=None):
         return requests.request(
@@ -69,7 +75,7 @@ class TestClaimByEmailE2E(ClaimByEmailHelpers, BaseSynapseE2ETest):
         requested = f"Teacher+{self.tag}@School.example"
         verified = f"teacher+{self.tag}@school.example"
         await self.homeserver(
-            module_config={"app_base_url": APP},
+            module_config={"app_base_url": APP, "cms_base_url": self.cms_url},
             synapse_config_overrides={"email": self.sink.synapse_email_config()},
         )
         users = {}
@@ -110,7 +116,17 @@ class TestClaimByEmailE2E(ClaimByEmailHelpers, BaseSynapseE2ETest):
             tokens["teacher"],
         ).json()
         self.assertEqual(power["users"][users["teacher"]], 100)
-        self.assertIsNotNone(self.sink.wait_for(requested, "Invite your students"))
+        # The claim email goes to the claiming account's own confirmed address,
+        # which here is the requesting address as the account holds it.
+        self.assertIsNotNone(self.sink.wait_for(verified, "Get ready for class"))
+        self.assertEqual(
+            [
+                m
+                for m in self.sink.messages_to(requested)
+                if "Get ready" in str(m["Subject"])
+            ],
+            [],
+        )
 
         # Signing in again makes no second course.
         _, tokens["teacher"] = await self.login_user(
@@ -156,7 +172,7 @@ class TestClaimByEmailSignUpE2E(ClaimByEmailHelpers, BaseSynapseE2ETest):
         secret = "claim-by-email-secret"
         register = "/_matrix/client/v3/register"
         await self.homeserver(
-            module_config={"app_base_url": APP},
+            module_config={"app_base_url": APP, "cms_base_url": self.cms_url},
             synapse_config_overrides={
                 "email": self.sink.synapse_email_config(),
                 "enable_registration": True,

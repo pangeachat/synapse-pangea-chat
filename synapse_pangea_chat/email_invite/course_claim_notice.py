@@ -1,11 +1,13 @@
 """Sending the claim notice, once, with a retry for a failed send.
 
-The notice is the second email of a requested course's claim: the class link,
-sent to the address the course was requested from
-(knock-with-code.instructions.md, "Claiming a course"). It is how the teacher
-gets the link to share, so a transient mail failure must not lose it: the admin
-code is already spent by then, and resubmitting the link answers "code not
-found".
+The notice is the second email of a requested course's claim, the share kit,
+sent to the claiming account's confirmed address, or, when it has none, to the
+address the course was requested from or the delivery address the caller last
+gave (knock-with-code.instructions.md, "Codes, share kit and existing
+courses"). It is
+how the teacher is sent on to the course, so a transient mail failure must not
+lose it: the admin code is already spent by then, and resubmitting the link
+answers "code not found".
 
 ``notify`` sends it under a lease from the claim store. ``knock_with_code``
 calls it right after the claim; a looping call retries every owed notice whose
@@ -22,7 +24,11 @@ from synapse.api.constants import EventTypes
 from synapse.metrics.background_process_metrics import run_as_background_process
 from synapse.module_api import ModuleApi
 
-from synapse_pangea_chat.email_invite.build_join_url import build_join_url
+from synapse_pangea_chat.email_invite.claim_email_copy import (
+    ClaimCopy,
+    ClaimCopyUnusable,
+    ClaimEmailCopy,
+)
 from synapse_pangea_chat.email_invite.course_claim_emails import CourseClaimMailer
 from synapse_pangea_chat.email_invite.course_claims import (
     MAX_NOTICE_ATTEMPTS,
@@ -32,10 +38,11 @@ from synapse_pangea_chat.moderation.compat import (
     background_process_args,
     looping_call_interval,
 )
-from synapse_pangea_chat.room_code.constants import (
-    ACCESS_CODE_JOIN_RULE_CONTENT_KEY,
-    EVENT_TYPE_M_ROOM_JOIN_RULES,
+from synapse_pangea_chat.notice_delivery.common import (
+    CLICK_ORIGIN_CLAIM_MAIL,
+    signed_click_url,
 )
+from synapse_pangea_chat.notice_delivery.request import Destination
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -59,6 +66,9 @@ logger = logging.getLogger(
 NOTICE_LEASE_MS = 10 * 60 * 1000
 #: How often the retry looks for owed notices.
 RETRY_INTERVAL_SECONDS = 5 * 60
+#: The Teacher Support calendar, the module's own share kit's second link (the
+#: engagement check-in's call to action).
+TEACHER_SUPPORT_URL = "https://calendar.app.google/mLWQeUmdB5pdLjK66"
 
 
 def _capture_exception(e: Exception) -> None:
@@ -84,6 +94,7 @@ class CourseClaimNotifier:
         self._config = config
         self._store = store
         self._mailer = mailer
+        self._copy = ClaimEmailCopy(api, config)
         self._clock = api._hs.get_clock()
 
     def start_retry_loop(self) -> None:
@@ -107,6 +118,19 @@ class CourseClaimNotifier:
         for room_id, claimer_id in owed:
             await self.notify(room_id, claimer_id)
 
+    def notify_soon(self, room_id: str, claimer_id: str) -> None:
+        """Send the claim notice in the background, as its own background process,
+        so the claim request's answer never waits on it and the send (a CMS read
+        and a mail server, each bounded) does not run in the request's logging
+        context after the request has finished."""
+        run_as_background_process(  # type: ignore[call-arg]
+            *background_process_args(
+                self._api._hs, "pangea_course_claim_notice", self.notify
+            ),
+            room_id,
+            claimer_id,
+        )
+
     async def notify(self, room_id: str, claimer_id: str) -> None:
         """Send the claim notice if it is owed and nobody else is sending it.
 
@@ -121,16 +145,16 @@ class CourseClaimNotifier:
             if reservation is None:
                 return
             attempt = reservation.attempt
-            course_title, class_code = await self._course_title_and_class_code(room_id)
-            # A read failure here raises: the notice stays owed and is retried, never sent from the
-            # module's template in place of the caller's.
-            rendered = await self._store.invitations.claimed_email_for_room(room_id)
+            course_title = await self._course_title(room_id)
+            cta_url, cta2_url = self._links(room_id, claimer_id)
             await self._mailer.send_course_claimed(
-                email_address=reservation.requested_email,
+                email_address=await self._address(
+                    claimer_id, reservation.requested_email
+                ),
                 course_title=course_title,
-                class_url=build_join_url(self._config.app_base_url, class_code),
-                class_code=class_code,
-                rendered=rendered,
+                cta_url=cta_url,
+                cta2_url=cta2_url,
+                copy=await self._published_copy(room_id),
             )
             await self._store.mark_notice_sent(
                 room_id, claimer_id, self._clock.time_msec()
@@ -148,21 +172,86 @@ class CourseClaimNotifier:
                     )
                 )
 
-    async def _course_title_and_class_code(self, room_id: str) -> tuple[str, str]:
-        state = await self._api.get_room_state(
-            room_id=room_id,
-            event_filter=[
-                (EVENT_TYPE_M_ROOM_JOIN_RULES, None),
-                (EventTypes.Name, None),
-            ],
+    async def _address(self, claimer_id: str, requested_email: str) -> str:
+        """Where the email goes: the claiming account's own confirmed address, since
+        the email's links are signed for that account and a forwarded claim link
+        may have been used by someone else. An account with no confirmed address
+        (some sign-ins have none), or one whose addresses cannot be read, gets it
+        at the address the course was requested from, or the delivery address a
+        reminder last gave, so the email always goes somewhere. Of several
+        confirmed addresses, the one confirmed first."""
+        try:
+            threepids = await self._api._hs.get_datastores().main.user_get_threepids(
+                claimer_id
+            )
+        except Exception as e:
+            logger.error(
+                f"Could not read the claiming account's addresses: {type(e).__name__}; "
+                "sending to the requesting address"
+            )
+            _capture_exception(e)
+            return requested_email
+        confirmed = sorted(
+            (
+                (int(getattr(t, "validated_at", 0) or 0), t.address.strip())
+                for t in threepids
+                if getattr(t, "medium", None) == "email"
+                and isinstance(getattr(t, "address", None), str)
+                and t.address.strip()
+                and getattr(t, "validated_at", None)
+            ),
         )
-        class_code: Any = None
-        title = ""
+        return confirmed[0][1] if confirmed else requested_email
+
+    async def _published_copy(self, room_id: str) -> Optional[ClaimCopy]:
+        """The CMS's published copy for this email, or None for the module's own
+        template. Never raises: a CMS that cannot be read, or copy that cannot be
+        sent, is captured with its reason and the educator still gets the email."""
+        try:
+            return await self._copy.read()
+        except ClaimCopyUnusable as e:
+            logger.warning(
+                f"Claim email copy not used for {room_id} ({e.reason}); "
+                "sending the module's template"
+            )
+            _capture_exception(e)
+        except Exception as e:
+            logger.error(
+                f"Claim email copy read failed for {room_id}: {type(e).__name__}; "
+                "sending the module's template"
+            )
+            _capture_exception(e)
+        return None
+
+    def _links(self, room_id: str, claimer_id: str) -> tuple[str, str]:
+        """The email's signed links, made for the claiming account: the claimed
+        course on the dashboard and the Teacher Support calendar."""
+        targets: tuple[dict[str, Any], ...] = (
+            {"kind": "dashboard"},
+            {"kind": "external", "url": TEACHER_SUPPORT_URL},
+        )
+        links = []
+        for target, link in zip(targets, ("cta", "cta2")):
+            # Read back as stored, not parsed again: a host removed from the allowlist
+            # retires the link at the click and must not keep the email from going.
+            destination = Destination.stored(target).for_course(room_id)
+            links.append(
+                signed_click_url(
+                    self._api,
+                    self._config,
+                    user_id=claimer_id,
+                    destination=destination.compact(),
+                    link=link,
+                    origin=CLICK_ORIGIN_CLAIM_MAIL,
+                )
+            )
+        return links[0], links[1]
+
+    async def _course_title(self, room_id: str) -> str:
+        state = await self._api.get_room_state(
+            room_id=room_id, event_filter=[(EventTypes.Name, None)]
+        )
         for event in state.values():
-            if event.type == EVENT_TYPE_M_ROOM_JOIN_RULES:
-                class_code = event.content.get(ACCESS_CODE_JOIN_RULE_CONTENT_KEY)
-            elif event.type == EventTypes.Name:
-                title = event.content.get("name") or ""
-        if not isinstance(class_code, str) or not class_code:
-            raise ValueError(f"Claimed course {room_id} has no class code")
-        return title, class_code
+            if event.type == EventTypes.Name:
+                return event.content.get("name") or ""
+        return ""

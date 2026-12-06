@@ -7,8 +7,8 @@ from urllib.parse import quote
 import psycopg2
 import requests
 
-from synapse_pangea_chat.email_invite.course_claim_emails import class_qr_png
 from tests.base_e2e import BaseSynapseE2ETest
+from tests.mock_cms_server import MockCmsServer
 from tests.smtp_sink import SmtpSink, body_text
 
 PREFIX = "/_synapse/client/pangea/"
@@ -17,12 +17,29 @@ APP = "https://app.example.test"
 
 class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
     sink: SmtpSink
+    cms: MockCmsServer
+    cms_url: str
 
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
         cls.sink = SmtpSink().start()
         cls.addClassCleanup(cls.sink.stop)
+        # A claimed course takes a new quest only once that quest's Can-Do
+        # list is built (set-course-plan), so the quests it moves to must be
+        # readable. Each has no Can-Dos, so its list is built from the quest
+        # alone.
+        cls.cms = MockCmsServer()
+        cls.cms_url = cls.cms.start()
+        cls.addClassCleanup(cls.cms.stop)
+        for quest in ("quest-starter", "quest-tailored", "quest-final"):
+            cls.cms.seed_quest(
+                {
+                    "id": quest,
+                    "req": {"target_language": "es"},
+                    "res": {"learning_objective_sequence": []},
+                }
+            )
 
     def request(self, method, path, token, body=None):
         return requests.request(
@@ -49,7 +66,7 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
         email = f"requester+{self.tag}@school.example"
         race_email = f"race+{self.tag}@school.example"
         await self.homeserver(
-            module_config={"app_base_url": APP},
+            module_config={"app_base_url": APP, "cms_base_url": self.cms_url},
             synapse_config_overrides={"email": self.sink.synapse_email_config()},
         )
         tokens = {}
@@ -103,37 +120,31 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
                 "subject": "Invitation reminder",
                 "body": "Your prepared course awaits.",
                 "cta_label": "Claim course",
-                # The share kit the caller rendered, sent at the claim with the class link filled in.
+                # What an older caller sends for the email at the claim is ignored,
+                # whatever its shape: that email's words are the CMS's.
                 "claimed_email": {
                     "subject": "Your class link is ready",
-                    "html": '<p>Share <a href="{{class_url}}">this link</a> ({{class_code}}).</p><img src="{{class_qr}}" alt="QR code"><p>{{receiving_reason}}</p>',
-                    "text": "Share this link: {{class_url}}\n{{receiving_reason}}",
-                    "receiving_reason": "You asked us for a course.",
-                },
-            },
-        )
-        self.assertEqual(reminder.status_code, 200, reminder.text)
-        refused = self.post(
-            "v2/send_course_claim_reminder",
-            op,
-            {
-                "invitation_id": ident,
-                "subject": "x",
-                "body": "x",
-                "cta_label": "x",
-                "claimed_email": {
-                    "subject": "x",
                     "html": "<p>{{cta_url}}</p>",
                     "text": "{{class_url}}",
                 },
             },
         )
-        self.assertEqual(refused.status_code, 400, refused.text)
+        self.assertEqual(reminder.status_code, 200, reminder.text)
         message = self.sink.wait_for(email, "Invitation reminder")
         new_code = re.search(
             re.escape(APP) + r"/([a-zA-Z0-9]{7})", body_text(message)
         ).group(1)
         self.assertNotEqual(code, new_code)
+        self.cms.seed_engagement_copy(
+            "course_invite/class_link",
+            {
+                "subject": "Get set for {course_title}",
+                "html": '<p>{course_title} is yours, from the CMS.</p>\n<div class="cta-block"><a href="{cta_url}">Open dashboard</a></div>\n<p><a href="{cta2_url}">Book a call</a></p>',
+                "text": "{course_title} is yours, from the CMS.\n\nOpen dashboard: {cta_url}\n\nBook a call: {cta2_url}",
+            },
+        )
+        self.addCleanup(self.cms.seed_engagement_copy, "course_invite/class_link", None)
+        asks_before = len(self.cms.engagement_copy_asks())
         # Neither the operator nor a conversational bot is a member.
         claimed = self.post("v1/knock_with_code", teacher, {"access_code": code})
         self.assertEqual(claimed.status_code, 200, claimed.text)
@@ -158,21 +169,24 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
                 "require_analytics_access"
             ]
         )
-        share_kit = self.sink.wait_for(email, "Your class link is ready")
+        # The email at the claim is the copy published in the CMS at that moment,
+        # with the module's signed links, and no class link or code.
+        claimed_mail = self.sink.wait_for(email, "Get set for Prepared course")
+        self.assertIsNotNone(claimed_mail)
+        claimed_body = body_text(claimed_mail)
+        self.assertIn("Prepared course is yours, from the CMS.", claimed_body)
+        self.assertIn("/_synapse/client/pangea/v1/n?t=", claimed_body)
         class_code = self.state(teacher, room, "m.room.join_rules")["access_code"]
-        self.assertIn(APP + "/" + class_code, body_text(share_kit))
-        # The QR code of that link rides along as an inline image the HTML references.
-        images = [p for p in share_kit.walk() if p.get_content_type() == "image/png"]
-        self.assertEqual(len(images), 1)
-        self.assertEqual(
-            images[0].get_payload(decode=True), class_qr_png(APP + "/" + class_code)
-        )
-        self.assertIn(
-            'src="cid:' + images[0]["Content-ID"].strip("<>") + '"',
-            body_text(share_kit),
-        )
-        self.assertIn("You asked us for a course.", body_text(share_kit))
-        self.assertNotIn("{{", body_text(share_kit))
+        self.assertNotIn(class_code, claimed_body)
+        self.assertNotIn("{cta", claimed_body)
+        self.assertNotIn("Your class link is ready", claimed_body)
+        self.assertEqual(len(self.cms.engagement_copy_asks()), asks_before + 1)
+        # The read runs in the notice's background send: it must leave no logging
+        # context behind and log no failure of its own.
+        log = "\n".join(self.server_log())
+        self.assertNotIn("Expected logging context", log)
+        self.assertNotIn("Claim email copy", log)
+        self.assertNotIn("Failed to send the claim notice", log)
         for link in (code, new_code):
             replay = self.post("v1/knock_with_code", teacher, {"access_code": link})
             self.assertEqual(replay.json()["already_joined"], [room])
@@ -316,7 +330,7 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
         """create-course-space.instructions.md, "Replacing the course plan"."""
         email = f"replace+{self.tag}@school.example"
         await self.homeserver(
-            module_config={"app_base_url": APP},
+            module_config={"app_base_url": APP, "cms_base_url": self.cms_url},
             synapse_config_overrides={"email": self.sink.synapse_email_config()},
         )
         users, tokens = {}, {}
@@ -384,6 +398,17 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
         )
         self.assertEqual(
             self.state(teacher, room, "m.room.topic")["topic"], "Tailored course text"
+        )
+
+        # A quest whose Can-Do list cannot be built is refused with the reason,
+        # and the room keeps its quest.
+        unbuilt = self.post(
+            path, op, replacement("quest-missing", "quest-tailored", "Missing course")
+        )
+        self.assertEqual(unbuilt.status_code, 422, unbuilt.text)
+        self.assertEqual(unbuilt.json()["code"], "quest_not_found")
+        self.assertEqual(
+            self.state(teacher, room, "pangea.course_plan")["uuid"], "quest-tailored"
         )
 
         # After the claim the room is rewritten, sent as its instructor.

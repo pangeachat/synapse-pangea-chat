@@ -12,9 +12,11 @@ from typing import Any
 from uuid import uuid4
 
 from synapse.api.errors import SynapseError
+from synapse.storage.engines import PostgresEngine
 from synapse.util.threepids import canonicalise_email
 
 from synapse_pangea_chat.email_invite.course_claims import admin_code_digest
+from synapse_pangea_chat.schema_lock import lock_schema
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS pangea_course_invitation (
@@ -30,7 +32,9 @@ SCHEMA = (
         attempt_id TEXT PRIMARY KEY, invitation_id TEXT NOT NULL,
         created_at_ms BIGINT NOT NULL, finished_at_ms BIGINT,
         outcome TEXT NOT NULL)""",
-    # The caller-rendered share kit sent at claim, with the class link as a slot.
+    # Retired: the caller-rendered email once sent at the claim. Nothing reads or writes it
+    # now (the claim email is read from the CMS, claim_email_copy.py); the table is left in
+    # place so no deploy drops data.
     """CREATE TABLE IF NOT EXISTS pangea_course_invitation_claimed_email (
         invitation_id TEXT PRIMARY KEY, subject TEXT NOT NULL, html TEXT NOT NULL,
         text TEXT NOT NULL, receiving_reason TEXT NOT NULL,
@@ -41,6 +45,16 @@ SCHEMA = (
         invitation_id TEXT NOT NULL, replaced_at_ms BIGINT NOT NULL,
         previous_course_plan_id TEXT, course_plan_id TEXT NOT NULL,
         operator_id TEXT NOT NULL)""",
+)
+#: Columns added after their tables were first created, by table: each is added in place
+#: on first use. ``delivery_email`` is where the caller last asked the invitation's mail
+#: to go; ``requested_email`` stays the address an account claims by without a link.
+#: The claimed email's destinations are stored in their request form, as JSON.
+ADDED_COLUMNS = (
+    ("pangea_course_invitation", "delivery_email", "TEXT"),
+    ("pangea_course_invitation_claimed_email", "destination", "TEXT"),
+    ("pangea_course_invitation_claimed_email", "secondary_destination", "TEXT"),
+    ("pangea_course_invitation_claimed_email", "unsubscribe_url", "TEXT"),
 )
 REPLACED_FIELDS = ("course_plan_id", "title", "description")
 COLUMNS = (
@@ -54,6 +68,22 @@ COLUMNS = (
     "completed_at_ms",
 )
 SELECT = "SELECT " + ", ".join(COLUMNS) + " FROM pangea_course_invitation "
+
+
+def _columns(txn, table, postgres):
+    if postgres:
+        txn.execute(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_schema = current_schema() AND table_name = ?",
+            (table,),
+        )
+    else:
+        txn.execute("SELECT name FROM pragma_table_info(?)", (table,))
+    return {r[0] for r in txn.fetchall()}
+
+
+def _json_or_none(value):
+    return json.dumps(value, sort_keys=True) if value is not None else None
 
 
 def unavailable() -> SynapseError:
@@ -107,8 +137,20 @@ class CourseInvitationStore:
             return
 
         def create(txn):
+            lock_schema(txn)
             for sql in SCHEMA:
                 txn.execute(sql)
+            postgres = isinstance(getattr(txn, "database_engine", None), PostgresEngine)
+            for table, column, kind in ADDED_COLUMNS:
+                if column in _columns(txn, table, postgres):
+                    continue
+                # Every process runs this on first use; on Postgres one that loses the
+                # race waits on the table lock and must then find the column added.
+                txn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN "
+                    + ("IF NOT EXISTS " if postgres else "")
+                    + f"{column} {kind}"
+                )
 
         await self.db.runInteraction("pangea_invitation_schema", create)
         self.ready = True
@@ -272,8 +314,10 @@ class CourseInvitationStore:
                 if not row or row[0] != "completed":
                     raise recovery_required()
                 return
+            # The share kit goes where the caller last sent this invitation's mail.
             txn.execute(
-                "SELECT requested_email FROM pangea_course_invitation WHERE invitation_id = ?",
+                "SELECT COALESCE(delivery_email, requested_email) FROM pangea_course_invitation"
+                " WHERE invitation_id = ?",
                 (invitation_id,),
             )
             email = txn.fetchone()[0]
@@ -286,7 +330,8 @@ class CourseInvitationStore:
                 (room_id, email, "invitation:" + invitation_id, now, user, now, now),
             )
             txn.execute(
-                "UPDATE pangea_course_invitation SET requested_email = NULL WHERE invitation_id = ?",
+                "UPDATE pangea_course_invitation SET requested_email = NULL, delivery_email = NULL"
+                " WHERE invitation_id = ?",
                 (invitation_id,),
             )
 
@@ -302,7 +347,8 @@ class CourseInvitationStore:
         def update(txn):
             txn.execute(
                 """UPDATE pangea_course_invitation
-                SET status = 'completed', completed_at_ms = ?, requested_email = NULL
+                SET status = 'completed', completed_at_ms = ?, requested_email = NULL,
+                    delivery_email = NULL
                 WHERE invitation_id = ? AND claimant = ? AND room_id = ? AND status = 'provisioning'""",
                 (now, invitation_id, user, room_id),
             )
@@ -320,20 +366,23 @@ class CourseInvitationStore:
 
     async def list_instructor(self, status):
         """Instructor invitations in ``status``, newest first, as ``status()``
-        reports them. Never the address."""
+        reports them, each with the ``request_key`` its caller prepared it under.
+        Never the address."""
         await self.ensure()
 
         def select(txn):
             txn.execute(
-                SELECT + "WHERE status = ? ORDER BY created_at_ms DESC, invitation_id",
+                "SELECT request_key, "
+                + SELECT[len("SELECT ") :]
+                + "WHERE status = ? ORDER BY created_at_ms DESC, invitation_id",
                 (status,),
             )
-            return [self.row(r) for r in txn.fetchall()]
+            return [(r[0], self.row(r[1:])) for r in txn.fetchall()]
 
         rows = await self.db.runInteraction("pangea_invitation_list", select)
         return [
-            await self.status(row["invitation_id"])
-            for row in rows
+            {**await self.status(row["invitation_id"]), "request_key": key}
+            for key, row in rows
             if invitation_kind(row) == "instructor"
         ]
 
@@ -375,42 +424,38 @@ class CourseInvitationStore:
 
         await self.db.runInteraction("pangea_invitation_delivery_finish", update)
 
-    async def store_claimed_email(self, invitation_id, email, now):
-        """Keep the caller-rendered email to send when this invitation is claimed (the latest
-        one the caller sent replaces any earlier)."""
-        await self.ensure()
-        await self.db.simple_upsert(
-            "pangea_course_invitation_claimed_email",
-            keyvalues={"invitation_id": invitation_id},
-            values={
-                **{
-                    k: email[k] for k in ("subject", "html", "text", "receiving_reason")
-                },
-                "stored_at_ms": now,
-            },
-            desc="pangea_store_claimed_email",
-        )
-
-    async def claimed_email_for_room(self, room_id):
-        """The stored claimed email of the invitation whose course is this room, or None."""
+    async def delivery_address(self, invitation_id):
+        """Where this invitation's mail goes: the address the caller last gave, else
+        the requesting address. None once the invitation no longer holds one."""
         await self.ensure()
 
         def read(txn):
             txn.execute(
-                """SELECT c.subject, c.html, c.text, c.receiving_reason
-                FROM pangea_course_invitation_claimed_email c
-                JOIN pangea_course_invitation i ON i.invitation_id = c.invitation_id
-                WHERE i.room_id = ?""",
-                (room_id,),
+                "SELECT COALESCE(delivery_email, requested_email) FROM pangea_course_invitation"
+                " WHERE invitation_id = ?",
+                (invitation_id,),
             )
             row = txn.fetchone()
-            return (
-                dict(zip(("subject", "html", "text", "receiving_reason"), row))
-                if row
-                else None
-            )
+            return row[0] if row else None
 
-        return await self.db.runInteraction("pangea_claimed_email_for_room", read)
+        return await self.db.runInteraction("pangea_invitation_delivery_address", read)
+
+    async def set_delivery_address(self, invitation_id, email):
+        """Send this prepared invitation's mail, and its share kit at the claim, to
+        ``email`` from now on. The requesting address, which an account claims by
+        without a link, is unchanged. False when the invitation is no longer
+        prepared."""
+        await self.ensure()
+
+        def update(txn):
+            txn.execute(
+                "UPDATE pangea_course_invitation SET delivery_email = ?"
+                " WHERE invitation_id = ? AND status = 'prepared'",
+                (email, invitation_id),
+            )
+            return txn.rowcount == 1
+
+        return await self.db.runInteraction("pangea_invitation_set_delivery", update)
 
     async def replace_preparation(
         self, invitation_id, expected, replacement, operator, now, dry_run=False
@@ -572,6 +617,10 @@ class CourseInvitationStore:
             "pangea_invitation_deliveries", deliveries
         )
 
+        # One of unsent, accepted, failed or uncertain, or contact_refused, contact_suppressed or
+        # contact_check_failed when the contact's standing stopped the email before it was sent.
+        # Accepted means the mail server took the message, short of the inbox; an uncertain
+        # attempt is reconciled before a resend.
         result["delivery_outcome"] = (
             result["deliveries"][-1]["outcome"] if result["deliveries"] else "unsent"
         )

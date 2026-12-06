@@ -1,6 +1,7 @@
 """Structured content, channel restrictions, reservation and failure behavior."""
 
 import copy
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -9,10 +10,21 @@ from synapse_pangea_chat.notice_delivery.deliver import DeliverNotice
 from synapse_pangea_chat.notice_delivery.delivery_log import (
     DeliveryConflict,
     DeliveryLog,
+    DeliveryLogError,
 )
 from synapse_pangea_chat.notice_delivery.rate_limit import AdminRateLimiter
 from synapse_pangea_chat.notice_delivery.request import NoticeRequest
 from tests.test_notice_delivery_unit import USER, _api, _config, _direct_push
+
+from . import notice_cms_stub
+
+
+def setUpModule() -> None:
+    notice_cms_stub.start()
+
+
+def tearDownModule() -> None:
+    notice_cms_stub.stop()
 
 
 def request_body(method="use-available"):
@@ -221,7 +233,10 @@ class TestStructuredDelivery(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_does_not_send_again(self):
         handler, api = self.handler()
         handler._delivery_log.reserve.return_value = ("42", {"channel": "email"})
-        self.assertTrue((await handler.deliver(request_body()))["duplicate"])
+        result = await handler.deliver(request_body())
+        self.assertTrue(result["duplicate"])
+        # The stored summary no longer names the recipient; the answer still does.
+        self.assertEqual(result["user_id"], USER)
         api._hs.get_send_email_handler.return_value.send_email.assert_not_awaited()
         handler._delivery_log.finish.assert_not_awaited()
 
@@ -306,6 +321,69 @@ class TestDeliveryLog(unittest.IsolatedAsyncioTestCase):
         stored = log._request.await_args.args[2]["decision"]["delivery"]["response"]
         self.assertNotIn("devices", stored["push"])
         self.assertEqual(stored["push"]["sent"], 1)
+
+    @staticmethod
+    def _result(**changes):
+        return {
+            "user_id": USER,
+            "category": "activity_nudges",
+            "channel": "email",
+            "reason": None,
+            "email": {"sent": True, "reason": None},
+            "push_rule_installed": False,
+            "push": None,
+            **changes,
+        }
+
+    async def test_finish_delivery_record_holds_no_at_sign(self):
+        # The CMS refuses a delivery record holding any "@", and a Matrix id
+        # starts with one (#414). The row's subject already names the person.
+        self.assertTrue(USER.startswith("@"))
+        for result in (
+            self._result(),
+            self._result(channel="none", reason="no_email_address", email=None),
+            self._result(
+                channel="push",
+                email=None,
+                push={"attempted": 1, "sent": 1, "failed": 0},
+            ),
+        ):
+            log = DeliveryLog(_api(), _config())
+            log._request = AsyncMock(return_value=(200, {}))
+            await log.finish("42", NoticeRequest.parse(request_body()), result)
+            delivery = log._request.await_args.args[2]["decision"]["delivery"]
+            with self.subTest(channel=result["channel"]):
+                self.assertNotIn("@", json.dumps(delivery))
+                self.assertNotIn("user_id", delivery["response"])
+
+    async def test_refused_finish_names_the_cms_reason_not_the_request(self):
+        log = DeliveryLog(_api(), _config())
+        log._request = AsyncMock(
+            return_value=(400, {"errors": [{"message": "A delivery record is bad."}]})
+        )
+        with self.assertRaises(DeliveryLogError) as raised:
+            await log.finish("42", NoticeRequest.parse(request_body()), self._result())
+        self.assertEqual(
+            str(raised.exception),
+            "CMS delivery update failed (400): A delivery record is bad.",
+        )
+
+    async def test_refused_finish_withholds_a_message_holding_an_address(self):
+        log = DeliveryLog(_api(), _config())
+        for payload, shown in (
+            ({"errors": [{"message": "bad value alice@example.test"}]}, "[withheld"),
+            ({}, "no error message"),
+            ({"errors": "unexpected"}, "no error message"),
+        ):
+            log._request = AsyncMock(return_value=(400, payload))
+            with self.subTest(payload=payload):
+                with self.assertRaises(DeliveryLogError) as raised:
+                    await log.finish(
+                        "42", NoticeRequest.parse(request_body()), self._result()
+                    )
+                self.assertIn(shown, str(raised.exception))
+                self.assertNotIn("alice", str(raised.exception))
+                self.assertNotIn(USER, str(raised.exception))
 
 
 class TestCallerOwnedTransportClaim(unittest.IsolatedAsyncioTestCase):

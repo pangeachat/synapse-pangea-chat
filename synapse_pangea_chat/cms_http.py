@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import json
 from io import BytesIO
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 
 from synapse.http.client import read_body_with_max_size
 from synapse.logging.context import make_deferred_yieldable
+from twisted.internet import defer
+from twisted.python.failure import Failure
 from twisted.web.http_headers import Headers
+from twisted.web.iweb import IResponse
 
 SERVICE_USERS_COLLECTION = "service-users"
 
@@ -53,8 +56,55 @@ async def cms_request(
             method, url, data=json.dumps(body).encode(), headers=headers
         )
     buffer = BytesIO()
-    reading = read_body_with_max_size(response, buffer, max_bytes)
+    reading = read_body(response, buffer, max_bytes)
     if timeout_seconds is not None:
         reading = reading.addTimeout(timeout_seconds, reactor)
     await make_deferred_yieldable(reading)
     return response.code, buffer.getvalue()
+
+
+class _Delivered:
+    """The response, noting the protocol its body is delivered to, so the
+    connection can be closed through that protocol's transport."""
+
+    def __init__(self, response: Any) -> None:
+        self._response = response
+        self.protocol: Any = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._response, name)
+
+    def deliverBody(self, protocol: Any) -> None:
+        self.protocol = protocol
+        self._response.deliverBody(protocol)
+
+
+def read_body(response: Any, stream: Any, max_bytes: int) -> "defer.Deferred[int]":
+    """Synapse's ``read_body_with_max_size``, unchanged, with a canceller: cancelling
+    it (a caller's timeout) closes the connection, so a CMS that sends its headers
+    and then stalls leaves nothing open behind the deadline. Synapse's reader has
+    no canceller, so a timeout over it stops the wait and keeps the connection."""
+    delivered = _Delivered(response)
+    reading = read_body_with_max_size(cast(IResponse, delivered), stream, max_bytes)
+
+    def close(_: Any) -> None:
+        # A body protocol's transport is Twisted's proxy for the connection, which
+        # offers ``loseConnection`` and not ``abortConnection``.
+        transport = getattr(delivered.protocol, "transport", None)
+        if transport is not None:
+            transport.loseConnection()
+
+    result: "defer.Deferred[int]" = defer.Deferred(close)
+
+    def forward(outcome: Any) -> None:
+        # After a cancel the read still ends (the close ends it); that late
+        # outcome has nowhere to go and is dropped here, not raised.
+        if result.called:
+            return
+        if isinstance(outcome, Failure):
+            result.errback(outcome)
+        else:
+            result.callback(outcome)
+
+    reading.addBoth(forward)
+    return result

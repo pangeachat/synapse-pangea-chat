@@ -19,9 +19,10 @@ from urllib.parse import quote
 import requests
 
 from tests.base_e2e import BaseSynapseE2ETest
+from tests.mock_cms_server import MockCmsServer
+from tests.requested_course import claimed_course
 from tests.smtp_sink import SmtpSink, body_text
 
-CREATE_COURSE_SPACE_PATH = "/_synapse/client/pangea/v1/create_course_space"
 KNOCK_WITH_CODE_PATH = "/_synapse/client/pangea/v1/knock_with_code"
 INSTRUCTOR_INVITATIONS_PATH = "/_synapse/client/pangea/v2/instructor_invitations"
 REMINDER_PATH = "/_synapse/client/pangea/v2/send_course_claim_reminder"
@@ -30,12 +31,18 @@ APP_BASE_URL = "https://app.example.test"
 
 class TestInstructorInvitationE2E(BaseSynapseE2ETest):
     sink: SmtpSink
+    cms: MockCmsServer
+    cms_url: str
 
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
         cls.sink = SmtpSink().start()
         cls.addClassCleanup(cls.sink.stop)
+        # Every invitation email asks the CMS whether its address refused it.
+        cls.cms = MockCmsServer()
+        cls.cms_url = cls.cms.start()
+        cls.addClassCleanup(cls.cms.stop)
 
     def _post(self, path: str, token: str, body: Dict[str, Any]) -> requests.Response:
         return requests.post(
@@ -90,27 +97,25 @@ class TestInstructorInvitationE2E(BaseSynapseE2ETest):
         owner_email = f"owner+{self.tag}@school.example"
         colleague_email = f"colleague+{self.tag}@school.example"
         await self.homeserver(
-            module_config={"app_base_url": APP_BASE_URL},
+            module_config={"app_base_url": APP_BASE_URL, "cms_base_url": self.cms_url},
             synapse_config_overrides={"email": self.sink.synapse_email_config()},
         )
         _, bot = await self.new_user("bot", admin=True)
         owner_id, owner = await self.new_user("owner")
         colleague_id, colleague = await self.new_user("colleague")
 
-        # An existing course with a joined instructor.
-        created = self._post(
-            CREATE_COURSE_SPACE_PATH,
+        # An existing course with a joined instructor: a requested course
+        # its owner has claimed.
+        room_id = claimed_course(
+            self.server_url,
+            self.sink,
+            APP_BASE_URL,
             bot,
-            {
-                "title": "Spanish 1",
-                "course_plan_id": "plan-instructor",
-                "target_language": "es",
-                "teacher_email": owner_email,
-            },
+            owner,
+            owner_email,
+            f"e2e-instructor-course-{self.tag}",
+            course_plan_id="plan-instructor",
         )
-        self.assertEqual(created.status_code, 200, created.text)
-        room_id = created.json()["room_id"]
-        await self._claim(owner, created.json()["admin_access_code"], room_id)
         levels = self._power_levels(owner, room_id)
         self.assertEqual(levels["users"].get(owner_id), 100)
 
@@ -178,6 +183,151 @@ class TestInstructorInvitationE2E(BaseSynapseE2ETest):
         # The code is spent: a second use does not grant anything new.
         again = self._post(KNOCK_WITH_CODE_PATH, bot, {"access_code": code})
         self.assertNotEqual(again.status_code, 500, again.text)
+
+    def _remind(self, token: str, invitation_id: str) -> requests.Response:
+        return self._post(
+            REMINDER_PATH,
+            token,
+            {
+                "invitation_id": invitation_id,
+                "subject": "Join Spanish 1 as an instructor",
+                "body": "You were invited to teach Spanish 1.",
+                "cta_label": "Accept",
+                "html": '<p>You were invited.</p><a href="{{cta_url}}">Accept</a>',
+                "text": "You were invited.\n\nAccept: {{cta_url}}",
+                "receiving_reason": "A teacher of this course invited you.",
+            },
+        )
+
+    async def test_a_contacts_refusal_stops_the_invitation_and_says_so(self) -> None:
+        owner_email = f"owner-r+{self.tag}@school.example"
+        refused_email = f"refused+{self.tag}@school.example"
+        await self.homeserver(
+            module_config={"app_base_url": APP_BASE_URL, "cms_base_url": self.cms_url},
+            synapse_config_overrides={"email": self.sink.synapse_email_config()},
+        )
+        _, bot = await self.new_user("bot", admin=True)
+        _, owner = await self.new_user("owner")
+        room_id = claimed_course(
+            self.server_url,
+            self.sink,
+            APP_BASE_URL,
+            bot,
+            owner,
+            owner_email,
+            f"e2e-instructor-refused-course-{self.tag}",
+            course_plan_id="plan-instructor",
+        )
+        prepared = self._post(
+            INSTRUCTOR_INVITATIONS_PATH,
+            bot,
+            {
+                "request_key": f"e2e-instructor-refused-{self.tag}",
+                "room_id": room_id,
+                "teacher_email": refused_email,
+            },
+        )
+        self.assertEqual(prepared.status_code, 200, prepared.text)
+        invitation_id = prepared.json()["invitation_id"]
+
+        # Refused: the answer names why, as the last attempt, and nothing goes out.
+        self.cms.set_contact_refusal(refused_email, ["course_invite"])
+        refused = self._remind(bot, invitation_id)
+        self.assertEqual(refused.status_code, 200, refused.text)
+        self.assertEqual(refused.json()["delivery_outcome"], "contact_refused")
+        self.assertEqual(refused.json()["deliveries"][-1]["outcome"], "contact_refused")
+
+        # A suppressed address is named as such.
+        self.cms.set_contact_refusal(refused_email, [], suppressed=True)
+        suppressed = self._remind(bot, invitation_id)
+        self.assertEqual(suppressed.json()["delivery_outcome"], "contact_suppressed")
+
+        # An unreadable CMS sends nothing either.
+        self.cms.set_refusal_status(503)
+        try:
+            unreadable = self._remind(bot, invitation_id)
+        finally:
+            self.cms.set_refusal_status(200)
+        self.assertEqual(unreadable.json()["delivery_outcome"], "contact_check_failed")
+        await asyncio.sleep(1)
+        self.assertEqual(self.sink.messages_to(refused_email), [])
+        asked = [
+            body
+            for _, body in self.cms.refusal_asks
+            if body["emails"] == [refused_email]
+        ]
+        self.assertEqual({body["category"] for body in asked}, {"course_invite"}, asked)
+
+        # A refusal of other mail does not stop an invitation.
+        self.cms.set_contact_refusal(refused_email, ["nudges", "marketing"])
+        sent = self._remind(bot, invitation_id)
+        self.assertEqual(sent.json()["delivery_outcome"], "accepted", sent.text)
+        self.assertIsNotNone(self.sink.wait_for(refused_email, "Join Spanish 1"))
+
+    async def test_an_accounts_refusal_stops_the_invitation_too(self) -> None:
+        owner_email = f"owner-a+{self.tag}@school.example"
+        invited_email = f"account-refused+{self.tag}@school.example"
+        await self.homeserver(
+            module_config={"app_base_url": APP_BASE_URL, "cms_base_url": self.cms_url},
+            synapse_config_overrides={"email": self.sink.synapse_email_config()},
+        )
+        _, bot = await self.new_user("bot", admin=True)
+        _, owner = await self.new_user("owner")
+        invited_id, invited = await self.new_user("invited")
+        bound = requests.put(
+            f"{self.server_url}/_synapse/admin/v2/users/{quote(invited_id, safe='')}",
+            json={"threepids": [{"medium": "email", "address": invited_email}]},
+            headers={"Authorization": f"Bearer {bot}"},
+            timeout=10,
+        )
+        self.assertIn(bound.status_code, (200, 201), bound.text)
+
+        def set_preferences(content: Dict[str, Any]) -> None:
+            put = requests.put(
+                f"{self.server_url}/_matrix/client/v3/user/"
+                f"{quote(invited_id, safe='')}/account_data/"
+                "pangea.communication_preferences",
+                json=content,
+                headers={"Authorization": f"Bearer {invited}"},
+                timeout=10,
+            )
+            self.assertEqual(put.status_code, 200, put.text)
+
+        room_id = claimed_course(
+            self.server_url,
+            self.sink,
+            APP_BASE_URL,
+            bot,
+            owner,
+            owner_email,
+            f"e2e-instructor-account-course-{self.tag}",
+            course_plan_id="plan-instructor",
+        )
+        prepared = self._post(
+            INSTRUCTOR_INVITATIONS_PATH,
+            bot,
+            {
+                "request_key": f"e2e-instructor-account-{self.tag}",
+                "room_id": room_id,
+                "teacher_email": invited_email,
+            },
+        )
+        self.assertEqual(prepared.status_code, 200, prepared.text)
+        invitation_id = prepared.json()["invitation_id"]
+
+        # Refused in the app: stopped, and named as a refusal.
+        set_preferences({"version": 1, "refused": ["course_invite"], "all_off": False})
+        refused = self._remind(bot, invitation_id)
+        self.assertEqual(refused.status_code, 200, refused.text)
+        self.assertEqual(refused.json()["delivery_outcome"], "contact_refused")
+        await asyncio.sleep(1)
+        self.assertEqual(self.sink.messages_to(invited_email), [])
+
+        # Unsubscribed from all in the app: an invitation still goes.
+        set_preferences({"version": 1, "refused": [], "all_off": True})
+        sent = self._remind(bot, invitation_id)
+        self.assertEqual(sent.json()["delivery_outcome"], "accepted", sent.text)
+        self.assertIsNotNone(self.sink.wait_for(invited_email, "Join Spanish 1"))
 
 
 if __name__ == "__main__":
