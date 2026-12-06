@@ -8,19 +8,29 @@ from synapse.api.errors import Codes, SynapseError
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.logging.context import run_in_background
+from synapse.util.threepids import canonicalise_email
 from twisted.mail.smtp import SMTPDeliveryError
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.email_invite.build_join_url import build_join_url
 from synapse_pangea_chat.email_invite.course_claim_emails import (
-    validate_claimed,
+    unsubscribe_url_problem,
     validate_rendered,
 )
-from synapse_pangea_chat.email_invite.course_claim_reminder import (
+from synapse_pangea_chat.email_invite.course_invitations import invitation_kind
+from synapse_pangea_chat.email_invite.request_fields import (
     _capture_exception,
     _text_field,
 )
-from synapse_pangea_chat.email_invite.course_invitations import invitation_kind
+from synapse_pangea_chat.notice_delivery.categories import (
+    COMMUNICATION_PREFERENCES_ACCOUNT_DATA_TYPE,
+    is_refused,
+    parse_preferences,
+)
+from synapse_pangea_chat.notice_delivery.contact_refusal import (
+    ContactRefusals,
+    ContactRefusalUnavailable,
+)
 from synapse_pangea_chat.room_code.code_lookup import new_unique_code
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 from synapse_pangea_chat.set_course_plan.set_course_plan import parse_request
@@ -28,6 +38,24 @@ from synapse_pangea_chat.set_course_plan.set_course_plan import parse_request
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.email_invite.course_invitation_api"
 )
+
+#: The catalog category every course invitation email belongs to.
+COURSE_INVITE_CATEGORY = "course_invite"
+
+
+class _RoomPlanRefusal(SynapseError):
+    """A set_course_plan refusal sent on with its body's own fields. That body
+    can carry ``code`` (why the quest's Can-Do list could not be built), which
+    ``additional_fields`` cannot: ``cs_error`` takes ``code`` as its errcode
+    parameter, so the error dict raised TypeError in ``handle``'s own except
+    clause and the request was never answered."""
+
+    def __init__(self, status, msg, errcode, fields):
+        super().__init__(status, msg, errcode)
+        self._fields = fields
+
+    def error_dict(self, config):
+        return {**self._fields, "error": self.msg, "errcode": self.errcode}
 
 
 class CourseInvitationAPI(Resource):
@@ -41,6 +69,7 @@ class CourseInvitationAPI(Resource):
         mode,
         invitation_id=None,
         room_plan=None,
+        contact_refusals=None,
     ):
         super().__init__()
         self.api, self.config, self.claims = api, config, claims
@@ -48,6 +77,8 @@ class CourseInvitationAPI(Resource):
         self.invitation_id = invitation_id
         # set_course_plan's room rewrite, for replacing a claimed course's plan.
         self.room_plan = room_plan
+        # The CMS contact's refusal, read before every invitation email.
+        self.contact_refusals = contact_refusals or ContactRefusals(api, config)
         self.isLeaf = mode != "status" or invitation_id is not None
 
     def getChild(self, path, request):
@@ -60,6 +91,7 @@ class CourseInvitationAPI(Resource):
             "status",
             path.decode("ascii", errors="replace"),
             self.room_plan,
+            self.contact_refusals,
         )
 
     def render_GET(self, request):
@@ -168,6 +200,8 @@ class CourseInvitationAPI(Resource):
         send_email = body.get("send_email", True)
         if not isinstance(send_email, bool):
             raise SynapseError(400, "send_email must be a boolean")
+        # The invitation is stored before any email goes out, so a failed send leaves it
+        # prepared and eligible for an explicit resend.
         if created and send_email:
             await self.send(ident, code, email, spec=spec)
         return await self.invitations.status(ident)
@@ -192,6 +226,9 @@ class CourseInvitationAPI(Resource):
             if value is None:
                 raise SynapseError(400, "Missing or invalid " + field)
             fields[field] = value
+        # The caller names the quest it expects the invitation to hold, so two replacements
+        # cannot overwrite each other; a dry run makes the same checks and writes nothing
+        # (create-course-space.instructions.md, "Managing an invitation").
         expected = fields.pop("expected_course_plan_id")
         # Required, as set_course_plan requires it: a missing one would clear the topic.
         description = body.get("description")
@@ -256,11 +293,11 @@ class CourseInvitationAPI(Resource):
             if "current_quest_id" in extra:
                 # The name the preparation's refusal uses, so callers read one field.
                 extra["current_course_plan_id"] = extra["current_quest_id"]
-            raise SynapseError(
+            raise _RoomPlanRefusal(
                 code,
                 answer.get("error", "Course plan replacement failed"),
                 answer.get("errcode", Codes.UNKNOWN),
-                additional_fields=extra,
+                extra,
             )
         quest = fields["course_plan_id"]
         held = invitation["specification"].get("course_plan_id")
@@ -322,7 +359,20 @@ class CourseInvitationAPI(Resource):
             if not isinstance(reason, str) or len(reason) > 2000:
                 raise SynapseError(400, "Invalid receiving_reason")
             rendered.update(html=html, text=text, receiving_reason=reason.strip())
-        claimed = self._claimed_email(body)
+        if body.get("unsubscribe_url") is not None:
+            # The caller holds the refusal and wrote its own link in; the module adds
+            # the one-click headers for it and passes the link through.
+            if "html" not in rendered:
+                raise SynapseError(
+                    400, "unsubscribe_url needs the rendered html and text"
+                )
+            problem = unsubscribe_url_problem(
+                body["unsubscribe_url"], rendered["html"], rendered["text"]
+            )
+            if problem:
+                raise SynapseError(400, problem)
+            rendered["unsubscribe_url"] = body["unsubscribe_url"]
+        send_to = _email_field(body, "send_to")
         invitation = await self.invitations.get(ident)
         if not invitation:
             raise SynapseError(404, "Invitation not found")
@@ -331,44 +381,25 @@ class CourseInvitationAPI(Resource):
                 409,
                 "Recover partial claims before sending; completed or revoked invitations cannot be reminded",
             )
-        if claimed is not None:
-            # Stored before the send, so the share kit at claim is the caller's whatever this
-            # delivery's outcome.
-            await self.invitations.store_claimed_email(
-                ident, claimed, self.api._hs.get_clock().time_msec()
-            )
-        await self.send(
-            ident, await self.code(), invitation["requested_email"], rendered=rendered
-        )
+        if send_to is not None and not await self.invitations.set_delivery_address(
+            ident, send_to
+        ):
+            raise SynapseError(409, "The invitation is no longer prepared")
+        # ``claimed_email`` is accepted from older callers and ignored: the email at the
+        # claim is the CMS's published copy, read then (claim_email_copy.py).
+        address = send_to or await self.invitations.delivery_address(ident)
+        await self.send(ident, await self.code(), address, rendered=rendered)
         return await self.invitations.status(ident)
-
-    @staticmethod
-    def _claimed_email(body):
-        """The caller-rendered email to send at the claim, validated, or None."""
-        given = body.get("claimed_email")
-        if given is None:
-            return None
-        if not isinstance(given, dict):
-            raise SynapseError(400, "claimed_email must be an object")
-        email = {
-            "subject": _text_field(given, "subject", 200),
-            "html": _text_field(given, "html", 384_000),
-            "text": _text_field(given, "text", 128_000),
-        }
-        if not all(email.values()):
-            raise SynapseError(400, "claimed_email needs subject, html and text")
-        problem = validate_claimed(email["html"], email["text"])
-        if problem:
-            raise SynapseError(400, "claimed_email: " + problem)
-        reason = given.get("receiving_reason", "")
-        if not isinstance(reason, str) or len(reason) > 2000:
-            raise SynapseError(400, "Invalid claimed_email.receiving_reason")
-        email["receiving_reason"] = reason.strip()
-        return email
 
     async def send(self, ident, code, email, spec=None, rendered=None):
         clock = self.api._hs.get_clock()
         attempt = await self.invitations.begin_delivery(ident, code, clock.time_msec())
+        # Recorded as the attempt's outcome, never as a send: a caller reads the
+        # last attempt, so a refusal must not leave an earlier "accepted" last.
+        refusal = await self._contact_refusal(ident, email)
+        if refusal is not None:
+            await self.invitations.finish_delivery(attempt, refusal, clock.time_msec())
+            return
         try:
             url = build_join_url(self.config.app_base_url, code)
             if spec is not None:
@@ -407,3 +438,88 @@ class CourseInvitationAPI(Resource):
             await self.invitations.finish_delivery(attempt, outcome, clock.time_msec())
             return
         await self.invitations.finish_delivery(attempt, "accepted", clock.time_msec())
+
+    async def _contact_refusal(self, ident, email):
+        """Why the invitation email may not go to ``email``, or None.
+
+        A course invitation is preference-refusable transactional mail. A
+        person's refusals are kept in two records, both read: the account's
+        ``pangea.communication_preferences`` when the address is confirmed on
+        an account, and the CMS contact holding the address. A refusal of
+        ``course_invite`` in either stops it, and so does a suppressed address
+        or a disabled contact, but unsubscribe-from-all does not (engagement
+        notices.instructions.md, "The preference centre"; ``is_refused`` and
+        the CMS answer accordingly). An account refusal is recorded as
+        ``contact_refused`` too: the outcome names the refusal, not which
+        record held it. Consent that cannot be checked is not consent: an
+        unreadable record sends nothing."""
+        try:
+            account_refused = await self._account_refused(email)
+        except Exception as error:  # noqa: BLE001 - fail closed, captured below
+            logger.error(
+                "Invitation %s not sent: account check failed: %s",
+                ident,
+                type(error).__name__,
+            )
+            _capture_exception(
+                RuntimeError(
+                    "Course invitation account check failed: " + type(error).__name__
+                )
+            )
+            return ContactRefusalUnavailable.reason
+        if account_refused:
+            logger.info("Invitation %s not sent: the account refused it", ident)
+            return "contact_refused"
+        try:
+            standing = await self.contact_refusals.address_standing(
+                email, COURSE_INVITE_CATEGORY
+            )
+        except ContactRefusalUnavailable as error:
+            logger.error(
+                "Invitation %s not sent: contact check failed: %s", ident, error
+            )
+            _capture_exception(
+                RuntimeError("Course invitation contact check failed: " + str(error))
+            )
+            return ContactRefusalUnavailable.reason
+        if standing.refused:
+            logger.info("Invitation %s not sent: the contact refused it", ident)
+            return "contact_refused"
+        if standing.suppressed:
+            logger.info("Invitation %s not sent: the address is suppressed", ident)
+            return "contact_suppressed"
+        return None
+
+    async def _account_refused(self, email):
+        """Whether the account that has ``email`` confirmed refused course
+        invitations. Synapse binds an address to at most one account, and only
+        once it is confirmed."""
+        try:
+            key = canonicalise_email(email)
+        # silent-ok: an address Synapse cannot canonicalise is on no account
+        except ValueError:
+            return False
+        user_id = await self.api._hs.get_datastores().main.get_user_id_by_threepid(
+            "email", key
+        )
+        if not isinstance(user_id, str):
+            return False
+        preferences = parse_preferences(
+            await self.api.account_data_manager.get_global(
+                user_id, COMMUNICATION_PREFERENCES_ACCOUNT_DATA_TYPE
+            )
+        )
+        return is_refused(preferences, COURSE_INVITE_CATEGORY)
+
+
+def _email_field(body, name):
+    """An optional email address in the request, canonicalised, or None."""
+    value = body.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 320 or "@" not in value:
+        raise SynapseError(400, f"{name} must be an email address")
+    try:
+        return canonicalise_email(value)
+    except ValueError as error:
+        raise SynapseError(400, f"{name} must be an email address") from error

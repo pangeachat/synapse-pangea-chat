@@ -28,6 +28,7 @@ from typing import Any, Awaitable, Callable, List, Optional, Set, Tuple
 
 from synapse_pangea_chat.analytics_forward import metrics
 from synapse_pangea_chat.analytics_forward.config import START_AT_CURRENT
+from synapse_pangea_chat.analytics_forward.consent import COURSE_PLAN_TYPE
 from synapse_pangea_chat.analytics_forward.wire import (
     BadAck,
     check_ack,
@@ -63,6 +64,17 @@ MAX_ANSWER_BYTES = 64 * 1024
 #: Incidents per batch. A text can be an event's whole 64 KB, so twenty keep
 #: one POST bounded; the rest follow at the busy pace.
 SAFETY_BATCH_MAX = 20
+#: The most events the ingest takes in one batch (admin-dash-api
+#: ``matrix_ingest_router._MAX_RECORDS``); a larger batch is refused whole.
+INGEST_MAX_EVENTS = 1000
+
+
+def _carries_room_state(event: Any) -> bool:
+    """A room's create, and the plan that makes a space a course, go out with
+    the room's current state (``Forwarder.step``)."""
+    if not event.is_state() or event.get_state_key() != "":
+        return False
+    return event.type in ("m.room.create", COURSE_PLAN_TYPE)
 
 
 class DeliveryError(Exception):
@@ -293,7 +305,48 @@ class Forwarder:
         course_rooms = await self._store.course_rooms(
             {event.room_id for event in events}
         )
+        # A read can land between createRoom's first events and the rest of
+        # its initial state (admin-dash-api#504). The room's create goes out
+        # with the room's current state, so the dashboard never holds a new
+        # room without its plan; the later re-send is a no-op there.
+        # A course space is a course only once its plan is in current state,
+        # so a read in that window skipped its create and the creator's join
+        # as no course's; the plan goes out with the room's current state too,
+        # which carries them. Every plan does, not only the first: a re-send
+        # is a no-op at the ingest and plans are rare.
+        # The ingest refuses a batch of more than INGEST_MAX_EVENTS events, so
+        # the batch ends before an event whose state would not fit; the cut
+        # events go in the next batch and the cursor stops before them.
+        kept: List[Any] = []
+        added: List[Any] = []
+        seen: Set[str] = set()
         for event in events:
+            extra: List[Any] = []
+            if event.room_id in course_rooms and _carries_room_state(event):
+                for state in await self._store.current_state(event.room_id):
+                    if state.event_id not in seen and state.event_id != event.event_id:
+                        extra.append(state)
+                if len(extra) >= INGEST_MAX_EVENTS:
+                    logger.warning(
+                        "analytics forwarder: a room has %d state events; "
+                        "only its oldest %d go with its %s",
+                        len(extra),
+                        INGEST_MAX_EVENTS - 1,
+                        event.type,
+                    )
+                    extra = extra[: INGEST_MAX_EVENTS - 1]
+            if kept and len(kept) + len(added) + 1 + len(extra) > INGEST_MAX_EVENTS:
+                reached = int(kept[-1].internal_metadata.stream_ordering)
+                break
+            kept.append(event)
+            added.extend(extra)
+            seen.update(state.event_id for state in extra)
+        cut = len(kept) < len(events)
+        sent: Set[str] = set()
+        for event in [*kept, *added]:
+            if event.event_id in sent:
+                continue
+            sent.add(event.event_id)
             state_key = event.get_state_key() if event.is_state() else None
             if not is_forwarded(event.type, state_key):
                 continue
@@ -322,7 +375,7 @@ class Forwarder:
             self._last_post_ms is None or read_ms - self._last_post_ms >= self._poll_ms
         )
         fence, owed, rev = self._fence, sorted(self._owed), self._rev
-        full = len(events) >= self._batch_max
+        full = cut or len(events) >= self._batch_max
         send_due, self._send_due = self._send_due, False
         if not (
             records or dirty or marks or fence or full or heartbeat_due or send_due

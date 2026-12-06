@@ -49,6 +49,14 @@ JOIN_RULES_MODULE_CONFIG = {
 
 COURSE_PLAN_MODULE_CONFIG = {"room_preview_state_event_types": ["pangea.course_plan"]}
 
+COURSE_LIST_MODULE_CONFIG: Dict[str, Any] = {
+    # No power levels: the Can-Do list's sender check must not depend on the
+    # preview returning them.
+    "room_preview_state_event_types": [],
+    # The tests poll the preview while its cache catches up.
+    "room_preview_requests_per_burst": 1000,
+}
+
 ROOMDIRECTORY_CONFIG = {
     "roomdirectory": {
         "enable_room_list_search": True,
@@ -1550,6 +1558,178 @@ class TestRoomPreviewWithCoursePlan(RoomPreviewEndpointMixin, BaseSynapseE2ETest
         self.assertEqual(response.status_code, 200)
 
         return room_id
+
+
+class TestRoomPreviewWithCourseList(RoomPreviewEndpointMixin, BaseSynapseE2ETest):
+    """A course's own Can-Do list and its pins reach a learner who has not
+    joined the course (pangeachat/client#9848): the list without its schedule
+    and only while a course admin sent it, and only the pins of the teacher
+    settings (room_preview/course_list.py)."""
+
+    STORED_LIST: Dict[str, Any] = {
+        "version": 1,
+        "revision": 2,
+        "time_zone": "America/Chicago",
+        "missions": [
+            {
+                "lo_id": "lo-a",
+                "activity_ids": ["a1", "a2"],
+                "removed_activity_ids": ["a3"],
+                "note": "Bring a photo of your street.",
+                "due_at": "2026-12-05T23:00:00.000Z",
+            },
+            {"lo_id": "lo-b", "activity_ids": ["b1"]},
+        ],
+        "removed_missions": [
+            {"lo_id": "lo-c", "activity_ids": ["c1"], "shown_count": 1}
+        ],
+    }
+    PREVIEWED_LIST: Dict[str, Any] = {
+        "version": 1,
+        "revision": 2,
+        "missions": [
+            {
+                "lo_id": "lo-a",
+                "activity_ids": ["a1", "a2"],
+                "note": "Bring a photo of your street.",
+            },
+            {"lo_id": "lo-b", "activity_ids": ["b1"]},
+        ],
+    }
+
+    async def test_a_learner_who_has_not_joined_sees_the_course_list(self) -> None:
+        await self.homeserver(module_config=COURSE_LIST_MODULE_CONFIG)
+        teacher_id, teacher_token = await self.new_user("teacher")
+        helper_id, helper_token = await self.new_user("helper")
+        _, learner_token = await self.new_user("learner")
+
+        course = await self.create_private_room(teacher_token)
+        self._put_state(
+            teacher_token, course, "pangea.course_missions", self.STORED_LIST
+        )
+        self._put_state(
+            teacher_token,
+            course,
+            "pangea.teacher_mode",
+            {
+                "enabled": True,
+                "xp_to_complete_objective": 30,
+                "pinned_activities_by_objective": {"lo-a": ["a2"]},
+            },
+        )
+
+        room = self._preview(learner_token, course)
+        course_list = room["pangea.course_missions"]["default"]
+        self.assertEqual(course_list["content"], self.PREVIEWED_LIST)
+        self.assertEqual(course_list["sender"], teacher_id)
+        self.assertEqual(
+            room["pangea.teacher_mode"]["default"]["content"],
+            {"pinned_activities_by_objective": {"lo-a": ["a2"]}},
+        )
+
+        # A helper at power level 50 may write the list; the app ignores it.
+        self.assertTrue(
+            await self.invite_user_to_room(course, helper_id, teacher_token)
+        )
+        self.assertTrue(await self.accept_room_invitation(course, helper_token))
+        self._set_power(teacher_token, course, helper_id, 50)
+        helper_list = {
+            "version": 1,
+            "revision": 3,
+            "missions": [{"lo_id": "lo-b", "activity_ids": ["b1"]}],
+        }
+        self._put_state(helper_token, course, "pangea.course_missions", helper_list)
+        await self._until_list(learner_token, course, {})
+
+        # Made a course admin, the helper's list previews: the change of power
+        # levels reaches the preview's cache although it does not return them.
+        self._set_power(teacher_token, course, helper_id, 100)
+        await self._until_list(learner_token, course, helper_list)
+
+    async def test_a_creator_counts_in_a_version_12_course(self) -> None:
+        await self.homeserver(module_config=COURSE_LIST_MODULE_CONFIG)
+        teacher_id, teacher_token = await self.new_user("teacher")
+        _, learner_token = await self.new_user("learner")
+
+        resp = requests.post(
+            f"{self.server_url}/_matrix/client/v3/createRoom",
+            json={"preset": "private_chat", "room_version": "12"},
+            headers=self._headers(teacher_token),
+            timeout=10,
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        course = resp.json()["room_id"]
+        # The power levels name no level for the creator; creating the room
+        # is what makes her a course admin.
+        power = self._get_state(teacher_token, course, "m.room.power_levels")
+        self.assertNotIn(teacher_id, power.get("users", {}))
+        self._put_state(
+            teacher_token, course, "pangea.course_missions", self.STORED_LIST
+        )
+
+        room = self._preview(learner_token, course)
+        self.assertEqual(
+            room["pangea.course_missions"]["default"]["content"], self.PREVIEWED_LIST
+        )
+
+    def _headers(self, token: str) -> Dict[str, str]:
+        return {"Authorization": f"Bearer {token}"}
+
+    def _state_url(self, room_id: str, event_type: str) -> str:
+        return (
+            f"{self.server_url}/_matrix/client/v3/rooms/{quote(room_id)}"
+            f"/state/{event_type}/"
+        )
+
+    def _put_state(
+        self, token: str, room_id: str, event_type: str, content: Dict[str, Any]
+    ) -> None:
+        resp = requests.put(
+            self._state_url(room_id, event_type),
+            json=content,
+            headers=self._headers(token),
+            timeout=10,
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+    def _get_state(self, token: str, room_id: str, event_type: str) -> Dict[str, Any]:
+        resp = requests.get(
+            self._state_url(room_id, event_type),
+            headers=self._headers(token),
+            timeout=10,
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.json()
+
+    def _set_power(self, token: str, room_id: str, user_id: str, level: int) -> None:
+        power = self._get_state(token, room_id, "m.room.power_levels")
+        power.setdefault("users", {})[user_id] = level
+        self._put_state(token, room_id, "m.room.power_levels", power)
+
+    def _preview(self, token: str, room_id: str) -> Dict[str, Any]:
+        resp = requests.get(
+            self._room_preview_url(),
+            params={"rooms": room_id},
+            headers=self._headers(token),
+            timeout=10,
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.json()["rooms"][room_id]
+
+    async def _until_list(
+        self, token: str, room_id: str, content: Dict[str, Any]
+    ) -> None:
+        """Wait for the previewed list to read ``content``: Synapse tells the
+        module of a new event after answering the request that sent it."""
+        seen: Any = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            room = self._preview(token, room_id)
+            seen = room["pangea.course_missions"]["default"]["content"]
+            if seen == content:
+                return
+            await asyncio.sleep(0.2)
+        self.fail(f"the preview still shows the list {seen!r}, not {content!r}")
 
 
 class TestPublicCourses(BaseSynapseE2ETest):

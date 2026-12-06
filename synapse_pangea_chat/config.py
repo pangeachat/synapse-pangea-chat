@@ -64,6 +64,9 @@ class PangeaChatConfig:
     # --- room_code config ---
     knock_with_code_requests_per_burst: int = 10
     knock_with_code_burst_duration_seconds: int = 60
+    # How long knock_with_code holds its answer after a claim creates a course
+    # (see KnockWithCode._hold_after_creation). 0 turns the hold off.
+    course_claim_response_hold_seconds: float = 5.0
 
     # --- preview_with_code config ---
     preview_with_code_requests_per_burst: int = 5
@@ -196,16 +199,22 @@ class PangeaChatConfig:
     notice_missed_message_unsubscribe_enabled: bool = False
     # Install the per-user push rule that keeps Synapse's own mailer and
     # rule-driven push off p.room.notice events (the bot delivers those itself).
+    # Turning it off stops new installs; rules already installed stay.
     notice_suppress_notice_push_rules: bool = True
     # HMAC key for unsubscribe and click links; falls back to the homeserver's
     # macaroon secret when unset.
     notice_token_secret: Optional[str] = None
+    # How long an emailed link works: past CAN-SPAM's 30 days and CASL's 60.
     notice_token_ttl_days: int = 90
     # Shown in the email footer; a CAN-SPAM requirement for marketing-classified
-    # categories, harmless on the rest.
+    # categories, harmless on the rest. Required once notice_email_enabled is on.
     notice_email_postal_address: Optional[str] = None
+    # Per client address, on the signed-out unsubscribe pages and on click links
+    # that fail verification (a valid click link is not limited).
     notice_public_requests_per_burst: int = 30
     notice_public_burst_duration_seconds: int = 60
+    # Per calling admin, each admin endpoint counted on its own (prepare, deliver,
+    # unsubscribe-link mint); none spends the send_push allowance.
     notice_admin_requests_per_minute: int = 600
     notice_admin_burst: int = 100
     # Hosts an `external` notice destination may link to; re-checked when the
@@ -232,6 +241,15 @@ class PangeaChatConfig:
     # Refuse knocks/joins from users every room admin has blocked. Off switch
     # only; the rule itself is fixed by design.
     blocked_join_gate_enabled: bool = True
+
+    # --- protected courses (#799) ---
+    # Only a verified educator makes a course Protected, asked of the CMS
+    # (student_invitations/verified_educators.py). The ``protected_courses_enabled``
+    # key that stood in for that check is retired: an old config naming it
+    # still boots, since unknown top-level keys are ignored.
+    # Accounts a managed student can always message and call: Pangea's bot
+    # and support.
+    protected_courses_always_reachable: List[str] = attr.Factory(list)
 
     # --- course_default_chats config ---
     # Keeps a space's default chats complete (every member joined, space

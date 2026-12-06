@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from synapse_pangea_chat.student_invitations.accounts import Accounts
 from synapse_pangea_chat.student_invitations.claim import StudentClaims
+from synapse_pangea_chat.student_invitations.report import log_id
 from synapse_pangea_chat.student_invitations.store import (
     ALREADY_CLAIMED_IN_COURSE,
     CLAIMED,
@@ -153,6 +154,6 @@ class Approvals:
                 # row): nothing is pending any more, so nothing to report.
                 logger.info(
                     "approve_all: %s no longer has a pending request",
-                    invitation_id,
+                    log_id(invitation_id),
                 )
         return {"granted": granted, "skipped_multiple": skipped, "refused": refused}

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
+
+from synapse.api.errors import Codes, SynapseError
 
 from synapse_pangea_chat.config import PangeaChatConfig
 from synapse_pangea_chat.email_invite.course_claims import CourseClaim
@@ -42,7 +45,7 @@ def _claim_store(
 
 def _notifier() -> MagicMock:
     notifier = MagicMock()
-    notifier.notify = AsyncMock()
+    notifier.notify_soon = MagicMock()
     return notifier
 
 
@@ -154,7 +157,7 @@ class TestKnockWithCodeResponses(unittest.IsolatedAsyncioTestCase):
             RoomCodeMatch(room_id=ROOM_2, is_admin_code=False),
         ]
 
-        async def invite(api, user_id, room_id):
+        async def invite(api, user_id, room_id, via=None):
             if room_id == ROOM_1:
                 raise RuntimeError("boom")
 
@@ -213,6 +216,83 @@ class TestKnockWithCodeResponses(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 403)
         self.assertEqual(body, {"errcode": "M_FORBIDDEN", "error": "Forbidden"})
         invite.assert_not_called()
+
+    async def test_a_protected_course_refusal_answers_403_with_its_control(
+        self,
+    ) -> None:
+        # A managed student whose course has joining other courses off: the
+        # Protected courses spam check refuses the invite as Synapse raises
+        # it, and the answer names the control rather than a server fault.
+        matches = [RoomCodeMatch(room_id=ROOM_1, is_admin_code=False)]
+        refusal = SynapseError(
+            403,
+            "Invites have been disabled on this server",
+            Codes.FORBIDDEN,
+            additional_fields={"org.pangea.control": "outside.other_courses"},
+        )
+        with (
+            patch(
+                f"{LOOKUP}.get_rooms_with_access_code", AsyncMock(return_value=matches)
+            ),
+            patch(f"{MODULE}.invite_user_to_room", AsyncMock(side_effect=refusal)),
+            patch(f"{MODULE}._capture_exception") as capture,
+        ):
+            await _handler()._async_render_POST(MagicMock())
+        status, body = self._response()
+        self.assertEqual(status, 403)
+        self.assertEqual(body["errcode"], "M_FORBIDDEN")
+        self.assertEqual(body["org.pangea.control"], "outside.other_courses")
+        self.assertIn(body["org.pangea.control_by"], ("you", "them"))
+        capture.assert_not_called()
+
+    async def test_a_genuine_failure_beside_a_refusal_is_still_a_server_error(
+        self,
+    ) -> None:
+        # One room refused by the Protected controls, the other failing for a
+        # real fault: the fault must surface (knock-with-code: "When every
+        # course fails, the answer is a server error").
+        matches = [
+            RoomCodeMatch(room_id=ROOM_1, is_admin_code=False),
+            RoomCodeMatch(room_id=ROOM_2, is_admin_code=False),
+        ]
+        refusal = SynapseError(
+            403,
+            "Invites have been disabled on this server",
+            Codes.FORBIDDEN,
+            additional_fields={"org.pangea.control": "outside.other_courses"},
+        )
+
+        async def invite(api, user_id, room_id, via=None):
+            raise refusal if room_id == ROOM_1 else RuntimeError("boom")
+
+        for order in (matches, matches[::-1]):
+            self.respond.reset_mock()
+            with (
+                patch(
+                    f"{LOOKUP}.get_rooms_with_access_code",
+                    AsyncMock(return_value=order),
+                ),
+                patch(f"{MODULE}.invite_user_to_room", AsyncMock(side_effect=invite)),
+            ):
+                await _handler()._async_render_POST(MagicMock())
+            status, body = self._response()
+            self.assertEqual(status, 500, order)
+            self.assertEqual(body["errcode"], "ORG.PANGEA.INVITE_FAILED")
+            self.assertEqual(body["failed"], [ROOM_2])
+
+    async def test_a_refusal_with_no_control_is_still_a_failed_room(self) -> None:
+        matches = [RoomCodeMatch(room_id=ROOM_1, is_admin_code=False)]
+        refusal = SynapseError(403, "Forbidden", Codes.FORBIDDEN)
+        with (
+            patch(
+                f"{LOOKUP}.get_rooms_with_access_code", AsyncMock(return_value=matches)
+            ),
+            patch(f"{MODULE}.invite_user_to_room", AsyncMock(side_effect=refusal)),
+        ):
+            await _handler()._async_render_POST(MagicMock())
+        status, body = self._response()
+        self.assertEqual(status, 500)
+        self.assertEqual(body["errcode"], "ORG.PANGEA.INVITE_FAILED")
 
 
 class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
@@ -273,7 +353,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         # Spent in the claim record; nothing in join rules to burn.
         store.mark_promoted.assert_awaited_once_with(ROOM_1, USER, 1_000)
         self.burn.assert_not_called()
-        notifier.notify.assert_awaited_once_with(ROOM_1, USER)
+        notifier.notify_soon.assert_called_once_with(ROOM_1, USER)
 
     async def test_claim_held_by_someone_else_is_a_spent_code(self) -> None:
         # Two requests hold the claim code at once; the one that lost the
@@ -289,7 +369,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["errcode"], "ORG.PANGEA.CODE_NOT_FOUND")
         self.invite.assert_not_called()
         self.promote.assert_not_called()
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
     async def test_an_admin_code_in_join_rules_is_an_ordinary_grant(self) -> None:
         # A co-teacher code set on a claimed course, or any client-created
@@ -311,7 +391,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         store.claim.assert_not_called()
         self.promote.assert_awaited_once()
         self.burn.assert_awaited_once()
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
     async def test_a_joined_member_holding_the_claim_code_claims(self) -> None:
         # The teacher who tried their class link before opening the claim
@@ -331,7 +411,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["rooms"], [])
         self.invite.assert_not_called()
         self.promote.assert_awaited_once()
-        notifier.notify.assert_awaited_once_with(ROOM_1, USER)
+        notifier.notify_soon.assert_called_once_with(ROOM_1, USER)
 
     async def test_failed_promotion_is_not_announced_and_keeps_the_code(
         self,
@@ -347,7 +427,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 500)
         self.assertEqual(body["failed"], [ROOM_1])
         store.mark_promoted.assert_not_called()
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
     async def test_failed_code_burn_is_not_reported_as_success(self) -> None:
         self.burn.return_value = False
@@ -368,7 +448,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
             await handler._async_render_POST(MagicMock())
         self.assertEqual(self._response()[0], 500)
         store.mark_promoted.assert_not_called()
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
     async def test_failed_spend_is_not_announced(self) -> None:
         store = _claim_store(self._claim())
@@ -379,7 +459,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
 
         status, _ = self._response()
         self.assertEqual(status, 500)
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
     async def test_failed_invite_leaves_the_claim_unannounced(self) -> None:
         # The claim is taken before the invite; if the invite fails, the
@@ -393,7 +473,7 @@ class TestClaimingARequestedCourse(unittest.IsolatedAsyncioTestCase):
         status, _ = self._response()
         self.assertEqual(status, 500)
         store.mark_promoted.assert_not_called()
-        notifier.notify.assert_not_called()
+        notifier.notify_soon.assert_not_called()
 
 
 if __name__ == "__main__":
@@ -452,3 +532,74 @@ class TestStudentInvitationCodes(unittest.IsolatedAsyncioTestCase):
         status, body = self.respond.call_args.args[1], self.respond.call_args.args[2]
         self.assertEqual((status, body["already_joined"]), (200, [ROOM_1]))
         store.students.record_use.assert_awaited_once()
+
+
+class TestClaimResponseHold(unittest.IsolatedAsyncioTestCase):
+    """A claim that creates its course answers a few seconds late, so the
+    claimant's app has the course's plan before it opens the course page.
+    The released apps read the plan once, on opening."""
+
+    def setUp(self) -> None:
+        self.respond = MagicMock()
+        patches = [
+            patch(f"{MODULE}.respond_with_json", self.respond),
+            patch(f"{MODULE}.is_rate_limited", return_value=False),
+            patch(
+                f"{MODULE}.extract_body_json",
+                AsyncMock(return_value={"access_code": CODE}),
+            ),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _claim_handler(self, invitation: dict, hold: float = 5.0) -> KnockWithCode:
+        store = _claim_store()
+        store.invitations.for_code = AsyncMock(return_value=invitation)
+        handler = _handler(claim_store=store)
+        handler._config = PangeaChatConfig(course_claim_response_hold_seconds=hold)
+        events: list[str] = []
+        # The handler types its api as ModuleApi; the test's is a mock.
+        self.sleep = AsyncMock(side_effect=lambda _: events.append("hold"))
+        cast(MagicMock, handler._api).sleep = self.sleep
+
+        async def claim(*_):
+            events.append("claim")
+            return ROOM_1
+
+        self.respond.side_effect = lambda *_, **__: events.append("answer")
+        handler._provisioner = MagicMock()
+        handler._provisioner.claim = AsyncMock(side_effect=claim)
+        self.events = events
+        return handler
+
+    async def test_a_claim_that_creates_the_course_holds_then_answers(self) -> None:
+        for status in ("prepared", "provisioning"):
+            self.respond.reset_mock()
+            handler = self._claim_handler({"status": status, "specification": {}})
+            await handler._async_render_POST(MagicMock())
+            self.assertEqual(self.events, ["claim", "hold", "answer"], status)
+            self.sleep.assert_awaited_once_with(5.0)
+            self.assertEqual(
+                self.respond.call_args.args[2],
+                {"rooms": [], "already_joined": [ROOM_1], "banned": []},
+            )
+
+    async def test_a_replay_of_a_completed_claim_answers_at_once(self) -> None:
+        handler = self._claim_handler({"status": "completed", "specification": {}})
+        await handler._async_render_POST(MagicMock())
+        self.assertEqual(self.events, ["claim", "answer"])
+
+    async def test_an_instructor_invitation_answers_at_once(self) -> None:
+        handler = self._claim_handler(
+            {"status": "prepared", "specification": {"kind": "instructor"}}
+        )
+        await handler._async_render_POST(MagicMock())
+        self.assertEqual(self.events, ["claim", "answer"])
+
+    async def test_a_hold_of_zero_answers_at_once(self) -> None:
+        handler = self._claim_handler(
+            {"status": "prepared", "specification": {}}, hold=0
+        )
+        await handler._async_render_POST(MagicMock())
+        self.assertEqual(self.events, ["claim", "answer"])

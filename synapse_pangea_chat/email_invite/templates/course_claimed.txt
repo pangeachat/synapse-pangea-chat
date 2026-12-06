@@ -1,9 +1,15 @@
-Congratulations! Your task-based conversation journey is ready to go!
+Get ready for class
 
-You can invite your students to {{ course_title }} by sharing the link below:
+Excellent! {{ course_title }} is now yours.
 
-{{ class_url }}
+Now, it's time to get ready for the first day of class! Open your course in the educator dashboard to:
+- Add students
+- (Optional) Review the Pangea Chat safety features
+- (Optional) Tweak your curriculum
+- (Optional) Buy student seats to Pangea Pro
 
-Students will be directed to make an account, automatically enrolled in your class and be conversing in curriculum-aligned conversation activities in no time.
+Open dashboard:
+{{ dashboard_url }}
 
-Your students will receive a free 7-day trial on account creation and can subscribe in-app afterwards. If you'd like to cover your students' seats, just hit reply for an invoice, to redeem a promotional offer, or any other questions.
+Need help? Schedule a Teacher Support call with the team:
+{{ support_url }}

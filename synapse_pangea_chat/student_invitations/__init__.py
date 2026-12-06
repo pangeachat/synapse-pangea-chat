@@ -23,9 +23,21 @@ from synapse_pangea_chat.student_invitations.api import (
 )
 from synapse_pangea_chat.student_invitations.approvals import Approvals
 from synapse_pangea_chat.student_invitations.claim import StudentClaims
+from synapse_pangea_chat.student_invitations.controls import Controls
+from synapse_pangea_chat.student_invitations.graduation import Graduation
 from synapse_pangea_chat.student_invitations.invite_email import InviteMailer
+from synapse_pangea_chat.student_invitations.managed_analytics import (
+    ManagedAnalyticsShare,
+)
 from synapse_pangea_chat.student_invitations.membership_callback import (
     MembershipRelease,
+)
+from synapse_pangea_chat.student_invitations.protected import (
+    ManagedMembership,
+    ProtectedRules,
+)
+from synapse_pangea_chat.student_invitations.protected_api import (
+    ProtectedCourseHandlers,
 )
 from synapse_pangea_chat.student_invitations.rate_limits import limit_for
 from synapse_pangea_chat.student_invitations.rooms import (
@@ -34,6 +46,9 @@ from synapse_pangea_chat.student_invitations.rooms import (
 )
 from synapse_pangea_chat.student_invitations.scheduled_send import ScheduledInvites
 from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
+from synapse_pangea_chat.student_invitations.verified_educators import (
+    VerifiedEducators,
+)
 
 __all__ = ["StudentInvitations", "register_student_invitations"]
 
@@ -45,11 +60,13 @@ class StudentInvitations:
         claims: StudentClaims,
         mailer: InviteMailer,
         handlers: StudentInvitationHandlers,
+        controls: Controls,
     ) -> None:
         self.store = store
         self.claims = claims
         self.mailer = mailer
         self.handlers = handlers
+        self.controls = controls
 
 
 def register_student_invitations(
@@ -62,7 +79,9 @@ def register_student_invitations(
     store = StudentInvitationStore(homeserver)
     accounts = Accounts(api)
     admins = ModuleCourseAdmins(api)
-    claims = StudentClaims(store, accounts, AssignRoomMembership(api, config), admins)
+    joiner = AssignRoomMembership(api, config)
+    claims = StudentClaims(store, accounts, joiner, admins)
+    controls = Controls(api, store, admins, config.protected_courses_always_reachable)
     rooms = ModuleCourseRooms(api)
     mailer = InviteMailer(api, config, rooms, accounts)
     handlers = StudentInvitationHandlers(
@@ -75,6 +94,27 @@ def register_student_invitations(
         mailer=mailer,
     )
     h = handlers
+    graduation = Graduation(api, admins, store)
+    share = ManagedAnalyticsShare(api, store, admins, graduation.later)
+
+    def started(room_id: str, user_id: str) -> None:
+        # Management started by a join or a claim: a graduate gets back what
+        # graduation took, and the course's admins get the student's analytics.
+        graduation.regained(room_id, user_id)
+        share.later(room_id, user_id)
+
+    claims.regained = started
+    p = ProtectedCourseHandlers(
+        api,
+        store,
+        admins,
+        accounts,
+        claims.unmanaged,
+        VerifiedEducators(api, config).is_verified,
+        controls,
+        graduation,
+        share=share.later,
+    )
     routes: Dict[str, Tuple[str, str, str, Callable[..., Any]]] = {
         # route name: (path, method, kind, handler)
         "student_invitations_add": (
@@ -143,6 +183,12 @@ def register_student_invitations(
             "teacher",
             h.events,
         ),
+        "student_invitations_managed_events": (
+            "student_invitations/managed_events",
+            "GET",
+            "teacher",
+            h.managed_events,
+        ),
         "student_invitations_mine_joined": (
             "student_invitations/mine/joined",
             "GET",
@@ -154,6 +200,62 @@ def register_student_invitations(
             "GET",
             "public",
             h.hint,
+        ),
+        # Protected courses (#799, protected_api.py).
+        "course_management": ("course_management/set", "POST", "teacher", p.set),
+        "course_management_members": (
+            "course_management/members",
+            "GET",
+            "teacher",
+            p.members,
+        ),
+        "course_management_left_unseen": (
+            "course_management/left_unseen",
+            "GET",
+            "teacher",
+            p.left_unseen,
+        ),
+        "course_management_mine": (
+            "course_management/mine",
+            "GET",
+            "student",
+            p.mine,
+        ),
+        "course_management_verified": (
+            "course_management/verified",
+            "GET",
+            "student",
+            p.verified,
+        ),
+        "course_management_answer": (
+            "course_management/answer",
+            "POST",
+            "student",
+            p.answer,
+        ),
+        "course_management_manage_members": (
+            "course_management/manage_members",
+            "POST",
+            "student",
+            p.manage,
+        ),
+        "course_management_graduate": (
+            "course_management/graduate",
+            "POST",
+            "teacher",
+            p.graduate,
+        ),
+        "course_management_graduation_seen": (
+            "course_management/graduation_seen",
+            "POST",
+            "student",
+            p.graduation_seen,
+        ),
+        "course_management_move": (
+            "course_management/move",
+            "POST",
+            "student",
+            p.move,
         ),
     }
     for name, (path, method, kind, handler) in routes.items():
@@ -195,5 +297,20 @@ def register_student_invitations(
     api.register_third_party_rules_callbacks(
         on_new_event=MembershipRelease(store, claims).on_new_event
     )
+    # Protected courses: the event and directory rules and the controls on
+    # every process; the membership records once, on the main process (the
+    # hook fires on every process that sees the event).
+    ProtectedRules(api)
+    controls.register()
+    if api.worker_name is None:
+        joins = ManagedMembership(
+            api,
+            store,
+            claims.unmanaged,
+            started,
+            share=share.later,
+            levels_changed=share.levels_changed,
+        )
+        api.register_third_party_rules_callbacks(on_new_event=joins.on_new_event)
     ScheduledInvites(api, store, rooms, mailer).start()
-    return StudentInvitations(store, claims, mailer, handlers)
+    return StudentInvitations(store, claims, mailer, handlers, controls)

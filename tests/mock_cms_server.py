@@ -61,6 +61,8 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
             self._handle_get_activities(parsed.query)
         elif parsed.path.startswith("/api/quest-plans/"):
             self._handle_get_quest(parsed.path.split("/")[-1])
+        elif parsed.path == "/api/engagement-copy":
+            self._handle_get_engagement_copy(parsed.query)
         else:
             self._send_json(404, {"error": "Not found"})
 
@@ -70,6 +72,10 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/user-exports":
             self._handle_create_export()
+        elif parsed.path == "/api/contacts/refusal":
+            self._handle_contact_refusal()
+        elif parsed.path == "/api/contacts/verified":
+            self._handle_contact_verified()
         else:
             self._send_json(404, {"error": "Not found"})
 
@@ -149,6 +155,58 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(200, quest)
 
+    def _handle_get_engagement_copy(self, query_string: str) -> None:
+        """A listing by key, as Payload answers ``where[key][equals]``; a seeded
+        document is a published one."""
+        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
+        with state._lock:
+            status = state.engagement_copy_status
+            state.engagement_copy_asks.append(query_string)
+            key = parse_qs(query_string).get("where[key][equals]", [""])[0]
+            doc = state.engagement_copy.get(key)
+        if status != 200:
+            self._send_json(status, {"errors": [{"message": "unavailable"}]})
+        else:
+            self._send_json(200, {"docs": [doc] if doc is not None else []})
+
+    # --- contacts/refusal (the CMS's answer to Synapse) ---
+
+    def _handle_contact_refusal(self) -> None:
+        state: _MockCmsState = self.server._state  # type: ignore[attr-defined]
+        body = self._read_json_body()
+        state.record_refusal_ask(self.headers.get("Authorization", ""), body)
+        if state.refusal_status != 200:
+            self._send_json(state.refusal_status, {"error": "unavailable"})
+            return
+        emails = [str(e).strip().lower() for e in body.get("emails") or []]
+        category = body.get("category")
+        refused = suppressed = False
+        for email in emails:
+            contact = state.contact_refusals.get(email)
+            if contact is None:
+                continue
+            refused = refused or category in contact["categories"]
+            suppressed = suppressed or contact["suppressed"]
+        self._send_json(200, {"refused": refused, "suppressed": suppressed})
+
+    # --- contacts/verified: is a verified educator at any of these addresses ---
+
+    def _handle_contact_verified(self) -> None:
+        state: _MockCmsState = self.server._state  # type: ignore[attr-defined]
+        body = self._read_json_body()
+        emails = [str(e).strip().lower() for e in body.get("emails") or []]
+        state.verified_asks.append(emails)
+        if state.verified_status != 200:
+            self._send_json(state.verified_status, {"error": "unavailable"})
+            return
+        if not emails or len(emails) > 20:
+            self._send_json(400, {"error": "emails_required"})
+            return
+        hit = any(email in state.verified_emails for email in emails)
+        self._send_json(
+            200, {"verified": hit, "granted_at": "2026-11-01" if hit else None}
+        )
+
     # --- user-exports handlers ---
 
     def _handle_create_export(self) -> None:
@@ -209,9 +267,18 @@ class _MockCmsState:
         self._matrix_users_by_username: Dict[str, Dict[str, Any]] = {}
         self._matrix_users_by_id: Dict[str, Dict[str, Any]] = {}
         self._exports_by_id: Dict[str, Dict[str, Any]] = {}
+        self.contact_refusals: Dict[str, Dict[str, Any]] = {}
+        self.refusal_asks: List[Tuple[str, Dict[str, Any]]] = []
+        self.refusal_status = 200
+        self.verified_emails: set = set()
+        self.verified_asks: List[List[str]] = []
+        self.verified_status = 200
         self._activities_by_id: Dict[str, List[Dict[str, Any]]] = {}
         self._activity_faults: Dict[str, Tuple[Optional[int], float]] = {}
         self._quests_by_id: Dict[str, Dict[str, Any]] = {}
+        self.engagement_copy: Dict[str, Dict[str, Any]] = {}
+        self.engagement_copy_asks: List[str] = []
+        self.engagement_copy_status = 200
         self._activity_versions: Dict[str, List[str]] = {}
         self._media_by_id: Dict[str, Tuple[Dict[str, Any], float]] = {}
 
@@ -341,6 +408,10 @@ class _MockCmsState:
 
             return dict(doc)
 
+    def record_refusal_ask(self, authorization: str, body: Dict[str, Any]) -> None:
+        with self._lock:
+            self.refusal_asks.append((authorization, body))
+
     def get_exports_for_matrix_user_id(
         self, matrix_user_id: str
     ) -> List[Dict[str, Any]]:
@@ -377,8 +448,54 @@ class MockCmsServer:
     def seed_activity(self, doc: Dict[str, Any]) -> None:
         self._state.seed_activity(doc)
 
+    def set_contact_refusal(
+        self, address: str, categories=(), *, suppressed: bool = False
+    ) -> None:
+        """The contact holding ``address`` refuses ``categories``."""
+        self._state.contact_refusals[address.lower()] = {
+            "categories": set(categories),
+            "suppressed": suppressed,
+        }
+
+    def verify_educator(self, address: str) -> None:
+        """A contact at ``address`` is a verified educator."""
+        self._state.verified_emails.add(address.strip().lower())
+
+    def set_verified_status(self, status: int) -> None:
+        """Answer every verified ask with ``status``: a CMS that is failing."""
+        self._state.verified_status = status
+
+    def set_refusal_status(self, status: int) -> None:
+        """Answer every refusal ask with ``status``: a CMS that is failing."""
+        self._state.refusal_status = status
+
+    @property
+    def refusal_asks(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """Each refusal ask as (Authorization header, body)."""
+        return list(self._state.refusal_asks)
+
     def seed_quest(self, quest: Dict[str, Any]) -> None:
         self._state.seed_quest(quest)
+
+    def seed_engagement_copy(self, key: str, email: Optional[Dict[str, Any]]) -> None:
+        """Publish a notice's email copy, or with None unpublish it."""
+        with self._state._lock:
+            if email is None:
+                self._state.engagement_copy.pop(key, None)
+            else:
+                self._state.engagement_copy[key] = {
+                    "key": key,
+                    "_status": "published",
+                    "copies": [{"copy_key": key.split("/")[-1], "email": email}],
+                }
+
+    def set_engagement_copy_status(self, status: int) -> None:
+        with self._state._lock:
+            self._state.engagement_copy_status = status
+
+    def engagement_copy_asks(self) -> List[str]:
+        with self._state._lock:
+            return list(self._state.engagement_copy_asks)
 
     def seed_activity_versions(self, activity_id: str, versions: List[str]) -> None:
         """The versions choreo knows for an activity, latest first."""

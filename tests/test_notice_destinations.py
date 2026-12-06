@@ -1,6 +1,7 @@
 """Notice destinations: what a request may ask a link to open, the second
 signed link, where each kind lands when clicked, and what the open records
-(notice-delivery.instructions.md, "Deliver a notice" and "The click record").
+(notice-delivery.instructions.md, "Email and links"; docs/notice-delivery-api.md,
+"Destinations").
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 from synapse_pangea_chat import PangeaChat
 from synapse_pangea_chat.notice_delivery import tokens
 from synapse_pangea_chat.notice_delivery.click import NoticeClick
+from synapse_pangea_chat.notice_delivery.common import dashboard_url
 from synapse_pangea_chat.notice_delivery.deliver import DeliverNotice
 from synapse_pangea_chat.notice_delivery.request import Destination, NoticeRequest
 from synapse_pangea_chat.notice_delivery.schedule import NoticeSchedule
@@ -28,6 +30,17 @@ from tests.test_notice_delivery_unit import (
     _FakeRequest,
 )
 from tests.test_notice_schedule import SQLPool
+
+from . import notice_cms_stub
+
+
+def setUpModule() -> None:
+    notice_cms_stub.start()
+
+
+def tearDownModule() -> None:
+    notice_cms_stub.stop()
+
 
 HOSTS = ["calendar.app.google", "admin.pangea.chat"]
 BOOKING = "https://calendar.app.google/abc123"
@@ -140,6 +153,11 @@ class TestDestinationParsing(unittest.TestCase):
             "app with an id": {"kind": "app", "activity_id": "act"},
             "subscription with a url": {"kind": "subscription", "url": BOOKING},
             "course with an activity": {**COURSE, "activity_id": "act"},
+            "dashboard with a bad room id": {
+                "kind": "dashboard",
+                "course_room_id": "x",
+            },
+            "dashboard with a url": {"kind": "dashboard", "url": BOOKING},
         }
         for name, destination in cases.items():
             with self.subTest(name=name), self.assertRaises(ValueError) as error:
@@ -230,6 +248,30 @@ class TestDestinationParsing(unittest.TestCase):
         )
 
 
+class TestClaimedCourseDestinations(unittest.TestCase):
+    """A claimed email's destinations are stored before the course exists (#936)."""
+
+    def test_a_course_destination_may_leave_its_course_for_the_claim(self):
+        hosts = ["calendar.app.google"]
+        with self.assertRaises(ValueError):
+            Destination.parse({"kind": "course"}, hosts)
+        for kind in ("course", "dashboard"):
+            with self.subTest(kind=kind):
+                stored = Destination.parse({"kind": kind}, hosts, claimed_course=True)
+                self.assertEqual(stored.as_request(), {"kind": kind})
+                self.assertEqual(
+                    stored.for_course("!new:x").compact(), {"k": kind, "c": "!new:x"}
+                )
+        named = Destination.parse(
+            {"kind": "course", "course_room_id": "!old:x"}, hosts, claimed_course=True
+        )
+        self.assertEqual(named.for_course("!new:x").course_room_id, "!old:x")
+        external = Destination.parse(
+            {"kind": "external", "url": BOOKING}, hosts, claimed_course=True
+        )
+        self.assertIs(external.for_course("!new:x"), external)
+
+
 class TestClickResolution(unittest.IsolatedAsyncioTestCase):
     def _token(self, **extra):
         payload = {
@@ -273,6 +315,12 @@ class TestClickResolution(unittest.IsolatedAsyncioTestCase):
                 {"k": "workspace", "p": "/?c=%21course%3Ax&left=practice"},
                 "https://app.example.test/?c=%21course%3Ax&left=practice",
             ),
+            # The dashboard's own id form: dots escaped, so its static export
+            # does not reload the page (admin-dash src/lib/route-id.ts).
+            "dashboard": (
+                {"k": "dashboard", "c": "!course:pangea.chat"},
+                "https://admin.pangea.chat/courses/%21course%3Apangea%2Echat/",
+            ),
         }
         for kind, (compact, expected) in cases.items():
             with self.subTest(kind=kind):
@@ -284,6 +332,55 @@ class TestClickResolution(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(event["content"]["link"], "cta")
                 self.assertEqual(event["content"]["destination_kind"], kind)
                 self.assertEqual(event["content"]["notification_event_id"], "$notice:x")
+
+    async def test_a_dashboard_link_on_this_server_carries_only_the_local_id(self):
+        """The dashboard expands `/courses/<local>/` back to `!<local>:<its server>`
+        (admin-dash src/lib/route-id.ts), so a course on this homeserver gets the
+        short link; one elsewhere keeps the full id."""
+        for course, expected in [
+            (
+                "!ITyaOLYFdEOOMJRNyB:pangea.chat",
+                "https://admin.pangea.chat/courses/ITyaOLYFdEOOMJRNyB/",
+            ),
+            (
+                "!course:matrix.org",
+                "https://admin.pangea.chat/courses/%21course%3Amatrix%2Eorg/",
+            ),
+        ]:
+            with self.subTest(course=course):
+                api = _api()
+                api.server_name = "pangea.chat"
+                redirect = await self._click(
+                    api, self._token(d={"k": "dashboard", "c": course}, l="cta")
+                )
+                self.assertEqual(redirect, expected)
+
+    async def test_a_dashboard_link_without_a_course_opens_the_course_list(self):
+        redirect = await self._click(_api(), self._token(d={"k": "dashboard"}, l="cta"))
+        self.assertEqual(redirect, "https://admin.pangea.chat/courses")
+
+    async def test_a_claim_mail_link_redirects_without_recording_an_open(self):
+        """Claim mail is not a notice in the bot DM: its link carries no notice
+        event, lands where it was signed for, and writes nothing."""
+        api = _api()
+        token = tokens.sign_token(
+            SECRET,
+            {
+                "k": "click",
+                "u": USER,
+                "d": {"k": "dashboard", "c": "!course:x"},
+                "l": "cta",
+                "o": "claim_mail",
+            },
+            now_ms=NOW_MS,
+            ttl_ms=10_000,
+        )
+        with self.assertNoLogs(
+            "synapse.module.synapse_pangea_chat.notice_delivery.click", "WARNING"
+        ):
+            redirect = await self._click(api, token)
+        self.assertEqual(redirect, "https://admin.pangea.chat/courses/%21course%3Ax/")
+        api.create_and_send_event_into_room.assert_not_awaited()
 
     async def test_the_second_link_records_which_link_was_opened(self):
         api = _api()
@@ -537,3 +634,63 @@ class TestConfig(unittest.TestCase):
                 ValueError, "notice_external_link_hosts"
             ):
                 PangeaChat.parse_config({**base, "notice_external_link_hosts": bad})
+
+
+class DashboardUrlTest(unittest.TestCase):
+    """`dashboard_url`: the short form on this homeserver, the full id otherwise."""
+
+    BASE = "https://admin.staging.pangea.chat/"
+
+    def test_a_course_on_this_server_carries_only_the_local_id(self):
+        self.assertEqual(
+            dashboard_url(
+                self.BASE,
+                "!ITyaOLYFdEOOMJRNyB:staging.pangea.chat",
+                "staging.pangea.chat",
+            ),
+            "https://admin.staging.pangea.chat/courses/ITyaOLYFdEOOMJRNyB/",
+        )
+
+    def test_a_dot_in_the_local_id_stays_escaped(self):
+        self.assertEqual(
+            dashboard_url(self.BASE, "!a.b:staging.pangea.chat", "staging.pangea.chat"),
+            "https://admin.staging.pangea.chat/courses/a%2Eb/",
+        )
+
+    def test_a_server_name_with_a_port_works_the_same(self):
+        self.assertEqual(
+            dashboard_url(self.BASE, "!abc:localhost:8008", "localhost:8008"),
+            "https://admin.staging.pangea.chat/courses/abc/",
+        )
+
+    def test_everything_else_keeps_the_full_id(self):
+        cases = {
+            # another server, and one whose name only ends the same
+            "!abc:matrix.org": "%21abc%3Amatrix%2Eorg",
+            "!abc:evilstaging.pangea.chat": "%21abc%3Aevilstaging%2Epangea%2Echat",
+            # a room id with no server part (newer room versions)
+            "!31hneApxJ_1o-63DmFrpeqnkFfWppnzWso1JvH3ogLM": "%2131hneApxJ_1o-63DmFrpeqnkFfWppnzWso1JvH3ogLM",
+            # not a room id, and an empty local id
+            "@ana:staging.pangea.chat": "%40ana%3Astaging%2Epangea%2Echat",
+            "!:staging.pangea.chat": "%21%3Astaging%2Epangea%2Echat",
+        }
+        for room_id, segment in cases.items():
+            with self.subTest(room_id=room_id):
+                self.assertEqual(
+                    dashboard_url(self.BASE, room_id, "staging.pangea.chat"),
+                    f"https://admin.staging.pangea.chat/courses/{segment}/",
+                )
+
+    def test_without_a_server_name_the_full_id_is_kept(self):
+        for server_name in (None, ""):
+            with self.subTest(server_name=server_name):
+                self.assertEqual(
+                    dashboard_url(self.BASE, "!abc:staging.pangea.chat", server_name),
+                    "https://admin.staging.pangea.chat/courses/%21abc%3Astaging%2Epangea%2Echat/",
+                )
+
+    def test_without_a_course_the_course_list_opens(self):
+        self.assertEqual(
+            dashboard_url(self.BASE, None, "staging.pangea.chat"),
+            "https://admin.staging.pangea.chat/courses",
+        )

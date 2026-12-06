@@ -3,10 +3,12 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from synapse.api.constants import EventTypes
 from synapse.module_api import ModuleApi
 from synapse.storage.databases.main.room import RoomStore
 
 from synapse_pangea_chat.room_preview.constants import (
+    COURSE_ADMIN_POWER_LEVEL,
     EVENT_TYPE_M_ROOM_JOIN_RULES,
     EVENT_TYPE_M_ROOM_MEMBER,
     JOIN_RULE_CONTENT_KEY,
@@ -15,7 +17,14 @@ from synapse_pangea_chat.room_preview.constants import (
     MEMBERSHIP_JOIN,
     PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE,
     PANGEA_ACTIVITY_ROLE_STATE_EVENT_TYPE,
+    PANGEA_COURSE_MANAGEMENT_STATE_EVENT_TYPE,
+    PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE,
     PANGEA_COURSE_PLAN_STATE_EVENT_TYPE,
+    PANGEA_TEACHER_MODE_STATE_EVENT_TYPE,
+)
+from synapse_pangea_chat.room_preview.course_list import (
+    course_missions_preview,
+    teacher_mode_preview,
 )
 
 # Reference keys safe to expose for pangea.activity_plan in the unauthenticated
@@ -133,6 +142,59 @@ def _filter_activity_plan_content(event_data: Dict[str, Any]) -> Dict[str, Any]:
     filtered_event["content"] = filtered_content
 
     return filtered_event
+
+
+def _course_missions_event(room_id: str, event_data: Dict[str, Any]) -> Dict[str, Any]:
+    """The course's Can-Do list, projected for the preview (course_list.py).
+    Empty content stays empty: it is how a list is cleared, and the app reads
+    it as no list. A list the app would refuse is previewed as no list."""
+    content = event_data.get("content")
+    if not content:
+        return {**event_data, "content": {}}
+    preview = course_missions_preview(content) if isinstance(content, dict) else None
+    if preview is None:
+        logger.warning(
+            "Can-Do list in %s is malformed; previewed as no list, as the app reads it",
+            room_id,
+        )
+        return {**event_data, "content": {}}
+    return {**event_data, "content": preview}
+
+
+def _teacher_mode_event(event_data: Dict[str, Any]) -> Dict[str, Any]:
+    """The course's teacher settings, projected to the activity pins."""
+    content = event_data.get("content")
+    pins = teacher_mode_preview(content if isinstance(content, dict) else {})
+    return {**event_data, "content": pins}
+
+
+async def _keep_lists_from_course_admins(
+    room_id: str, room_data: Dict[str, Dict[str, Any]], api: ModuleApi
+) -> None:
+    """Empty each previewed Can-Do list whose sender is not a course admin now
+    (power level 100; a creator counts in rooms that give creators power). The
+    app ignores such a list for members, so the preview does too. The cached
+    answer is dropped when the room's power levels change (PangeaChat
+    ``_on_new_event_room_preview``)."""
+    # Imported here: room_code's package imports the modules that load this one.
+    from synapse_pangea_chat.room_code.instructor_access import user_power
+
+    lists = room_data.get(PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE, {})
+    if not any(event.get("content") for event in lists.values()):
+        return
+    state = await api.get_room_state(
+        room_id, [(EventTypes.Create, ""), (EventTypes.PowerLevels, "")]
+    )
+    for state_key, event in lists.items():
+        if not event.get("content"):
+            continue
+        if user_power(state, event.get("sender")) >= COURSE_ADMIN_POWER_LEVEL:
+            continue
+        logger.info(
+            "Can-Do list in %s was not sent by a course admin; previewed as no list",
+            room_id,
+        )
+        lists[state_key] = {**event, "content": {}}
 
 
 async def _get_membership_summary(
@@ -396,11 +458,23 @@ async def get_room_preview(
         # room's embedded plan body never reaches the unauthenticated preview.
         elif event_type == PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE:
             event_data = _filter_activity_plan_content(event_data)
+        # Only the Protected flag: the controls are the course admin's.
+        elif event_type == PANGEA_COURSE_MANAGEMENT_STATE_EVENT_TYPE:
+            content = event_data.get("content")
+            protected = isinstance(content, dict) and content.get("protected") is True
+            event_data = {**event_data, "content": {"protected": protected}}
+        # The course's own Can-Do list and its pins, without its schedule.
+        elif event_type == PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE:
+            event_data = _course_missions_event(room_id, event_data)
+        elif event_type == PANGEA_TEACHER_MODE_STATE_EVENT_TYPE:
+            event_data = _teacher_mode_event(event_data)
 
         fetched_room_data[room_id][event_type][key] = event_data
 
     # Cache each room's data individually and add to result
     for room_id, room_data in fetched_room_data.items():
+        await _keep_lists_from_course_admins(room_id, room_data, api)
+
         # Get current membership summary and add to room data
         membership_summary = await _get_membership_summary(room_id, api, room_store)
 

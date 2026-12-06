@@ -4,7 +4,9 @@ Paths: the student opening their invitation, the teacher's Grant and Approve
 all, the ``ClaimByEmail`` hook on every sign-in and verified-email addition,
 and the Canvas link step and later launches (a row imported with exactly the
 account's own linked Canvas identity). No student confirmation is needed:
-managed-account consent lives in Pangea's Terms (seats amendment 2026-10-10).
+managed-account consent lives in Pangea's Terms (seats amendment 2026-10-10),
+except for an account older than its invitation to a Protected course, which
+is asked first (``needs_consent``, #799).
 
 Order: (1) force-join the account to the course with the shared
 ``assign_room_membership`` join (a no-op when already joined; joining is
@@ -14,19 +16,27 @@ and the account's verified email matches, its request is granted, or the
 Canvas identity matches, and the account holds no other joined invitation in
 the course (``StudentInvitationStore.claim_txn``). The claim records a managed account,
 except when the claimant is a course admin (power level 100) of that course:
-a teacher is never managed by a course they administer. Two concurrent claims of one row: one
-wins, the other sees it no longer ``invited``.
+a teacher is never managed by a course they administer. The record is never
+deleted here; only graduation ends management (#799). Two concurrent claims of
+one row: one wins, the other sees it no longer ``invited``.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Dict, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 
+from synapse_pangea_chat.protected_refusal import (
+    CONTROL_BY_FIELD,
+    CONTROL_FIELD,
+    THEM,
+    YOU,
+    acting_for,
+)
 from synapse_pangea_chat.student_invitations.accounts import Accounts
 from synapse_pangea_chat.student_invitations.events import SYSTEM
-from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.report import log_id, report_failure
 from synapse_pangea_chat.student_invitations.store import (
     CLAIMED,
     DECISION_GRANTED,
@@ -44,6 +54,10 @@ logger = logging.getLogger(
 )
 
 MEMBERSHIP_JOIN = "join"
+# The account existed before its invitation and the course is Protected: it
+# is asked before the claim manages it (managed-accounts doc), and the
+# invitation stays ``invited`` until it accepts.
+NEEDS_CONSENT = "needs_consent"
 
 
 class Joiner(Protocol):
@@ -55,9 +69,21 @@ class CourseAdmins(Protocol):
     async def is_course_admin(self, room_id: str, user_id: str) -> bool:
         ...
 
+    async def is_protected(self, room_id: str) -> bool:
+        ...
+
 
 class ClaimJoinFailed(Exception):
-    """The account could not be joined to the course (banned, no inviter)."""
+    """The account could not be joined to the course (banned, no inviter),
+    or a Protected course managing it refused the join: ``control`` names
+    the refusing control then (protected_refusal)."""
+
+    def __init__(
+        self, action: str, control: Optional[str] = None, by: str = THEM
+    ) -> None:
+        super().__init__(action)
+        self.control = control
+        self.by = by
 
 
 def now_ms() -> int:
@@ -76,6 +102,9 @@ class StudentClaims:
         self._accounts = accounts
         self._joiner = joiner
         self._admins = admins
+        # Runs after a claim of a Protected course, with the course and the
+        # claimant: a graduate managed again gets back what graduation took.
+        self.regained: Callable[[str, str], None] = lambda _room, _user: None
 
     async def claim(
         self,
@@ -85,24 +114,28 @@ class StudentClaims:
         grant: bool = False,
         canvas_identity: Optional[CanvasIdentity] = None,
         actor: str = SYSTEM,
+        consent: bool = False,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """Claim ``invitation_id`` for ``user_id``. ``grant`` is the teacher
         ``actor``'s Grant of the account's request, recorded only if the claim
-        it allows happens.
+        it allows happens. ``consent`` is the student accepting management
+        (``needs_consent``); a request the teacher grants carries the consent
+        given when the student opened the invitation, if they were asked.
         ``canvas_identity`` is the (issuer, Canvas course, Canvas user id) of
         the account's own Canvas link, from a validated launch.
 
         Returns (outcome, row): ``claimed`` (also when already joined by this
         account), ``not_live``, ``not_eligible`` (no email match, no granted
-        request and no Canvas match) or ``already_claimed_in_course``. Raises
+        request and no Canvas match), ``needs_consent`` or
+        ``already_claimed_in_course``. Raises
         ``ClaimJoinFailed`` if the account cannot be joined to the course.
         """
         row = await self._store.get(invitation_id)
         if row is None:
             return NOT_LIVE, None
         if row["state"] == STATE_JOINED and row["claimant"] == user_id:
-            # Already this account's: re-apply the managed rule, so a later
-            # course-admin or server-admin change is not left stale.
+            # Already this account's: re-apply the managed rule, so a
+            # claimant who has stopped being an admin is not left unmanaged.
             await self._recheck_managed(row)
             return CLAIMED, row
         if row["state"] != STATE_INVITED:
@@ -116,16 +149,37 @@ class StudentClaims:
         )
         if not (email_match or granted or canvas_match(row, canvas_identity)):
             return NOT_ELIGIBLE, row
+        # Asked because an educator may have typed someone else's address:
+        # the student's own Canvas identity is no typed address.
+        canvas = canvas_match(row, canvas_identity)
+        if not (consent or grant or canvas) and await self.needs_consent(row, user_id):
+            return NEEDS_CONSENT, row
 
         room_id = row["course_room_id"]
-        joined = await self._joiner.force_join(room_id, user_id)
+        # A grant of a request opened without the consent the account needs
+        # (the course was not Protected then): asked, as existing members are.
+        ask = (
+            grant
+            and not consent
+            and request is not None
+            and request["consented_ms"] is None
+            and await self.needs_consent(row, user_id)
+        )
+        # Judged for the claim's requester: the actor, or the student
+        # themself when no one else acts (opening the link).
+        with acting_for(user_id if actor == SYSTEM else actor):
+            joined = await self._joiner.force_join(room_id, user_id)
         if not joined.get("success"):
-            raise ClaimJoinFailed(joined.get("action", "failed"))
+            raise ClaimJoinFailed(
+                joined.get("action", "failed"),
+                control=joined.get(CONTROL_FIELD),
+                by=joined.get(CONTROL_BY_FIELD, YOU),
+            )
 
         # A course admin claiming an invitation in their own course is
         # joined but never managed by it (owner amendment 2026-10-09), and a
         # Synapse server admin is never managed at all (owner, 2026-10-12).
-        is_admin = await self._unmanaged(room_id, user_id)
+        is_admin = await self.unmanaged(room_id, user_id)
         outcome, claimed = await self._store.claim_txn(
             invitation_id,
             user_id,
@@ -135,14 +189,27 @@ class StudentClaims:
             managed=not is_admin,
             canvas_identity=canvas_identity,
             actor=actor,
+            ask=ask,
         )
         if outcome == CLAIMED and claimed is not None:
-            logger.info("Claimed student invitation %s", invitation_id)
+            logger.info("Claimed student invitation %s", log_id(invitation_id))
             await self._release_if_gone(room_id, user_id)
             await self._recheck_managed(claimed)
+            if not is_admin and await self._admins.is_protected(room_id):
+                self.regained(room_id, user_id)
         return outcome, claimed if claimed is not None else row
 
-    async def _unmanaged(self, room_id: str, user_id: str) -> bool:
+    async def needs_consent(self, row: Dict[str, Any], user_id: str) -> bool:
+        """An account older than its invitation, to a Protected course, is
+        asked before a claim manages it; a course admin never is managed."""
+        room_id = row["course_room_id"]
+        if not await self._admins.is_protected(room_id):
+            return False
+        if await self.unmanaged(room_id, user_id):
+            return False
+        return await self._accounts.created_at_ms(user_id) < row["created_at_ms"]
+
+    async def unmanaged(self, room_id: str, user_id: str) -> bool:
         """Never managed here: a course admin of this course, or a Synapse
         server admin."""
         if await self._admins.is_course_admin(room_id, user_id):
@@ -150,10 +217,10 @@ class StudentClaims:
         return await self._accounts.is_server_admin(user_id)
 
     async def _recheck_managed(self, row: Dict[str, Any]) -> None:
-        # The admin check ran before the claim transaction, and a power-level
-        # event in between found no joined row to fix. Re-reading now that the
-        # row is joined closes that window; a later event finds the row. A
-        # failure leaves the claim standing and the next sign-in repairs it.
+        # The admin check ran before the claim transaction, and a demotion in
+        # between found no joined row to fix. Re-reading now that the row is
+        # joined closes that window; a later event finds the row. A failure
+        # leaves the claim standing and the next sign-in repairs it.
         try:
             await self.apply_managed_rule(row)
         except Exception as error:
@@ -165,33 +232,35 @@ class StudentClaims:
 
     async def _release_if_gone(self, room_id: str, user_id: str) -> None:
         # A leave between the join and the claim transaction would otherwise
-        # leave a managed record for someone no longer in the course: the
+        # leave the invitation joined for someone no longer in the course: the
         # membership callback ran before the row was joined.
         if await self._accounts.membership(room_id, user_id) != MEMBERSHIP_JOIN:
             released = await self._store.release_on_leave(room_id, user_id, now_ms())
             if released is not None:
                 logger.info(
                     "Released student invitation %s: its claimant left during the claim",
-                    released,
+                    log_id(released),
                 )
 
     async def apply_managed_rule(self, row: Dict[str, Any]) -> None:
-        """C2.5 for one joined invitation: a managed record exactly while its
-        claimant is not a course admin (power level 100, creators count) of
-        the course and not a Synapse server admin. Raises on failure; callers report it.
+        """C2.5 for one joined invitation: record the claimant as managed
+        once they are neither a course admin (power level 100, creators count)
+        of the course nor a Synapse server admin. Becoming an admin later keeps
+        the record: only graduation ends management (#799), and an admin is
+        exempt from the controls while an admin. Raises on failure; callers
+        report it.
         """
         claimant = row["claimant"]
         room_id = row["course_room_id"]
-        is_admin = await self._unmanaged(room_id, claimant)
-        result = await self._store.set_managed(
-            row["id"], claimant, not is_admin, now_ms()
-        )
-        if result in ("inserted", "deleted"):
+        if await self.unmanaged(room_id, claimant):
+            return
+        result = await self._store.set_managed(row["id"], claimant, now_ms())
+        if result == "inserted":
             logger.info(
                 "Managed record %s in %s (invitation %s)",
                 result,
                 room_id,
-                row["id"],
+                log_id(row["id"]),
             )
 
     async def apply_managed_rule_in_room(self, room_id: str) -> None:
@@ -255,6 +324,6 @@ class StudentClaims:
             if outcome != CLAIMED:
                 logger.info(
                     "Student invitation %s not claimed at sign-in: %s",
-                    row["id"],
+                    log_id(row["id"]),
                     outcome,
                 )
