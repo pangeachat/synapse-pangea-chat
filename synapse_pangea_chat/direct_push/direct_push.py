@@ -20,6 +20,7 @@ from synapse.module_api import ModuleApi
 from twisted.internet import reactor
 from twisted.web.client import Agent, FileBodyProducer, readBody
 from twisted.web.http_headers import Headers
+from twisted.web.iweb import IBodyProducer
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.direct_push.is_rate_limited import is_rate_limited
@@ -331,7 +332,7 @@ class DirectPush(Resource):
                     b"POST",
                     url,
                     Headers({b"Content-Type": [b"application/json"]}),
-                    producer,
+                    cast(IBodyProducer, producer),
                 )
             )
 
