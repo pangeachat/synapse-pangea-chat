@@ -6,12 +6,21 @@ share kit and existing courses").
 instructor-invitation email and follow-up through the v2 claim-reminder
 endpoint with its own rendered copy. ``GET`` lists them for reporting. Server
 admins only; answers never carry the address or a code.
+
+``POST`` takes ``request_key``, ``room_id`` and ``teacher_email``. It refuses a
+room that does not exist (404), one that is not a course space (400) and one
+with no eligible joined local instructor (409,
+``ORG.PANGEA.NO_ELIGIBLE_INSTRUCTOR``): the sender has to exist before the
+invitation does. Unchanged input under a key returns the same invitation;
+changed input conflicts. Status reads report it as ``kind`` ``instructor``.
+``GET ?status=`` lists by status (default prepared), newest first. Revocation
+uses the invitation status resource like any other invitation.
 """
 from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from synapse.api.errors import Codes, SynapseError
 from synapse.http import server
@@ -19,7 +28,7 @@ from synapse.http.server import respond_with_json
 from synapse.logging.context import run_in_background
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.email_invite.course_claim_reminder import (
+from synapse_pangea_chat.email_invite.request_fields import (
     _capture_exception,
     _text_field,
 )
@@ -35,6 +44,10 @@ EMAIL_PATTERN = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 ERRCODE_NO_ELIGIBLE_INSTRUCTOR = "ORG.PANGEA.NO_ELIGIBLE_INSTRUCTOR"
 
 LIST_STATUSES = ("prepared", "provisioning", "completed", "revoked")
+#: The engagement runner's request key: ``instructor:`` and the first 32 hex
+#: characters of the SHA-256 of the room and the address (engagement
+#: ``instructors.request_key_for``). Only a key of this shape is listed.
+RUNNER_REQUEST_KEY = re.compile(r"instructor:[0-9a-f]{32}")
 LIST_FIELDS = (
     "invitation_id",
     "room_id",
@@ -153,10 +166,26 @@ class InstructorInvitationAPI(Resource):
                 {
                     **{field: row[field] for field in LIST_FIELDS},
                     "deliveries": len(row["deliveries"]),
+                    "request_key": _listed_request_key(row["request_key"]),
                 }
                 for row in rows
             ]
         }
+
+
+def _listed_request_key(key: Any) -> Optional[str]:
+    """The request key as this admin-only list may show it, or None.
+
+    The runner finds a person's invitations by computing its key for a room and
+    an address and comparing (erasure finds their drafts without the service
+    returning an address). Whoever holds the list can therefore confirm a guessed
+    address for a listed room: inherent in that comparison, and acceptable only
+    because the list is for server admins. Do not widen who can read it without
+    revisiting this. Any key not in the runner's hashed shape is withheld, since
+    another caller may have prepared under an address or a name."""
+    if isinstance(key, str) and RUNNER_REQUEST_KEY.fullmatch(key):
+        return key
+    return None
 
 
 def _content_text(event, key: str) -> str:

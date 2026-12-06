@@ -1,4 +1,20 @@
-"""First instructor creates a course; retries only recover its original room."""
+"""First instructor creates a course; retries only recover its original room.
+
+Design: knock-with-code.instructions.md, "Claiming a course". Mechanics:
+
+- The create event carries the invitation id (``MARKER``) and the room is
+  associated with the invitation before completion, so a retry after a crash
+  or timeout recovers that room (``recover_room``) and never creates another.
+- An uncertain creation answers ``ORG.PANGEA.CLAIM_RECOVERY_REQUIRED`` (503)
+  and is reconciled before anything is created again; a reservation never
+  expires into another account's claim (course_invitations).
+- Recovery never invites, joins or promotes: a leave, demotion or revocation
+  wins even if completion was interrupted, and when the module cannot tell a
+  step that never succeeded from a withdrawal it stops for an operator.
+- Completion needs joined membership, admin rights and the required course
+  settings verified; the room is answered in ``already_joined``, with no
+  asynchronous polling response.
+"""
 from __future__ import annotations
 
 import json
@@ -17,11 +33,20 @@ from synapse_pangea_chat.email_invite.course_invitations import (
 )
 from synapse_pangea_chat.email_invite.course_missions import (
     COURSE_MISSIONS_STATE_EVENT_TYPE,
+    RETRYABLE,
+    CourseMissionsError,
     CourseMissionsReader,
+    capture_read_failure,
 )
-from synapse_pangea_chat.email_invite.create_course_space import (
+from synapse_pangea_chat.email_invite.course_missions_rebuild import (
+    CourseMissionsRebuild,
+)
+from synapse_pangea_chat.email_invite.course_space_defaults import (
     DEFAULT_SPACE_POWER_LEVELS,
+    PANGEA_COURSE_PLAN_STATE_EVENT_TYPE,
+    build_course_plan_content,
 )
+from synapse_pangea_chat.joined_via import VIA_INSTRUCTOR, module_write, named
 from synapse_pangea_chat.room_code.code_lookup import new_unique_code
 from synapse_pangea_chat.room_code.get_inviter_user import was_previously_admin
 from synapse_pangea_chat.room_code.instructor_access import (
@@ -53,8 +78,10 @@ class CourseProvisioner:
         blocked_join_gate_enabled=True,
     ):
         self.api = api
-        # Builds the course copy, as for v1 create_course_space.
+        # Builds the course space's Can-Do list at the claim, and again later
+        # when the claim's read failed for a reason that may pass.
         self.course_missions = course_missions
+        self.course_missions_rebuild = CourseMissionsRebuild(api, course_missions)
         self.invitations = invitations
         self.claims = claims
         self.notifier = notifier
@@ -143,12 +170,11 @@ class CourseProvisioner:
                 },
                 {"type": "m.room.power_levels", "state_key": "", "content": power},
                 {
-                    "type": "pangea.course_plan",
+                    "type": PANGEA_COURSE_PLAN_STATE_EVENT_TYPE,
                     "state_key": "",
-                    "content": {
-                        "uuid": spec["course_plan_id"],
-                        "l2": spec["target_language"],
-                    },
+                    "content": build_course_plan_content(
+                        spec["course_plan_id"], spec["target_language"]
+                    ),
                 },
                 {
                     "type": "pangea.course_settings",
@@ -156,15 +182,25 @@ class CourseProvisioner:
                     "content": {"require_analytics_access": True},
                 },
             ]
-            # The course copy. Optional: a failed read is logged and the
-            # course is created without it (create-course-space.instructions.md).
-            course_missions = await self.course_missions.read(spec["course_plan_id"])
-            if course_missions is not None:
+            # The course space's Can-Do list. A course is created without one
+            # rather than not at all: it reads the shared quest until a later
+            # attempt writes the list (create-course-space.instructions.md).
+            quest_id = spec["course_plan_id"]
+            rebuild = False
+            built = None
+            try:
+                built = await self.course_missions.read(quest_id)
+            except CourseMissionsError as e:
+                capture_read_failure(
+                    e, quest_id, invitation_id=invitation["invitation_id"]
+                )
+                rebuild = e.code in RETRYABLE
+            else:
                 initial.append(
                     {
                         "type": COURSE_MISSIONS_STATE_EVENT_TYPE,
                         "state_key": "",
-                        "content": course_missions,
+                        "content": built.content,
                     }
                 )
             if spec.get("image_url"):
@@ -194,6 +230,14 @@ class CourseProvisioner:
                 },
                 ratelimit=False,
             )
+            if rebuild:
+                self.course_missions_rebuild.schedule(room, quest_id)
+            elif built is not None and built.unfinished:
+                # Whole but partly ranked from the newest rows: built again
+                # later, and replaced only while it is still this list.
+                self.course_missions_rebuild.schedule(
+                    room, quest_id, expected=built.content
+                )
         else:
             room = await self.recover_room(invitation)
         await self.invitations.associate(invitation["invitation_id"], user, room)
@@ -230,9 +274,7 @@ class CourseProvisioner:
             self.api._hs.get_clock().time_msec(),
         )
         # The durable debt is already committed. Background loop also finds it.
-        from synapse.logging.context import run_in_background
-
-        run_in_background(self.notifier.notify, room, user)
+        self.notifier.notify_soon(room, user)
         return room
 
     async def claim_instructor(self, invitation, user, defer_to_concurrent=False):
@@ -240,7 +282,12 @@ class CourseProvisioner:
         existing course and nothing more. No room is provisioned, no class
         code minted, no join rule touched, no ownership transferred and no
         share kit owed (knock-with-code.instructions.md, "Codes, share kit and
-        existing courses")."""
+        existing courses"). A revoked invitation, a demoted winner or another
+        account gets the unknown-code answer; a room with no eligible
+        instructor at claim time, or rights withdrawn during a partial claim,
+        answers recovery required and keeps the reservation for the winner.
+        The claim does not back-fill existing students' analytics rooms; the
+        operator's grant skill does (grant-instructor-analytics-access)."""
         room = invitation["room_id"]
         if not room:
             # Every instructor invitation names its room when prepared; a row
@@ -288,9 +335,15 @@ class CourseProvisioner:
                         room_id=room,
                         new_membership="invite",
                     )
-                await self.api.update_room_membership(
-                    sender=user, target=user, room_id=room, new_membership="join"
-                )
+                # Named so a Protected course does not manage its instructor.
+                with module_write():
+                    await self.api.update_room_membership(
+                        sender=user,
+                        target=user,
+                        room_id=room,
+                        new_membership="join",
+                        content=named(VIA_INSTRUCTOR),
+                    )
                 state = await self.api.get_room_state(room)
             power = state.get(("m.room.power_levels", ""))
             # Event content arrives as Synapse's immutable mapping, which cannot be

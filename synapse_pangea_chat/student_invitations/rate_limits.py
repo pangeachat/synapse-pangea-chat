@@ -1,4 +1,5 @@
-"""Per-route request limits for the student invitation routes.
+"""Per-route request limits for the student invitation, Canvas and
+discussion room routes.
 
 Each route reads ``<route>_requests_per_burst`` and
 ``<route>_burst_duration_seconds`` from the module config. Authenticated
@@ -26,15 +27,37 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     "student_invitations_open": (10, 60),
     # T12, the activity read.
     "student_invitations_events": (60, 60),
+    # The managed-account activity read (#799).
+    "student_invitations_managed_events": (60, 60),
     # choreo reads it with the student's token on a full gate recompute.
     "student_invitations_mine_joined": (120, 60),
-    "student_invitations_hint": (10, 60),
+    # Per client IP, and a class signing up together shares its school's IP.
+    "student_invitations_hint": (120, 60),
+    # Protected courses (#799).
+    "course_management": (30, 60),
+    "course_management_members": (60, 60),
+    # The dashboard's count of students who left, read with the Roster and Settings.
+    "course_management_left_unseen": (60, 60),
+    "course_management_mine": (60, 60),
+    # Each call asks the CMS.
+    "course_management_verified": (20, 60),
+    "course_management_answer": (10, 60),
+    "course_management_manage_members": (10, 60),
+    "course_management_graduate": (30, 60),
+    "course_management_graduation_seen": (10, 60),
+    "course_management_move": (10, 60),
     # Canvas (CONTRACTS C5 L1-L2, C2 T10-T11). The link step may come without
     # a token (a bound ticket), so it counts per client IP.
     "lti_link": (30, 60),
     "lti_connect": (20, 60),
     "lti_course_status": (60, 60),
     "lti_import": (10, 60),
+    # Discussion rooms (discussion-room.instructions.md), per caller. A start
+    # page polls its preview every few seconds, so previews get their own,
+    # larger allowance and never use up joins.
+    "discussion_room_place": (10, 60),
+    "discussion_room_preview": (30, 60),
+    "discussion_room_seat": (20, 60),
 }
 
 

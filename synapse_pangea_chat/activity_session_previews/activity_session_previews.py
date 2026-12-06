@@ -32,7 +32,9 @@ class ActivitySessionPreviews(Resource):
     """GET /_synapse/client/pangea/v1/activity_session_previews
 
     Space-scoped session discovery: ?rooms is a comma-delimited list of course
-    space ids, ?activity an optional activity id filter. Responds with the same
+    space ids, ?activity an optional activity id filter, ?live=true for live
+    sessions only and ?active_since (ms, with live) for those whose seats
+    changed since then (adding followed_rooms). Responds with the same
     shape as room_preview, for only the activity-session child rooms of the
     spaces the caller is joined to. Shares room_preview's per-user rate
     limiter. See activity-session-previews.instructions.md.
@@ -93,21 +95,40 @@ class ActivitySessionPreviews(Resource):
             if activity_param:
                 activity_id = activity_param[0].decode("utf-8").strip() or None
 
-            rooms_data = await get_activity_session_previews(
+            # Live sessions only (?live=true), optionally only those whose
+            # seats changed since ?active_since (ms). A bad active_since is a
+            # caller error, answered 400 rather than read as "unset".
+            live_param = request.args.get(b"live")
+            live = bool(live_param) and live_param[0].decode("utf-8") == "true"
+            active_since = None
+            since_param = request.args.get(b"active_since")
+            if live and since_param:
+                try:
+                    active_since = int(since_param[0].decode("utf-8"))
+                except ValueError:
+                    respond_with_json(
+                        request,
+                        400,
+                        {
+                            "error": "active_since must be an integer (ms)",
+                            "errcode": "M_INVALID_PARAM",
+                        },
+                        send_cors=True,
+                    )
+                    return
+
+            body = await get_activity_session_previews(
                 space_ids,
                 activity_id,
                 requester_id,
                 self._api,
                 self._datastores.main,
                 self._config,
+                live=live,
+                active_since=active_since,
             )
 
-            respond_with_json(
-                request,
-                200,
-                {"rooms": rooms_data},
-                send_cors=True,
-            )
+            respond_with_json(request, 200, body, send_cors=True)
 
         # silent-ok: the caller's auth failure, answered 401 (logged at INFO)
         except (AuthError, InvalidClientTokenError, MissingClientTokenError) as e:

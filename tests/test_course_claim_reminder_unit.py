@@ -1,158 +1,15 @@
-"""The claim reminder endpoint: who may send one, which courses refuse, and
-that nothing it answers carries the code (create-course-space.instructions.md,
-"Claim reminders")."""
+"""The v2 claim reminder and the claim emails it sends: the module template,
+a caller-rendered email with the claim link as a slot, the v2 preparation without
+an email, and the share kit stored for the claim (create-course-space.instructions.md).
+"""
 
 from __future__ import annotations
 
 import unittest
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 from synapse_pangea_chat.config import PangeaChatConfig
-from synapse_pangea_chat.email_invite.course_claim_reminder import (
-    SendCourseClaimReminder,
-)
-from synapse_pangea_chat.email_invite.course_claims import ReminderTarget
-
-MODULE = "synapse_pangea_chat.email_invite.course_claim_reminder"
-ROOM = "!course:x"
-BODY = {
-    "room_id": ROOM,
-    "subject": "Your Spanish course is waiting",
-    "body": "Your course is ready.\n\nOpen it to become its teacher.",
-    "cta_label": "Open your course",
-}
-
-
-def _resource(
-    target: ReminderTarget | None, admin: bool = True
-) -> tuple[SendCourseClaimReminder, MagicMock, MagicMock]:
-    api: Any = MagicMock()
-    requester = MagicMock()
-    requester.user.to_string.return_value = "@bot:x"
-    api._hs.get_auth.return_value.get_user_by_req = AsyncMock(return_value=requester)
-    api._hs.get_clock.return_value.time_msec.return_value = 7
-    api.is_user_admin = AsyncMock(return_value=admin)
-    store = MagicMock()
-    store.reminder_target = AsyncMock(return_value=target)
-    store.add_code = AsyncMock()
-    store.remove_code = AsyncMock()
-    mailer = MagicMock()
-    mailer.send_course_reminder = AsyncMock()
-    return (
-        SendCourseClaimReminder(api, PangeaChatConfig(), store, mailer),
-        store,
-        mailer,
-    )
-
-
-class TestSendCourseClaimReminder(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self.respond = MagicMock()
-        self.capture = MagicMock()
-        patches = [
-            patch(f"{MODULE}.respond_with_json", self.respond),
-            patch(f"{MODULE}._capture_exception", self.capture),
-            patch(f"{MODULE}.new_unique_code", AsyncMock(return_value="n3wcod1")),
-        ]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
-
-    def _response(self) -> tuple[int, dict]:
-        self.respond.assert_called_once()
-        args = self.respond.call_args.args
-        return args[1], args[2]
-
-    async def _post(self, resource: SendCourseClaimReminder, body: Any = BODY) -> None:
-        with patch(f"{MODULE}.extract_body_json", AsyncMock(return_value=body)):
-            await resource._async_render_POST(MagicMock())
-
-    async def test_mints_a_code_and_sends_it_without_answering_it(self) -> None:
-        resource, store, mailer = _resource(ReminderTarget("t@school.example", False))
-
-        await self._post(resource)
-
-        status, body = self._response()
-        self.assertEqual((status, body), (200, {"sent": True}))
-        store.add_code.assert_awaited_once_with(ROOM, "n3wcod1", 7)
-        sent = mailer.send_course_reminder.await_args.kwargs
-        self.assertEqual(sent["email_address"], "t@school.example")
-        self.assertEqual(sent["claim_url"], "https://app.pangea.chat/n3wcod1")
-        self.assertEqual(sent["claim_code"], "n3wcod1")
-        self.assertEqual(sent["subject"], BODY["subject"])
-        self.assertEqual(sent["cta_label"], BODY["cta_label"])
-        self.assertNotIn("n3wcod1", str(body))
-
-    async def test_only_a_server_admin_may_send(self) -> None:
-        resource, store, mailer = _resource(
-            ReminderTarget("t@school.example", False), admin=False
-        )
-
-        await self._post(resource)
-
-        status, _ = self._response()
-        self.assertEqual(status, 403)
-        store.add_code.assert_not_called()
-        mailer.send_course_reminder.assert_not_called()
-
-    async def test_a_room_without_a_claim_record_is_refused(self) -> None:
-        resource, store, _ = _resource(None)
-
-        await self._post(resource)
-
-        status, body = self._response()
-        self.assertEqual(status, 404)
-        self.assertEqual(body["errcode"], "ORG.PANGEA.NO_CLAIM_RECORD")
-        store.add_code.assert_not_called()
-
-    async def test_a_claimed_course_is_refused(self) -> None:
-        resource, store, _ = _resource(ReminderTarget(None, True))
-
-        await self._post(resource)
-
-        status, body = self._response()
-        self.assertEqual(status, 409)
-        self.assertEqual(body["errcode"], "ORG.PANGEA.COURSE_CLAIMED")
-        store.add_code.assert_not_called()
-
-    async def test_a_course_without_an_address_is_refused(self) -> None:
-        resource, store, _ = _resource(ReminderTarget(None, False))
-
-        await self._post(resource)
-
-        status, body = self._response()
-        self.assertEqual(status, 422)
-        self.assertEqual(body["errcode"], "ORG.PANGEA.NO_REQUESTING_ADDRESS")
-        store.add_code.assert_not_called()
-
-    async def test_missing_message_parts_are_refused(self) -> None:
-        for missing in ("subject", "body", "cta_label"):
-            with self.subTest(missing=missing):
-                self.respond.reset_mock()
-                resource, store, _ = _resource(
-                    ReminderTarget("t@school.example", False)
-                )
-                body = {k: v for k, v in BODY.items() if k != missing}
-
-                await self._post(resource, body)
-
-                status, _ = self._response()
-                self.assertEqual(status, 400)
-                store.add_code.assert_not_called()
-
-    async def test_a_failed_send_withdraws_the_code(self) -> None:
-        resource, store, mailer = _resource(ReminderTarget("t@school.example", False))
-        mailer.send_course_reminder.side_effect = RuntimeError("smtp down")
-
-        await self._post(resource)
-
-        status, body = self._response()
-        self.assertEqual(
-            (status, body), (502, {"sent": False, "reason": "send_failed"})
-        )
-        store.remove_code.assert_awaited_once_with("n3wcod1")
-        self.capture.assert_called_once()
 
 
 class TestReminderTemplate(unittest.TestCase):
@@ -185,10 +42,6 @@ class TestReminderTemplate(unittest.TestCase):
         self.assertIn("Open your course", html)
         self.assertIn("https://app.pangea.chat/n3wcod1", text)
         self.assertIn("Second.", text)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestCallerRenderedReminder(unittest.TestCase):
@@ -266,6 +119,8 @@ class TestV2RemindCallerRendered(unittest.IsolatedAsyncioTestCase):
         invitations.status = AsyncMock(
             return_value={"invitation_id": "inv-1", "status": "prepared"}
         )
+        invitations.delivery_address = AsyncMock(return_value="t@x.org")
+        invitations.set_delivery_address = AsyncMock(return_value=True)
         resource = CourseInvitationAPI(
             api, PangeaChatConfig(), MagicMock(), invitations, MagicMock(), "reminder"
         )
@@ -333,6 +188,77 @@ class TestV2RemindCallerRendered(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("html", r.send.await_args.kwargs["rendered"])
 
+    def _body(self, **extra: Any) -> dict:
+        return {
+            "invitation_id": "inv-1",
+            "subject": "s",
+            "body": "b",
+            "cta_label": "Accept",
+            "html": '<a href="{{cta_url}}">Accept</a>',
+            "text": "Accept: {{cta_url}}",
+            **extra,
+        }
+
+    async def test_send_to_becomes_the_delivery_address(self) -> None:
+        """A corrected address (#936): this reminder goes there, and so does every
+        later send; the requesting address is left alone."""
+        r = self._resource()
+        await r.remind(self._body(send_to="New@X.org"))
+        r.invitations.set_delivery_address.assert_awaited_once_with(
+            "inv-1", "new@x.org"
+        )
+        self.assertEqual(r.send.await_args.args[2], "new@x.org")
+        r.send.reset_mock()
+        await r.remind(self._body())
+        self.assertEqual(r.send.await_args.args[2], "t@x.org")
+
+    async def test_a_bad_send_to_is_refused_before_anything_is_written(self) -> None:
+        from synapse.api.errors import SynapseError
+
+        r = self._resource()
+        for bad in ("nobody", 7, "a@" + "x" * 400):
+            with self.subTest(bad=bad), self.assertRaises(SynapseError) as caught:
+                await r.remind(self._body(send_to=bad))
+            self.assertEqual(caught.exception.code, 400)
+        r.invitations.set_delivery_address.assert_not_awaited()
+        r.send.assert_not_awaited()
+
+    async def test_an_unsubscribe_link_must_be_shown_in_both_parts(self) -> None:
+        from synapse.api.errors import SynapseError
+
+        link = "https://api.pangea.chat/cms/u/abc?x=1&y=2"
+        r = self._resource()
+        await r.remind(
+            self._body(
+                html=f'<a href="{{{{cta_url}}}}">A</a><a href="{link.replace("&", "&amp;")}">U</a>',
+                text=f"A: {{{{cta_url}}}} U: {link}",
+                unsubscribe_url=link,
+            )
+        )
+        self.assertEqual(r.send.await_args.kwargs["rendered"]["unsubscribe_url"], link)
+        for extra in (
+            {"unsubscribe_url": link},  # not shown in either part
+            {
+                "unsubscribe_url": "http://api.pangea.chat/u",
+                "text": "http://api.pangea.chat/u {{cta_url}}",
+            },
+        ):
+            with self.subTest(extra=extra), self.assertRaises(SynapseError) as caught:
+                await r.remind(self._body(**extra))
+            self.assertEqual(caught.exception.code, 400)
+
+    async def test_a_claimed_email_from_an_older_caller_is_ignored(self) -> None:
+        """The email at the claim is read from the CMS then; what a caller sends
+        for it is neither checked nor kept, so an older caller still reminds."""
+        r = self._resource()
+        for claimed in (
+            {"subject": "s", "html": "{{class_url}}", "text": "{{class_url}}"},
+            "not an object",
+        ):
+            await r.remind(self._body(claimed_email=claimed))
+        self.assertEqual(r.send.await_count, 2)
+        r.invitations.store_claimed_email.assert_not_called()
+
 
 class TestV2PrepareWithoutEmail(unittest.IsolatedAsyncioTestCase):
     def _resource(self):
@@ -374,61 +300,5 @@ class TestV2PrepareWithoutEmail(unittest.IsolatedAsyncioTestCase):
             await r.prepare("@op:x", {**body, "send_email": "no"})
 
 
-class TestClaimedEmailSlots(unittest.TestCase):
-    def test_the_claimed_email_carries_the_class_link_and_nothing_else_to_fill(
-        self,
-    ) -> None:
-        from synapse_pangea_chat.email_invite.course_claim_emails import (
-            fill_class_slots,
-            validate_claimed,
-        )
-
-        def problem(html: str, text: str) -> str:
-            return validate_claimed(html, text) or ""
-
-        self.assertIsNone(
-            validate_claimed('<a href="{{class_url}}">Join</a>', "Join: {{class_url}}")
-        )
-        self.assertIn("{{class_url}}", problem("<p>no link</p>", "{{class_url}}"))
-        self.assertIn(
-            "{{cta_url}}",
-            problem("{{class_url}} {{cta_url}}", "{{class_url}}"),
-        )
-        self.assertIn(
-            "{{unsubscribe_url}}",
-            problem("{{class_url}}", "{{class_url}} {{unsubscribe_url}}"),
-        )
-        html, text = fill_class_slots(
-            '<a href="{{class_url}}">{{class_code}}</a>{{receiving_reason}}',
-            "{{class_url}} {{postal_address}}",
-            class_url="https://app.example/a&b",
-            class_code="c1",
-            receiving_reason="<r>",
-            postal_address="1 St",
-        )
-        self.assertEqual(html, '<a href="https://app.example/a&amp;b">c1</a>&lt;r&gt;')
-        self.assertEqual(text, "https://app.example/a&b 1 St")
-        # The QR code is an image source in the HTML; plain text cannot show it.
-        self.assertIsNone(
-            validate_claimed(
-                '<a href="{{class_url}}">Join</a><img src="{{class_qr}}">',
-                "Join: {{class_url}}",
-            )
-        )
-        self.assertIn(
-            "{{class_qr}}",
-            problem("{{class_url}}", "{{class_url}} {{class_qr}}"),
-        )
-        html, text = fill_class_slots(
-            '<img src="{{class_qr}}"><a href="{{class_url}}">x</a>',
-            "{{class_url}}",
-            class_url="https://app.example/c1",
-            class_code="c1",
-            receiving_reason="",
-            postal_address="",
-            class_qr_src="cid:class-qr.1@host",
-        )
-        self.assertEqual(
-            html,
-            '<img src="cid:class-qr.1@host"><a href="https://app.example/c1">x</a>',
-        )
+if __name__ == "__main__":
+    unittest.main()

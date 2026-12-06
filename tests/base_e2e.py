@@ -290,7 +290,7 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
         # A shared homeserver that died during this test is this test's
         # failure, not the next one's: report it here, with the server's last
         # words, and let the next test boot a fresh one.
-        shared = type(self).__dict__.get("_shared_homeserver")
+        shared: Optional[Homeserver] = type(self).__dict__.get("_shared_homeserver")
         if shared is not None and shared is self._attached and not shared.running():
             type(self)._shared_homeserver = None
             shared.stop()
@@ -516,6 +516,9 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
                 ),
                 "cms_base_url": "http://127.0.0.1:9",
                 "cms_service_api_key": "test-cms-api-key",
+                # No app is waiting on a test's claim; a test of the hold
+                # sets its own.
+                "course_claim_response_hold_seconds": 0,
             }
             if module_config:
                 effective_module_config.update(module_config)

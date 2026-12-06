@@ -17,16 +17,16 @@ import requests
 from .base_e2e import BaseSynapseE2ETest
 
 _COURSE_PLAN = "pangea.course_plan"
-_COURSE_COPY = "pangea.course_missions"
-_NEW_COPY_MISSIONS = [
+_CAN_DO_LIST_EVENT = "pangea.course_missions"
+_NEW_LIST_ENTRIES = [
     {"lo_id": "lo-b", "activity_ids": ["act-b"]},
     {"lo_id": "lo-a", "activity_ids": ["act-a"]},
 ]
 
 
 class _QuestCmsHandler(BaseHTTPRequestHandler):
-    """Answers the two reads the new quest's course copy is built from; any
-    other quest is unknown, so its copy cannot be built. While ``down`` is
+    """Answers the two reads the new quest's Can-Do list is built from; any
+    other quest is unknown, so its list cannot be built. While ``down`` is
     set, every read fails, as an unavailable CMS would."""
 
     down = False
@@ -117,7 +117,7 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         plan: Dict[str, Any],
         name: str = "Old course",
         topic: str = "Old text",
-        copy: Optional[Dict[str, Any]] = None,
+        can_do_list: Optional[Dict[str, Any]] = None,
     ) -> str:
         resp = requests.post(
             f"{self.server_url}/_matrix/client/v3/createRoom",
@@ -131,8 +131,14 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
                     {"type": _COURSE_PLAN, "state_key": "", "content": plan}
                 ]
                 + (
-                    [{"type": _COURSE_COPY, "state_key": "", "content": copy}]
-                    if copy is not None
+                    [
+                        {
+                            "type": _CAN_DO_LIST_EVENT,
+                            "state_key": "",
+                            "content": can_do_list,
+                        }
+                    ]
+                    if can_do_list is not None
                     else []
                 ),
             },
@@ -150,6 +156,106 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         return {(e["type"], e["state_key"]): e for e in resp.json()["state"]}
 
     # ── tests ────────────────────────────────────────────────────────
+
+    async def test_following_a_trimmed_quest_keeps_credit_and_can_be_undone(
+        self,
+    ) -> None:
+        port = self._cms.server_address[1]
+        await self.homeserver(
+            module_config={"cms_base_url": f"http://127.0.0.1:{port}"}
+        )
+        (_, admin_token) = await self.new_user("op", admin=True)
+        (_, teacher_token) = await self.new_user("teacher")
+        old_list = {
+            "version": 1,
+            "revision": 1,
+            "missions": [
+                {"lo_id": "lo-a", "activity_ids": ["old-1", "act-a"], "note": "N"},
+                {"lo_id": "lo-b", "activity_ids": ["old-2"]},
+            ],
+        }
+        space = self._create_course_space(
+            teacher_token,
+            {"uuid": "quest-new", "l2": "es"},
+            name="Course",
+            topic="Text",
+            can_do_list=old_list,
+        )
+        old_event = self._admin_state(admin_token, space)[(_CAN_DO_LIST_EVENT, "")]
+        follow = {
+            "room_id": space,
+            "quest_id": "quest-new",
+            "expected_quest_id": "quest-new",
+            "title": "Course",
+            "description": "Text",
+            "replace_copy_event_id": old_event["event_id"],
+            "keep_progress": True,
+        }
+
+        resp = self._call(follow, admin_token)
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        report = resp.json()["can_do_list"]
+        self.assertTrue(report["nothing_lost"], report)
+        # The fake library lists act-a and act-b only: today lo-a shows act-a
+        # and lo-b shows nothing; after, each shows its quest's activity.
+        self.assertEqual(
+            report["totals"],
+            {
+                "entries": 2,
+                "shown_before": 1,
+                "shown_after": 2,
+                "moved_to_removed": 2,
+                "empty_before": 1,
+                "empty_after": 0,
+            },
+        )
+        self.assertEqual(resp.json()["changes"], [_CAN_DO_LIST_EVENT])
+        merged_event = self._admin_state(admin_token, space)[(_CAN_DO_LIST_EVENT, "")]
+        self.assertEqual(
+            merged_event["content"],
+            {
+                "version": 1,
+                "revision": 2,
+                "missions": [
+                    {
+                        "lo_id": "lo-a",
+                        "activity_ids": ["act-a"],
+                        "removed_activity_ids": ["old-1"],
+                        "note": "N",
+                    },
+                    {
+                        "lo_id": "lo-b",
+                        "activity_ids": ["act-b"],
+                        "removed_activity_ids": ["old-2"],
+                    },
+                ],
+            },
+        )
+
+        # The merged list carries removals, a field Content Studio writes: a
+        # second plain replacement of it needs the room named.
+        again = {**follow, "replace_copy_event_id": merged_event["event_id"]}
+        resp = self._call(again, admin_token)
+        self.assertEqual(resp.status_code, 409, resp.text)
+        self.assertEqual(resp.json()["code"], "teacher_list")
+
+        # Undo: the earlier list comes back as it was, one revision up.
+        undo = {
+            **follow,
+            "replace_copy_event_id": merged_event["event_id"],
+            "restore_copy_event_id": old_event["event_id"],
+        }
+        del undo["keep_progress"]
+        resp = self._call(undo, admin_token)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        restored = self._admin_state(admin_token, space)[(_CAN_DO_LIST_EVENT, "")]
+        self.assertEqual(restored["content"], {**old_list, "revision": 3})
+
+        # Undoing again names a list the course no longer holds: refused.
+        resp = self._call(undo, admin_token)
+        self.assertEqual(resp.status_code, 409, resp.text)
+        self.assertEqual(resp.json()["current_copy_event_id"], restored["event_id"])
 
     async def test_operator_switches_a_course_plan_as_the_teacher(self) -> None:
         port = self._cms.server_address[1]
@@ -188,13 +294,15 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         self.assertEqual(resp.json()["current_quest_id"], "quest-old")
 
         # A dry run names the sender, reports the current name and topic and
-        # the copy it would write, and writes nothing.
-        all_four = [_COURSE_COPY, _COURSE_PLAN, "m.room.name", "m.room.topic"]
-        first_copy = {
+        # the Can-Do list it would write, and writes nothing.
+        all_four = [_CAN_DO_LIST_EVENT, _COURSE_PLAN, "m.room.name", "m.room.topic"]
+        first_list: Dict[str, Any] = {
             "built": True,
             "previous_revision": None,
             "revision": 1,
             "missions": 2,
+            # The new quest selects nothing: each entry pins its ranked ten.
+            "problems": {"selection_unset": 2},
         }
         resp = self._call({**switch, "dry_run": True}, admin_token)
         self.assertEqual(resp.status_code, 200, resp.text)
@@ -202,19 +310,20 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         self.assertEqual(resp.json()["previous_name"], "Old course")
         self.assertEqual(resp.json()["previous_topic"], "Old text")
         self.assertEqual(resp.json()["changes"], all_four)
-        self.assertEqual(resp.json()["course_copy"], first_copy)
+        self.assertEqual(resp.json()["can_do_list"], first_list)
         self.assertFalse(resp.json()["changed"])
         state = self._admin_state(admin_token, space)
         self.assertEqual(state[(_COURSE_PLAN, "")]["content"]["uuid"], "quest-old")
         self.assertEqual(state[("m.room.name", "")]["content"]["name"], "Old course")
-        self.assertNotIn((_COURSE_COPY, ""), state)
+        self.assertNotIn((_CAN_DO_LIST_EVENT, ""), state)
 
         # The real write: new quest, same language, the quest's title and
         # description, all sent as the teacher.
         resp = self._call(switch, admin_token)
         self.assertEqual(resp.status_code, 200, resp.text)
+        written_list_event_id = resp.json().pop("can_do_list_event_id")
         self.assertEqual(
-            resp.json(),
+            {k: v for k, v in resp.json().items() if k != "can_do_list_event_id"},
             {
                 "room_id": space,
                 "previous_quest_id": "quest-old",
@@ -222,19 +331,21 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
                 "previous_name": "Old course",
                 "previous_topic": "Old text",
                 "changes": all_four,
-                "course_copy": first_copy,
+                "can_do_list": first_list,
                 "sender": teacher_id,
                 "changed": True,
                 "dry_run": False,
             },
         )
         after = self._admin_state(admin_token, space)
-        copy = after[(_COURSE_COPY, "")]
+        can_do_list_event = after[(_CAN_DO_LIST_EVENT, "")]
+        # The answer names the list event it wrote, for an undo line.
+        self.assertEqual(written_list_event_id, can_do_list_event["event_id"])
         self.assertEqual(
-            copy["content"],
-            {"version": 1, "revision": 1, "missions": _NEW_COPY_MISSIONS},
+            can_do_list_event["content"],
+            {"version": 1, "revision": 1, "missions": _NEW_LIST_ENTRIES},
         )
-        self.assertEqual(copy["sender"], teacher_id)
+        self.assertEqual(can_do_list_event["sender"], teacher_id)
         plan = after[(_COURSE_PLAN, "")]
         self.assertEqual(plan["content"], {"uuid": "quest-new", "l2": "es"})
         self.assertEqual(plan["sender"], teacher_id)
@@ -259,13 +370,13 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         self.assertEqual(resp.json()["changes"], [])
 
         # The legacy plan-id spelling is read, then normalised to uuid. Passing
-        # the teacher's own name back as the title keeps it. The course's own
-        # copy is replaced at one revision above the old one.
+        # the teacher's own name back as the title keeps it. The course space's
+        # Can-Do list is replaced at one revision above the old one.
         legacy = self._create_course_space(
             teacher_token,
             {"course_plan_id": "legacy-old", "l2": "fr"},
             name="Period 3",
-            copy={"version": 1, "revision": 3, "missions": []},
+            can_do_list={"version": 1, "revision": 3, "missions": []},
         )
         resp = self._call(
             {
@@ -278,12 +389,12 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         )
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(
-            resp.json()["changes"], [_COURSE_COPY, _COURSE_PLAN, "m.room.topic"]
+            resp.json()["changes"], [_CAN_DO_LIST_EVENT, _COURSE_PLAN, "m.room.topic"]
         )
         legacy_state = self._admin_state(admin_token, legacy)
         self.assertEqual(
-            legacy_state[(_COURSE_COPY, "")]["content"],
-            {"version": 1, "revision": 4, "missions": _NEW_COPY_MISSIONS},
+            legacy_state[(_CAN_DO_LIST_EVENT, "")]["content"],
+            {"version": 1, "revision": 4, "missions": _NEW_LIST_ENTRIES},
         )
         self.assertEqual(
             legacy_state[(_COURSE_PLAN, "")]["content"],
@@ -293,38 +404,36 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
             legacy_state[("m.room.name", "")]["content"]["name"], "Period 3"
         )
 
-        # With the CMS down, the switch still lands and the copy is written
-        # empty, so readers fall back to the shared quest. Sending the request
-        # again with the new quest as the expected one rebuilds the copy.
+        # With the CMS down, the switch is refused with the reason and nothing
+        # is written: an empty Can-Do list would put the shared quest in place
+        # of the course's own. Sending it again once the CMS answers moves it.
         unbuilt = self._create_course_space(
             teacher_token,
             {"uuid": "quest-old", "l2": "es"},
-            copy={"version": 1, "revision": 2, "missions": []},
+            can_do_list={"version": 1, "revision": 2, "missions": []},
         )
         _QuestCmsHandler.down = True
         try:
             resp = self._call({**switch, "room_id": unbuilt}, admin_token)
         finally:
             _QuestCmsHandler.down = False
-        self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual(
-            resp.json()["course_copy"],
-            {"built": False, "previous_revision": 2, "revision": None, "missions": 0},
-        )
+        self.assertEqual(resp.status_code, 502, resp.text)
+        self.assertEqual(resp.json()["code"], "cms_unavailable")
         unbuilt_state = self._admin_state(admin_token, unbuilt)
-        self.assertEqual(unbuilt_state[(_COURSE_COPY, "")]["content"], {})
         self.assertEqual(
-            unbuilt_state[(_COURSE_PLAN, "")]["content"]["uuid"], "quest-new"
+            unbuilt_state[(_CAN_DO_LIST_EVENT, "")]["content"],
+            {"version": 1, "revision": 2, "missions": []},
         )
-        resp = self._call(
-            {**switch, "room_id": unbuilt, "expected_quest_id": "quest-new"},
-            admin_token,
+        self.assertEqual(
+            unbuilt_state[(_COURSE_PLAN, "")]["content"]["uuid"], "quest-old"
         )
+        resp = self._call({**switch, "room_id": unbuilt}, admin_token)
         self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual(resp.json()["changes"], [_COURSE_COPY])
         self.assertEqual(
-            self._admin_state(admin_token, unbuilt)[(_COURSE_COPY, "")]["content"],
-            {"version": 1, "revision": 1, "missions": _NEW_COPY_MISSIONS},
+            self._admin_state(admin_token, unbuilt)[(_CAN_DO_LIST_EVENT, "")][
+                "content"
+            ],
+            {"version": 1, "revision": 3, "missions": _NEW_LIST_ENTRIES},
         )
 
         # With only a student left, nobody can send the event: refused,
@@ -357,7 +466,7 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         self.assertEqual(
             orphan_after[("m.room.name", "")]["content"]["name"], "Old course"
         )
-        self.assertNotIn((_COURSE_COPY, ""), orphan_after)
+        self.assertNotIn((_CAN_DO_LIST_EVENT, ""), orphan_after)
         self.assertEqual(
             orphan_after[("m.room.power_levels", "")]["content"],
             orphan_before[("m.room.power_levels", "")]["content"],

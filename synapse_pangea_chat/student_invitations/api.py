@@ -9,9 +9,9 @@ public and limited per client IP.
 
 Order of checks, as ``course_member_emails``: token (401), rate limit (429),
 input (400), course admin (403), then the route. Emails travel only in POST
-bodies and in responses to course admins; unauthenticated answers carry the
-masked hint only. Nothing here logs an address, or a request body, or an
-exception's message.
+bodies, in responses to course admins, and in ``hint``'s answer to whoever
+holds a live invitation's id. Nothing here logs an address, or a request body,
+or an exception's message.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from typing import (
     Callable,
     Dict,
     List,
+    NamedTuple,
     Optional,
     Protocol,
     Tuple,
@@ -49,9 +50,11 @@ from twisted.mail.smtp import SMTPClientError, SMTPConnectError, SMTPDeliveryErr
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
+from synapse_pangea_chat.protected_refusal import refusal_body
 from synapse_pangea_chat.student_invitations.accounts import Accounts, email_key
 from synapse_pangea_chat.student_invitations.approvals import Approvals
 from synapse_pangea_chat.student_invitations.claim import (
+    NEEDS_CONSENT,
     ClaimJoinFailed,
     StudentClaims,
     now_ms,
@@ -62,7 +65,7 @@ from synapse_pangea_chat.student_invitations.hint_lookup import (
     mask_email,
     plausible_id,
 )
-from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.report import log_id, report_failure
 from synapse_pangea_chat.student_invitations.store import (
     ALREADY_CLAIMED_IN_COURSE,
     CLAIMED,
@@ -231,6 +234,41 @@ def _view_fields(
     }
 
 
+class _PageQuery(NamedTuple):
+    from_ms: Optional[int]
+    to_ms: Optional[int]
+    before: Optional[Tuple[int, str]]
+
+
+def _page_query(query: Any) -> Tuple[Optional[_PageQuery], Result]:
+    """A ledger read's ``from``, ``to`` and ``cursor``, or the 400 to send."""
+    bounds: Dict[str, Optional[int]] = {}
+    for name in ("from", "to"):
+        raw = query.get(name)
+        if raw is None:
+            bounds[name] = None
+        elif isinstance(raw, str) and raw.isdigit() and len(raw) <= 15:
+            bounds[name] = int(raw)
+        else:
+            return None, _bad(f"'{name}' must be milliseconds since the epoch")
+    cursor = query.get("cursor")
+    before = None
+    if cursor is not None:
+        before = _parse_cursor(cursor)
+        if before is None:
+            return None, _bad("'cursor' is not valid")
+    return _PageQuery(bounds["from"], bounds["to"], before), (200, {})
+
+
+def _page_body(
+    events: List[Dict[str, Any]], after: Optional[Tuple[int, str]]
+) -> Dict[str, Any]:
+    return {
+        "events": events,
+        "next_cursor": f"{after[0]}.{after[1]}" if after is not None else None,
+    }
+
+
 def _parse_cursor(value: Any) -> Optional[Tuple[int, str]]:
     """A T12 cursor, ``<ts_ms>.<event_id>``, or None if malformed."""
     if not isinstance(value, str) or len(value) > 64:
@@ -381,7 +419,7 @@ class StudentInvitationHandlers:
                 )
                 logger.warning(
                     "student invitation %s not sent: %s (%s)",
-                    ident,
+                    log_id(ident),
                     reason,
                     type(error).__name__,
                 )
@@ -465,7 +503,7 @@ class StudentInvitationHandlers:
         row = await self._store.revoke(room_id, ident, caller, now_ms())
         if row is None:
             return 404, NOT_FOUND
-        logger.info("student invitation %s revoked", ident)
+        logger.info("student invitation %s revoked", log_id(ident))
         return 200, {"invitation": await self._view(room_id, row)}
 
     async def pending_approvals(self, caller: str, query: Any) -> Result:
@@ -492,11 +530,11 @@ class StudentInvitationHandlers:
                 return 404, NOT_FOUND
             if status == "not_live":
                 return _conflict(*_NOT_LIVE)
-            logger.info("student invitation %s: approval denied", ident)
+            logger.info("student invitation %s: approval denied", log_id(ident))
             return 200, {"invitation": await self._view(room_id, denied)}
         outcome, claimed = await self._approvals.grant(ident, user_id, caller)
         if outcome == CLAIMED and claimed is not None:
-            logger.info("student invitation %s: approval granted", ident)
+            logger.info("student invitation %s: approval granted", log_id(ident))
             return 200, {"invitation": await self._view(room_id, claimed)}
         if outcome == ALREADY_CLAIMED_IN_COURSE:
             return _conflict(*_ALREADY)
@@ -545,7 +583,9 @@ class StudentInvitationHandlers:
             self._new_id,
             member_user_id=user_id,
         )
-        logger.info("student invitation %s created for a course member", row["id"])
+        logger.info(
+            "student invitation %s created for a course member", log_id(row["id"])
+        )
         return 200, {"invitation_id": row["id"], "state": row["state"]}
 
     async def live(self, caller: str, query: Any) -> Result:
@@ -595,13 +635,30 @@ class StudentInvitationHandlers:
             "next_cursor": f"{after[0]}.{after[1]}" if after is not None else None,
         }
 
+    async def managed_events(self, caller: str, query: Any) -> Result:
+        """This course's managed-account activity (#799), newest first, one
+        page at a time, read as T12 is."""
+        room_id, refusal = await self._admin_room(caller, query)
+        if room_id is None:
+            return refusal
+        page, bad = _page_query(query)
+        if page is None:
+            return bad
+        events, after = await self._store.managed_events(
+            room_id, from_ms=page.from_ms, to_ms=page.to_ms, before=page.before
+        )
+        return 200, _page_body(events, after)
+
     # --- student routes ---
 
-    async def open(self, caller: str, invitation_id: str) -> Result:
+    async def open(
+        self, caller: str, invitation_id: str, consent: bool = False
+    ) -> Result:
         """S1, a signed-in student opening their invitation link: claimed at
         once if the account has the invited address verified; otherwise a
-        request for the teacher, answered ``pending`` (or ``denied``).
-        Idempotent."""
+        request for the teacher, answered ``pending`` (or ``denied``). An
+        account older than an invitation to a Protected course is answered
+        ``needs_consent`` until it opens with ``consent`` (#799). Idempotent."""
         ident = _string(invitation_id)
         row = await self._store.get(ident) if ident is not None else None
         if row is None or not (
@@ -613,11 +670,13 @@ class StudentInvitationHandlers:
         answer = {"invitation_id": row["id"], "room_id": room_id}
         if row["state"] == STATE_JOINED:
             return 200, {"result": "claimed", **answer}
+        if not consent and await self._claims.needs_consent(row, caller):
+            return 200, {"result": NEEDS_CONSENT, **answer}
         if row["email_key"] not in await self._accounts.verified_email_keys(caller):
             # Another address records a request for the teacher: a request
             # never stands in for a claim.
             status, request = await self._store.record_request(
-                row["id"], caller, now_ms()
+                row["id"], caller, now_ms(), consent=consent
             )
             if status == "already_in_course":
                 # Identity is the account and its verified address, never the
@@ -627,9 +686,9 @@ class StudentInvitationHandlers:
                 return 404, NOT_FOUND
             if request["decision"] == DECISION_DENIED:
                 return 200, {"result": "denied", **answer}
-            logger.info("student invitation %s requested", row["id"])
+            logger.info("student invitation %s requested", log_id(row["id"]))
             return 200, {"result": "pending", **answer}
-        outcome, _ = await self._claims.claim(row["id"], caller)
+        outcome, _ = await self._claims.claim(row["id"], caller, consent=consent)
         if outcome == CLAIMED:
             return 200, {"result": "claimed", **answer}
         if outcome == ALREADY_CLAIMED_IN_COURSE:
@@ -662,6 +721,7 @@ class StudentInvitationHandlers:
             return 404, NOT_FOUND
         return 200, {
             "course_name": await self._rooms.course_name(row["course_room_id"]),
+            "invited_email": row["email_key"],
             "masked_email_hint": mask_email(row["email_key"]),
         }
 
@@ -677,6 +737,10 @@ async def guarded(name: str, call: Callable[[], Awaitable[Result]]) -> Result:
         return await call()
     except Exception as error:
         if isinstance(error, ClaimJoinFailed):
+            if error.control is not None:
+                # silent-ok: a Protected course refused the join, answered 403 naming the control
+                logger.info("%s: refused by the control %s", name, error.control)
+                return 403, refusal_body(error.control, error.by)
             logger.warning("%s: the account could not join the course", name)
         report_failure(name, error)
         return 500, INTERNAL
@@ -801,9 +865,10 @@ class InvitationOpenRoute(StudentInvitationRoute):
         caller = await self._caller(request)
         if not isinstance(caller, str):
             return caller
-        if read_json(request) != {}:
-            return _bad("The request body must be an empty JSON object")
-        return await self._handler(caller, ident)
+        body = read_json(request)
+        if body not in ({}, {"consent": True}):
+            return _bad('The request body must be {} or {"consent": true}')
+        return await self._handler(caller, ident, consent=bool(body))
 
 
 class StudentInvitationsRoot(Resource):

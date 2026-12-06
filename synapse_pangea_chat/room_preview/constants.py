@@ -21,8 +21,17 @@ DEFAULT_INVITE_POWER_LEVEL = 0  # existing power level value
 USERS_DEFAULT_POWER_LEVEL_KEY = "users_default"  # existing power level key
 DEFAULT_USERS_DEFAULT_POWER_LEVEL = 0  # existing power level value
 USERS_POWER_LEVEL_KEY = "users"  # existing power level key
+# The app reads a course's Can-Do list only from a sender at this level now.
+COURSE_ADMIN_POWER_LEVEL = 100
 
 # DEFAULT STATE EVENT TO RETURN
 PANGEA_COURSE_PLAN_STATE_EVENT_TYPE = "pangea.course_plan"
 PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE = "pangea.activity_plan"
 PANGEA_ACTIVITY_ROLE_STATE_EVENT_TYPE = "pangea.activity_roles"
+# Projected to its Protected flag, so the app can warn before a knock (#799).
+PANGEA_COURSE_MANAGEMENT_STATE_EVENT_TYPE = "pangea.course_management"
+# The course's own Can-Do list and its activity pins, each projected
+# (course_list.py), so a learner who has not joined sees the course's list
+# (pangeachat/client#9848).
+PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE = "pangea.course_missions"
+PANGEA_TEACHER_MODE_STATE_EVENT_TYPE = "pangea.teacher_mode"

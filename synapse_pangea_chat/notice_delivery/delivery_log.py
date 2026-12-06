@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import json
-from io import BytesIO
 from typing import Any, Dict, Optional
 from urllib.parse import quote, urlencode
 
-from synapse.http.client import read_body_with_max_size
-from synapse.logging.context import make_deferred_yieldable
 from synapse.module_api import ModuleApi
-from twisted.web.http_headers import Headers
 
+from synapse_pangea_chat.cms_http import cms_request, service_headers
 from synapse_pangea_chat.config import PangeaChatConfig
 from synapse_pangea_chat.notice_delivery.request import DecisionContext, NoticeRequest
 
@@ -24,19 +21,29 @@ class DeliveryConflict(DeliveryLogError):
     """A run/person is already reserved or belongs to another notice."""
 
 
+def _cms_error(payload: Any) -> str:
+    """The CMS's own words for a refusal, so the log names the cause. Only its
+    error messages are read, never the request; one that holds an "@" is
+    withheld, since it could be quoting an address back."""
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    messages = [
+        str(error["message"])[:200]
+        for error in (errors if isinstance(errors, list) else [])[:3]
+        if isinstance(error, dict) and error.get("message")
+    ]
+    if not messages:
+        return "no error message"
+    return "; ".join(
+        "[withheld: holds an @]" if "@" in message else message for message in messages
+    )
+
+
 class DeliveryLog:
     def __init__(self, api: ModuleApi, config: PangeaChatConfig):
         self._http = api.http_client
         self._reactor = api._hs.get_reactor()
         self._url = config.cms_base_url.rstrip("/") + "/api/notification-log"
-        self._headers = Headers(
-            {
-                "Authorization": [
-                    f"service-users API-Key {config.cms_service_api_key}"
-                ],
-                "Content-Type": ["application/json"],
-            }
-        )
+        self._headers = service_headers(config.cms_service_api_key, json_body=True)
 
     async def _request(
         self,
@@ -48,26 +55,21 @@ class DeliveryLog:
     ):
         if collection not in {"notification-log", "activities-v2"}:
             raise ValueError("Unsupported notice CMS collection")
-        response = await self._http.request(
+        code, raw = await cms_request(
+            self._http,
             method,
             self._url.removesuffix("notification-log") + collection + suffix,
-            data=json.dumps(body).encode() if body is not None else None,
-            headers=self._headers,
+            self._headers,
+            max_bytes=256_000,
+            body=body,
+            timeout_seconds=20,
+            reactor=self._reactor,
         )
-        buffer = BytesIO()
-        await make_deferred_yieldable(
-            read_body_with_max_size(response, buffer, 256_000).addTimeout(
-                20, self._reactor
-            )
-        )
-        raw = buffer.getvalue()
         try:
             payload = json.loads(raw)
         except (ValueError, UnicodeDecodeError) as error:
-            raise DeliveryLogError(
-                f"CMS returned non-JSON ({response.code})"
-            ) from error
-        return response.code, payload
+            raise DeliveryLogError(f"CMS returned non-JSON ({code})") from error
+        return code, payload
 
     @staticmethod
     def _context(req: NoticeRequest) -> DecisionContext:
@@ -150,10 +152,11 @@ class DeliveryLog:
         self, record_id: str, req: NoticeRequest, result: Dict[str, Any]
     ) -> None:
         # Device tokens, bodies and addresses must never enter Notification_Log.
+        # The recipient's id stays out too: the row's subject holds it, and the
+        # CMS refuses a delivery record holding any "@" (#414).
         safe = {
             key: result[key]
             for key in (
-                "user_id",
                 "category",
                 "channel",
                 "reason",
@@ -175,8 +178,10 @@ class DeliveryLog:
             no_send_reason=None if sent else result["reason"],
             delivery={"status": result.get("log_status", "complete"), "response": safe},
         )
-        status, _ = await self._request(
+        status, payload = await self._request(
             "PATCH", "/" + quote(record_id, safe=""), {"decision": decision}
         )
         if not 200 <= status < 300:
-            raise DeliveryLogError(f"CMS delivery update failed ({status})")
+            raise DeliveryLogError(
+                f"CMS delivery update failed ({status}): {_cms_error(payload)}"
+            )

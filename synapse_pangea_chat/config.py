@@ -64,6 +64,9 @@ class PangeaChatConfig:
     # --- room_code config ---
     knock_with_code_requests_per_burst: int = 10
     knock_with_code_burst_duration_seconds: int = 60
+    # How long knock_with_code holds its answer after a claim creates a course
+    # (see KnockWithCode._hold_after_creation). 0 turns the hold off.
+    course_claim_response_hold_seconds: float = 5.0
 
     # --- preview_with_code config ---
     preview_with_code_requests_per_burst: int = 5
@@ -79,7 +82,8 @@ class PangeaChatConfig:
     user_activity_requests_per_burst: int = 10
     user_activity_burst_duration_seconds: int = 60
     # Bot user ID used by the notification_cooldown_ms filter to identify bot DM rooms.
-    # Required when using the notification_cooldown_ms query param.
+    # Required when using the notification_cooldown_ms query param. Also the
+    # discussion rooms' facilitator bot (discussion-room.instructions.md).
     user_activity_notification_bot_user_id: Optional[str] = None
     # How often the kept activity table is brought up to date (seconds); 0 turns the loop off, leaving
     # the refresh route. refresh_on_read rebuilds the table on every read: for a small server only.
@@ -99,6 +103,18 @@ class PangeaChatConfig:
     export_user_data_output_dir: str = "/tmp/pangea-export-user-data"
     cms_base_url: str = ""
     cms_service_api_key: str = ""
+
+    # --- discussion_room config ---
+    # Students a discussion room takes before the next student gets a new room.
+    discussion_room_capacity: int = 12
+    # The facilitator bot is user_activity_notification_bot_user_id (above),
+    # shared with the user-activity filter: it creates every discussion room
+    # and is the only writer of its seats. Unset, the endpoint answers 503.
+    # The choreographer's base URL (e.g. https://api.staging.pangea.chat),
+    # asked whether the version a start page sends is one of the activity's
+    # before a new room pins it. Unset, versions can't be checked and new
+    # rooms follow the latest version (logged at startup).
+    discussion_room_choreo_base_url: Optional[str] = None
 
     # --- limit_user_directory config ---
     limit_user_directory_public_attribute_search_path: Optional[str] = None
@@ -183,16 +199,22 @@ class PangeaChatConfig:
     notice_missed_message_unsubscribe_enabled: bool = False
     # Install the per-user push rule that keeps Synapse's own mailer and
     # rule-driven push off p.room.notice events (the bot delivers those itself).
+    # Turning it off stops new installs; rules already installed stay.
     notice_suppress_notice_push_rules: bool = True
     # HMAC key for unsubscribe and click links; falls back to the homeserver's
     # macaroon secret when unset.
     notice_token_secret: Optional[str] = None
+    # How long an emailed link works: past CAN-SPAM's 30 days and CASL's 60.
     notice_token_ttl_days: int = 90
     # Shown in the email footer; a CAN-SPAM requirement for marketing-classified
-    # categories, harmless on the rest.
+    # categories, harmless on the rest. Required once notice_email_enabled is on.
     notice_email_postal_address: Optional[str] = None
+    # Per client address, on the signed-out unsubscribe pages and on click links
+    # that fail verification (a valid click link is not limited).
     notice_public_requests_per_burst: int = 30
     notice_public_burst_duration_seconds: int = 60
+    # Per calling admin, each admin endpoint counted on its own (prepare, deliver,
+    # unsubscribe-link mint); none spends the send_push allowance.
     notice_admin_requests_per_minute: int = 600
     notice_admin_burst: int = 100
     # Hosts an `external` notice destination may link to; re-checked when the
@@ -219,6 +241,15 @@ class PangeaChatConfig:
     # Refuse knocks/joins from users every room admin has blocked. Off switch
     # only; the rule itself is fixed by design.
     blocked_join_gate_enabled: bool = True
+
+    # --- protected courses (#799) ---
+    # Only a verified educator makes a course Protected, asked of the CMS
+    # (student_invitations/verified_educators.py). The ``protected_courses_enabled``
+    # key that stood in for that check is retired: an old config naming it
+    # still boots, since unknown top-level keys are ignored.
+    # Accounts a managed student can always message and call: Pangea's bot
+    # and support.
+    protected_courses_always_reachable: List[str] = attr.Factory(list)
 
     # --- course_default_chats config ---
     # Keeps a space's default chats complete (every member joined, space

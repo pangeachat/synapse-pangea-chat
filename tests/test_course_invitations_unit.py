@@ -8,6 +8,7 @@ from twisted.mail.smtp import SMTPDeliveryError
 
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
 from synapse_pangea_chat.email_invite.course_invitation_api import CourseInvitationAPI
+from tests import notice_cms_stub
 from tests.moderation_doubles import DbPoolDouble
 
 
@@ -103,6 +104,32 @@ class TestInvitations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.claims.outstanding_notices(200), [])
         self.assertIsNotNone(await self.store.for_code("ABC2DEF"))
         self.assertTrue(await self.claims.code_in_use("abc2def"))
+
+    async def test_a_delivery_address_redirects_mail_but_not_the_claim_identity(self):
+        """A corrected address (#936): later mail and the share kit go there, while
+        the requesting address stays the one an account claims by without a link."""
+        self.assertEqual(
+            await self.store.delivery_address(self.ident), "teacher@school.example"
+        )
+        self.assertTrue(
+            await self.store.set_delivery_address(self.ident, "new@school.example")
+        )
+        self.assertEqual(
+            await self.store.delivery_address(self.ident), "new@school.example"
+        )
+        self.assertEqual(
+            (await self.store.get(self.ident))["requested_email"],
+            "teacher@school.example",
+        )
+        await self.store.reserve_creation(self.ident, "@teacher:x")
+        await self.store.associate(self.ident, "@teacher:x", "!room:x")
+        self.assertFalse(
+            await self.store.set_delivery_address(self.ident, "late@school.example")
+        )
+        await self.store.complete(self.ident, "@teacher:x", "!room:x", 10)
+        reservation = await self.claims.reserve_notice("!room:x", "@teacher:x", 12, 100)
+        self.assertEqual(reservation.requested_email, "new@school.example")
+        self.assertIsNone(await self.store.delivery_address(self.ident))
 
     async def test_delivery_audit_is_private_and_ambiguous_attempt_survives_restart(
         self,
@@ -368,8 +395,22 @@ class TestCoursePlanReplacement(unittest.IsolatedAsyncioTestCase):
         )
         result = await self.resource.replace("@operator:x", self.body())
         request, operator = self.room_plan.apply.await_args.args
+        # A plan replacement never replaces a list in place (no event named),
+        # so it neither keeps progress, follows a teacher's list nor restores.
         self.assertEqual(
-            tuple(request), ("!room:x", "quest-2", "quest", "Tailored", "Text", False)
+            tuple(request),
+            (
+                "!room:x",
+                "quest-2",
+                "quest",
+                "Tailored",
+                "Text",
+                False,
+                None,
+                False,
+                False,
+                None,
+            ),
         )
         self.assertEqual(operator, "@operator:x")
         self.assertEqual(result["course_plan_id"], "quest-2")
@@ -530,3 +571,11 @@ class TestCoursePlanReplacement(unittest.IsolatedAsyncioTestCase):
             room_id="!room:x",
         )
         self.assertIsNone((await self.store.status(ident))["course_plan_id"])
+
+
+def setUpModule() -> None:
+    notice_cms_stub.start()
+
+
+def tearDownModule() -> None:
+    notice_cms_stub.stop()

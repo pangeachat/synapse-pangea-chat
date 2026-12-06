@@ -1,0 +1,11 @@
+{# The claim email with its words from the CMS (claim_email_copy.py): the copy's own HTML, already filled and escaped by the module, inside the brand layout, each call to action as the brand button. #}
+{% extends "_brand_email_base.html" %}
+{% from "_brand_cta_button.html" import cta_button %}
+{% set show_unsubscribe = false %}
+{% block content %}
+            <tr>
+              <td class="body-content" style="padding:36px 40px 24px;">
+                {% for part in parts %}{% if part.url is defined %}{{ cta_button(part.url|safe, part.label|safe) }}{% else %}{{ part.html|safe }}{% endif %}{% endfor %}
+              </td>
+            </tr>
+{% endblock %}

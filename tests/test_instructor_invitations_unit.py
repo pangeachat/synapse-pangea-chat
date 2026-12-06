@@ -19,10 +19,15 @@ from synapse.api.errors import SynapseError
 
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
 from synapse_pangea_chat.email_invite.course_invitation_api import CourseInvitationAPI
+from synapse_pangea_chat.email_invite.course_missions import (
+    QUEST_NOT_FOUND,
+    CourseMissionsError,
+)
 from synapse_pangea_chat.email_invite.instructor_invitations import (
     InstructorInvitationAPI,
 )
 from synapse_pangea_chat.email_invite.provision_course import CourseProvisioner
+from tests import notice_cms_stub
 from tests.moderation_doubles import DbPoolDouble
 
 MODULE = "synapse_pangea_chat.email_invite.instructor_invitations"
@@ -123,13 +128,15 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             self.api, MagicMock(), self.claims, self.invitations
         )
         self.notifier = MagicMock()
-        self.notifier.notify = AsyncMock()
+        self.notifier.notify_soon = MagicMock()
         self.provisioner = CourseProvisioner(
             self.api,
             self.invitations,
             self.claims,
             self.notifier,
-            course_missions=MagicMock(read=AsyncMock(return_value=None)),
+            course_missions=MagicMock(
+                read=AsyncMock(side_effect=CourseMissionsError(QUEST_NOT_FOUND))
+            ),
         )
 
     async def _call(self, method: str, body: Any = None, args: dict | None = None):
@@ -315,10 +322,38 @@ class TestList(_Base):
                 "completed_at_ms",
                 "deliveries",
                 "delivery_outcome",
+                "request_key",
             },
         )
         self.assertEqual(row["deliveries"], 0)
         self.assertEqual(row["room_id"], ROOM)
+        self.assertNotIn(EMAIL, str(body))
+
+    async def test_returns_only_a_request_key_in_the_runners_hashed_shape(self):
+        """The runner finds a person's invitations by comparing its own hashed key
+        (``instructor:`` and 32 lowercase hex characters). Any other key a caller
+        stored, which could be an address, comes back as null."""
+        hashed = "instructor:" + "0123456789abcdef" * 2
+        keys = {
+            hashed: hashed,
+            "instructor:" + "0123456789ABCDEF" * 2: None,
+            "instructor:" + "0123456789abcdef" * 2 + "0": None,
+            "instructor:" + "0123456789abcde": None,
+            EMAIL: None,
+            "invite-3": None,
+        }
+        ids = {}
+        for i, key in enumerate(keys):
+            self.api._hs.get_clock.return_value.time_msec.return_value = 100 + i
+            ids[(await self._prepare(request_key=key))["invitation_id"]] = key
+        status, body = await self._call("GET")
+        self.assertEqual(status, 200)
+        returned = {
+            row["invitation_id"]: row["request_key"]
+            for row in body["invitations"]
+            if row["invitation_id"] in ids
+        }
+        self.assertEqual(returned, {ident: keys[key] for ident, key in ids.items()})
         self.assertNotIn(EMAIL, str(body))
 
     async def test_filters_by_status_and_refuses_unknown_ones(self):
@@ -413,7 +448,7 @@ class TestClaim(_Base):
 
     async def test_completion_owes_no_share_kit_and_writes_no_claim_row(self):
         await self._claim()
-        self.notifier.notify.assert_not_called()
+        self.notifier.notify_soon.assert_not_called()
         self.assertEqual(await self.claims.outstanding_notices(1_000), [])
         self.assertIsNone(await self.claims.get(ROOM))
         self.assertEqual(await self.claims.rooms_for_admin_code("n3wcd01"), [])
@@ -515,3 +550,11 @@ class TestClaim(_Base):
         with self.assertRaises(SynapseError) as error:
             await self._claim(user="@other:x")
         self.assertEqual(error.exception.errcode, "ORG.PANGEA.CODE_NOT_FOUND")
+
+
+def setUpModule() -> None:
+    notice_cms_stub.start()
+
+
+def tearDownModule() -> None:
+    notice_cms_stub.stop()

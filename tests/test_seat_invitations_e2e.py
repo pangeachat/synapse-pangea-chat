@@ -462,7 +462,11 @@ class TestStudentInvitationsE2E(BaseSynapseE2ETest):
         )
         self.assertEqual(
             hint,
-            {"course_name": "Spanish 101", "masked_email_hint": "s***@school.example"},
+            {
+                "course_name": "Spanish 101",
+                "invited_email": INVITED_KEY,
+                "masked_email_hint": "s***@school.example",
+            },
         )
         # The student with the invited address verified opens the link and
         # is claimed at once: no checkbox (seats amendment 2026-10-10).
@@ -481,6 +485,26 @@ class TestStudentInvitationsE2E(BaseSynapseE2ETest):
         self.assertIn(room, self.joined_rooms("student"))
         self.assertEqual(
             self.managed(self.users["student"], room), (self.users["student"], room)
+        )
+        # The managed-account ledger, through the registered route (#799).
+        (started,) = self.ok(
+            "GET",
+            SI + "managed_events",
+            self.tokens["teacher"],
+            params={"room_id": room},
+        )["events"]
+        self.assertEqual(
+            (started["user_id"], started["actor"], started["action"], started["via"]),
+            (self.users["student"], "system", "management_started", "email"),
+        )
+        self.assertEqual(
+            self.call(
+                "GET",
+                SI + "managed_events",
+                self.tokens["student"],
+                params={"room_id": room},
+            ).status_code,
+            403,
         )
         self.assertEqual(
             self.ok("GET", SI + "mine/joined", self.tokens["student"]),
@@ -566,7 +590,10 @@ class TestStudentInvitationsE2E(BaseSynapseE2ETest):
         listed = self.listing(room)
         for ident, name in ((a, "student"), (b, "other"), (c, "third")):
             self.assertEqual(listed[ident["invitation_id"]]["state"], "left", name)
-            self.assertIsNone(self.managed(self.users[name], room), name)
+            # Only graduation ends management (#799).
+            self.assertEqual(
+                self.managed(self.users[name], room), (self.users[name], room), name
+            )
         self.assertEqual(listed[late["invitation_id"]]["state"], "joined")
 
         # Rejoining with the class code restores nothing.
@@ -585,7 +612,7 @@ class TestStudentInvitationsE2E(BaseSynapseE2ETest):
         )
         await self.login_user("student", "student-pw-123")
         self.assertEqual(self.listing(room)[a["invitation_id"]]["state"], "left")
-        self.assertIsNone(self.managed(self.users["student"], room))
+        self.assertIsNotNone(self.managed(self.users["student"], room))
         self.assertEqual(
             self.ok("GET", SI + "mine/joined", self.tokens["student"]),
             {"invitations": []},
@@ -649,10 +676,13 @@ class TestStudentInvitationsE2E(BaseSynapseE2ETest):
         await self.login_user("member", "member-pw-123")
         self.assertEqual(self.listing(room)[made["invitation_id"]]["state"], "joined")
 
-        # Power levels: a claimant who becomes a course admin is no longer
-        # managed; stepping back down records it again (C2.5).
+        # Power levels: a claimant who becomes a course admin stays managed,
+        # since only graduation ends it (#799); the record is never dropped.
         self.set_power(room, "late", 100)
-        self.assertIsNone(self.managed_soon(self.users["late"], room, None))
+        self.assertEqual(
+            self.managed_soon(self.users["late"], room, None),
+            (self.users["late"], room),
+        )
         url = self.state_url(room, "m.room.power_levels")
         content = self.ok("GET", url, self.tokens["late"])
         content["users"][self.users["late"]] = 0
@@ -662,7 +692,7 @@ class TestStudentInvitationsE2E(BaseSynapseE2ETest):
             (self.users["late"], room),
         )
 
-        # Revoke releases the managed record and keeps the membership.
+        # Revoke keeps the managed record and the membership.
         revoked = self.ok(
             "POST",
             SI + "revoke",
@@ -670,7 +700,7 @@ class TestStudentInvitationsE2E(BaseSynapseE2ETest):
             body={"room_id": room, "invitation_id": late["invitation_id"]},
         )
         self.assertEqual(revoked["invitation"]["state"], "revoked")
-        self.assertIsNone(self.managed(self.users["late"], room))
+        self.assertIsNotNone(self.managed(self.users["late"], room))
         self.assertEqual(self.membership(room, "late"), "join")
 
         # The ledger recorded it all, with no address, read by course admins only.
@@ -858,6 +888,11 @@ class TestSchemaMigrationOnPostgres(unittest.TestCase):
                     "CREATE TABLE pangea_seat_invitation (id TEXT PRIMARY KEY,"
                     " state TEXT NOT NULL)",
                     "INSERT INTO pangea_seat_invitation VALUES ('i', 'invited')",
+                    # The ledger as first built: every row named a student.
+                    "CREATE TABLE pangea_managed_account_event (event_id TEXT"
+                    " PRIMARY KEY, room_id TEXT NOT NULL, user_id TEXT NOT NULL,"
+                    " actor TEXT NOT NULL, action TEXT NOT NULL, via TEXT NOT NULL,"
+                    " ts_ms BIGINT NOT NULL, detail TEXT)",
                 ):
                     cur.execute(sql)
                 for _ in range(2):
@@ -872,21 +907,48 @@ class TestSchemaMigrationOnPostgres(unittest.TestCase):
                     columns.setdefault(table, []).append(column)
                 self.assertEqual(
                     columns["pangea_invitation_ack"],
-                    ["invitation_id", "user_id", "requested_at_ms", "decision"],
+                    [
+                        "invitation_id",
+                        "user_id",
+                        "requested_at_ms",
+                        "decision",
+                        "consented_ms",
+                    ],
                 )
                 self.assertEqual(
                     columns["pangea_managed_account"],
-                    ["user_id", "course_room_id", "created_at_ms"],
+                    [
+                        "user_id",
+                        "course_room_id",
+                        "created_at_ms",
+                        "status",
+                        "joined_via",
+                        "joined_at_ms",
+                        "graduated_by",
+                        "graduated_at_ms",
+                        "graduation_seen_ms",
+                    ],
                 )
                 self.assertEqual(
                     columns["pangea_seat_invitation"],
-                    ["id", "state", "send_at_ms", "first_due_ms"],
+                    ["id", "state", "send_at_ms", "first_due_ms", "joined_via"],
                 )
                 cur.execute("SELECT * FROM pangea_seat_invitation")
-                self.assertEqual(cur.fetchall(), [("i", "invited", None, None)])
+                self.assertEqual(cur.fetchall(), [("i", "invited", None, None, None)])
                 cur.execute("SELECT * FROM pangea_invitation_ack")
-                self.assertEqual(cur.fetchall(), [("i", "u", 5, None)])
+                self.assertEqual(cur.fetchall(), [("i", "u", 5, None, None)])
                 cur.execute("SELECT * FROM pangea_managed_account")
-                self.assertEqual(cur.fetchall(), [("u", "r", 7)])
+                # A record from before #799 reads as managed.
+                self.assertEqual(
+                    cur.fetchall(), [("u", "r", 7, "managed") + (None,) * 5]
+                )
+                # A control change is a course-level row: no student, no join.
+                cur.execute(
+                    "SELECT column_name, is_nullable FROM information_schema.columns"
+                    " WHERE table_schema = current_schema()"
+                    " AND table_name = 'pangea_managed_account_event'"
+                    " AND column_name IN ('user_id', 'via') ORDER BY column_name"
+                )
+                self.assertEqual(cur.fetchall(), [("user_id", "YES"), ("via", "YES")])
             finally:
                 conn.close()

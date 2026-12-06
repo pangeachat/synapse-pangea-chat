@@ -17,7 +17,6 @@ dependencies = [
   # Pinned: it is on the security-critical path, so upgrades are deliberate.
   "PyJWT[crypto] == 2.15.0",
   # The share kit's QR code. Pure Python with no dependencies; writes PNG itself.
-  "segno >= 1.6, < 2",
 ]
 
 [project.optional-dependencies]

@@ -41,6 +41,11 @@ modules:
       public_courses_cms_cache_ttl_seconds: 5 # default: 5s — short burst cache; refreshes quickly
       central_course_admin_user_ids: [] # default: [] (trusts @support:<server name>)
 
+      # --- Protected Courses ---
+      protected_courses_always_reachable: # default: [] (a managed student reaches only their course's admins past the controls)
+        - "@bot:example.com"
+        - "@support:example.com"
+
       # --- Room Preview ---
       room_preview_state_event_types: # additional state event types to expose
         - "p.room_summary"
@@ -160,7 +165,7 @@ A room appears in the catalog if, and only if, **both** of the following are tru
 1. `rooms.is_public` is true (it is published in the public room directory).
 2. Its **current** room state carries the course-plan state event (default `pangea.course_plan`) with a plan id — read from `uuid`, falling back to `course_plan_id`.
 
-Nothing else is checked: not member count, not join rule, and not the contents of the quest. A quest with zero missions is a published course and appears. Because only current state is consulted, a room that once had a course plan and no longer does is not a course.
+Nothing else is checked: not member count, not join rule, and not the contents of the quest. A quest with zero Can-Dos is a published course and appears. Because only current state is consulted, a room that once had a course plan and no longer does is not a course.
 
 ---
 
