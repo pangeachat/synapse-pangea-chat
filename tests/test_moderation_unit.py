@@ -5070,6 +5070,7 @@ class TestParseConfig(unittest.TestCase):
         """
         cfg = PangeaChat.parse_config(dict(self.BASE))
         self.assertTrue(cfg.moderation_tier2_moderate_activity_rooms)
+        bad: object
         for bad in ("false", 0, 1, [], None):
             with self.subTest(value=bad):
                 with self.assertRaises(ValueError) as caught:

@@ -342,6 +342,7 @@ class BatchTransportTestCase(unittest.TestCase):
         reading the others positionally is exactly the move that misattributes
         a verdict.
         """
+        bad: object
         for bad in (
             {"categories": []},
             {"flagged": "yes"},
