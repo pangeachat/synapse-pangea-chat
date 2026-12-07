@@ -46,6 +46,12 @@ from synapse_pangea_chat.discussion_room import (
 )
 from synapse_pangea_chat.email_invite import InviteByEmail
 from synapse_pangea_chat.email_invite.claim_by_email import ClaimByEmail
+from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
+    PATH as CLAIMED_COURSE_INVITATIONS_PATH,
+)
+from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
+    ClaimedCourseInvitationAPI,
+)
 from synapse_pangea_chat.email_invite.course_claim_emails import CourseClaimMailer
 from synapse_pangea_chat.email_invite.course_claim_notice import CourseClaimNotifier
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
@@ -55,12 +61,6 @@ from synapse_pangea_chat.email_invite.instructor_invitations import (
     InstructorInvitationAPI,
 )
 from synapse_pangea_chat.email_invite.provision_course import CourseProvisioner
-from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
-    PATH as CLAIMED_COURSE_INVITATIONS_PATH,
-)
-from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
-    ClaimedCourseInvitationAPI,
-)
 from synapse_pangea_chat.email_invite.student_invitation_api import StudentInvitationAPI
 from synapse_pangea_chat.email_policy import EmailPolicy
 from synapse_pangea_chat.export_user_data import ExportUserData
