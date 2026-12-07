@@ -12,9 +12,10 @@ from synapse_pangea_chat.activity_usage import activity_usage as module
 from synapse_pangea_chat.activity_usage.activity_usage import (
     ActivityUsageResource,
     ActivityUsageStore,
+    Card,
     Session,
     activity_totals,
-    card_from_uses,
+    cards,
     learner_card,
     listable,
 )
@@ -52,6 +53,13 @@ VOCAB_A_AGAIN = {"lemma": "casa", "type": "vocab", "cat": "noun", "times_used": 
 VOCAB_B = {"lemma": "casa", "type": "vocab", "cat": "", "times_used": 1}
 VOCAB_A_CAPITAL = {"lemma": "Casa", "type": "vocab", "cat": "NOUN", "times_used": 1}
 MORPH = {"lemma": "Past", "type": "morph", "cat": "Tense", "times_used": 2}
+
+
+def card_from_uses(uses: Any) -> Optional[Card]:
+    """One learner's card, read as a map of one learner."""
+    with mock.patch.object(module.logger, "error"):
+        read = cards({ANA: uses})
+    return read[ANA] if read is not None else None
 
 
 class TestCard(unittest.TestCase):
@@ -116,15 +124,19 @@ class TestLearnerCard(unittest.TestCase):
             "analytics": event(ANA, {ANA: [VOCAB_A], BEN: [{"type": "?"}]}),
             "es": event(BOT, {"analytics": {ANA: [MORPH]}}, ts=1),
         }
-        self.assertEqual(card_xp(summaries, ANA), 2)
-        self.assertIsNone(learner_card(summaries, BEN))
+        # Nobody gets a card from it, and it is reported, without ids.
+        with self.assertLogs(module.logger, "ERROR") as logged:
+            self.assertEqual(card_xp(summaries, ANA), 2)
+            self.assertIsNone(learner_card(summaries, BEN))
+        self.assertNotIn("@", "".join(logged.output))
 
     def test_an_unreadable_own_slot_falls_back_to_the_room(self) -> None:
         summaries = {
             "analytics:" + ANA: event(ANA, {ANA: "not a list"}),
             "analytics": event(ANA, {ANA: [MORPH]}),
         }
-        self.assertEqual(card_xp(summaries, ANA), 2)
+        with self.assertLogs(module.logger, "ERROR"):
+            self.assertEqual(card_xp(summaries, ANA), 2)
 
     def test_a_slot_written_by_someone_else_is_ignored(self) -> None:
         summaries = {"analytics:" + ANA: event(BEN, {ANA: [MORPH]})}
@@ -215,7 +227,7 @@ class TestTotals(unittest.TestCase):
 class TestListable(unittest.TestCase):
     def test_only_ids_shaped_like_cms_ids_are_returned(self) -> None:
         ids = ["0f8e-4a1b", "legacy_slug.v2", None, "", "@ana:x", "!room:x", "hi there"]
-        with self.assertLogs(module.logger, "WARNING") as logged:
+        with self.assertLogs(module.logger, "ERROR") as logged:
             self.assertEqual(listable(ids), ["0f8e-4a1b", "legacy_slug.v2"])
         # The count is logged, never the ids.
         self.assertNotIn("@ana", "".join(logged.output))

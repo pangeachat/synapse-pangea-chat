@@ -202,25 +202,24 @@ def _card(uses: Any) -> Card:
     return Card(sum(points for points, _ in by_key.values()), words)
 
 
-def card_from_uses(raw: Any) -> Optional[Card]:
-    """One learner's use list as the app's end-of-session card counts it
-    (client ``ActivitySummaryAnalyticsModel``): XP is the ``times_used`` of
-    each different construct; vocabulary words are the different vocab
-    constructs. ``None`` when the app could not read the list."""
-    try:
-        return _card(raw)
-    except _Unreadable:
-        return None
-
-
 def cards(raw: Any) -> Optional[Dict[str, Card]]:
-    """A whole ``{learner: uses}`` map read as the app reads it: one use it
-    cannot read fails the map, and so every card in it (``fromJson``)."""
+    """A whole ``{learner: uses}`` map read as the app's end-of-session card
+    reads it (client ``ActivitySummaryAnalyticsModel.fromJson``): XP is the
+    ``times_used`` of each different construct, vocabulary words the
+    different vocab constructs. One use the app cannot read fails the map,
+    and so every card in it. ``None`` when there is no map, or one the app
+    cannot read."""
     if not isinstance(raw, Mapping):
         return None
     try:
         return {user: _card(uses) for user, uses in raw.items()}
     except _Unreadable:
+        # The app shows no card from this map either (and reports it); here
+        # the completions it covers are counted as not measured.
+        logger.error(
+            "activity_usage: a summary the app cannot read; its completions "
+            "count as not measured"
+        )
         return None
 
 
@@ -530,7 +529,7 @@ def listable(activity_ids: Iterable[Optional[str]]) -> List[str]:
     kept = [a for a in ids if _LISTABLE_ID.fullmatch(a)]
     if len(kept) < len(ids):
         # Never the ids themselves: they may hold what must not be logged.
-        logger.warning(
+        logger.error(
             "activity_usage: left out %d activity id(s) that are not CMS ids",
             len(ids) - len(kept),
         )
