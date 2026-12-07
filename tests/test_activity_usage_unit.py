@@ -1,6 +1,7 @@
 """Pure counting of the activity-usage reads (activity-usage.instructions.md)."""
 
 import asyncio
+import json
 import unittest
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -109,6 +110,9 @@ def card_xp(summaries, user) -> int:
 
 
 class TestLearnerCard(unittest.TestCase):
+    def setUp(self) -> None:
+        module._REPORTED_UNREADABLE.clear()
+
     def test_the_learners_own_slot_wins_over_the_rooms(self) -> None:
         summaries = {
             "analytics:" + ANA: event(ANA, {ANA: [MORPH]}),
@@ -137,6 +141,18 @@ class TestLearnerCard(unittest.TestCase):
         }
         with self.assertLogs(module.logger, "ERROR"):
             self.assertEqual(card_xp(summaries, ANA), 2)
+
+    def test_a_room_with_an_unreadable_summary_is_reported_once(self) -> None:
+        summaries = {"analytics": event(ANA, {ANA: "not a list"})}
+        with self.assertLogs(module.logger, "ERROR") as logged:
+            learner_card(summaries, ANA, "!one:x")
+            learner_card(summaries, BEN, "!one:x")
+            learner_card(summaries, ANA, "!two:x")
+        self.assertEqual(len(logged.output), 2)
+        self.assertNotIn("!one", "".join(logged.output))
+        with mock.patch.object(module.logger, "error") as error:
+            learner_card(summaries, ANA, "!one:x")
+        error.assert_not_called()
 
     def test_a_slot_written_by_someone_else_is_ignored(self) -> None:
         summaries = {"analytics:" + ANA: event(BEN, {ANA: [MORPH]})}
@@ -405,14 +421,27 @@ class FakeTxn:
     """Answers the catch-up's reads by a fragment of their SQL and records
     every statement."""
 
-    def __init__(self, position: Optional[int], oldest_change: int = 1) -> None:
+    def __init__(
+        self,
+        position: Optional[int],
+        oldest_change: int = 1,
+        plan_changes: Optional[List[tuple]] = None,
+        left_state: Optional[List[tuple]] = None,
+    ) -> None:
         self.position = position
         self.oldest_change = oldest_change
+        # (room, stream, plan dropped) and the left rooms' last state rows.
+        self.plan_changes = (
+            plan_changes if plan_changes is not None else [("!a", 20, False)]
+        )
+        self.left_state = left_state or []
         self.sql: List[str] = []
+        self.args: List[Any] = []
         self._last = ""
 
     def execute(self, sql: str, args: Any = ()) -> None:
         self.sql.append(sql)
+        self.args.append(args)
         self._last = sql
 
     def fetchone(self) -> Any:
@@ -425,10 +454,23 @@ class FakeTxn:
         raise AssertionError(self._last)
 
     def fetchall(self) -> Any:
-        return [("!a",)]
+        if "INNER JOIN event_json ej ON ej.event_id = d.prev_event_id" in self._last:
+            return self.left_state
+        if "FROM current_state_delta_stream" in self._last:
+            return self.plan_changes
+        if "FROM room_memberships" in self._last:
+            return [("!gone", ANA)]
+        raise AssertionError(self._last)
 
     def wrote(self) -> List[str]:
         return [q.split()[0] for q in self.sql if q.split()[0] in ("DELETE", "INSERT")]
+
+    def kept(self) -> List[Any]:
+        return [
+            args
+            for q, args in zip(self.sql, self.args)
+            if "INSERT INTO pangea_activity_session_room_kept" in q
+        ]
 
 
 def catch_up(txn: FakeTxn, upto: int) -> None:
@@ -446,7 +488,9 @@ class TestCatchUp(unittest.TestCase):
     def test_no_position_builds_the_record_whole(self) -> None:
         txn = FakeTxn(None)
         catch_up(txn, 100)
-        self.assertEqual(txn.wrote(), ["DELETE", "INSERT", "DELETE", "INSERT"])
+        self.assertEqual(
+            txn.wrote(), ["DELETE", "INSERT", "DELETE", "DELETE", "DELETE", "INSERT"]
+        )
         self.assertIn("DELETE FROM pangea_activity_session_room", txn.sql)
 
     def test_a_position_the_change_record_no_longer_reaches_rebuilds(self) -> None:
@@ -460,4 +504,57 @@ class TestCatchUp(unittest.TestCase):
         catch_up(txn, 100)
         self.assertNotIn("DELETE FROM pangea_activity_session_room", txn.sql)
         self.assertTrue(any("current_state_delta_stream" in q for q in txn.sql))
-        self.assertEqual(txn.wrote(), ["DELETE", "INSERT", "DELETE", "INSERT"])
+        self.assertEqual(
+            txn.wrote(), ["DELETE", "INSERT", "DELETE", "DELETE", "INSERT"]
+        )
+        self.assertEqual(txn.kept(), [])
+
+    def test_a_room_the_server_left_is_kept_from_its_last_state(self) -> None:
+        def row(kind: str, key: str, content: Any, stream: int = 30) -> tuple:
+            return (
+                "!gone",
+                stream,
+                kind,
+                key,
+                json.dumps({"sender": ANA, "content": content, "origin_server_ts": 5}),
+            )
+
+        txn = FakeTxn(
+            10,
+            plan_changes=[("!gone", 20, False), ("!gone", 30, True)],
+            left_state=[
+                row("pangea.activity_plan", "", {"activity_id": "act-1"}),
+                row("pangea.activity_roles", "", roles(seat(ANA))),
+                row("pangea.activity_summary", "analytics", {ANA: [MORPH]}),
+                # A drop earlier than the room's latest one is not its last state.
+                row("pangea.activity_plan", "", {"activity_id": "old"}, stream=12),
+            ],
+        )
+        catch_up(txn, 100)
+        [(room, activity, raw)] = txn.kept()
+        self.assertEqual((room, activity), ("!gone", "act-1"))
+        copy = module._session_from_json(room, raw)
+        assert copy is not None
+        totals = activity_totals("act-1", [copy])
+        self.assertEqual((totals["completions"], totals["summary_xp_sum"]), (1, 2))
+
+    def test_a_room_whose_plan_came_back_is_not_kept(self) -> None:
+        txn = FakeTxn(10, plan_changes=[("!r", 20, True), ("!r", 25, False)])
+        catch_up(txn, 100)
+        self.assertEqual(txn.kept(), [])
+
+
+class TestRegistration(unittest.TestCase):
+    def test_sqlite_registers_no_reads_and_says_why(self) -> None:
+        registered: List[str] = []
+        db = SimpleNamespace(engine=SimpleNamespace(supports_using_any_list=False))
+        api = SimpleNamespace(
+            _hs=SimpleNamespace(
+                get_datastores=lambda: SimpleNamespace(main=SimpleNamespace(db_pool=db))
+            ),
+            register_web_resource=lambda path, resource: registered.append(path),
+        )
+        with self.assertLogs(module.logger, "WARNING") as logged:
+            self.assertIsNone(module.register_activity_usage(api))  # type: ignore[arg-type]
+        self.assertEqual(registered, [])
+        self.assertIn("PostgreSQL", "".join(logged.output))

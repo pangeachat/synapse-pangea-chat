@@ -6,6 +6,7 @@ every assertion is scoped to the activity ids its own test made.
 
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
@@ -162,6 +163,37 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
             timeout=30,
         )
         self.assertEqual(r.status_code, 200, r.text)
+
+    def leave(self, token: str, room: str) -> None:
+        r = requests.post(
+            self.server_url + f"/_matrix/client/v3/rooms/{quote(room, safe='')}/leave",
+            json={},
+            headers={"Authorization": "Bearer " + token},
+            timeout=30,
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def purge(self, admin: str, room: str) -> None:
+        headers = {"Authorization": "Bearer " + admin}
+        r = requests.delete(
+            self.server_url + f"/_synapse/admin/v2/rooms/{quote(room, safe='')}",
+            json={"purge": True},
+            headers=headers,
+            timeout=30,
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        status_url = (
+            self.server_url
+            + "/_synapse/admin/v2/rooms/delete_status/"
+            + r.json()["delete_id"]
+        )
+        for _ in range(100):
+            status = requests.get(status_url, headers=headers, timeout=30).json()
+            if status.get("status") == "complete":
+                return
+            self.assertNotEqual(status.get("status"), "failed", status)
+            time.sleep(0.1)
+        self.fail(f"The purge never finished: {status}")
 
     def seats(self, token: str, room: str, *held: Dict[str, Any]) -> None:
         roles = {f"{s['id']}:{s['user_id']}": s for s in held}
@@ -364,6 +396,34 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         self.assertEqual(self.in_use(admin, activity), 2)
         self.put(ana, room, PLAN, "", {})
         self.assertEqual(self.in_use(admin, activity), 1)
+
+    async def test_a_room_everyone_left_keeps_its_totals_until_purged(
+        self,
+    ) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        ana_id, ana = await self.new_user("ana")
+        activity = f"left-{self.tag}"
+        room = self.session(ana, activity, None)
+        self.seats(ana, room, seat(ana_id, "r", True, True))
+        self.put(ana, room, SUMMARY, "analytics", {ana_id: uses("casa")})
+        cursor = self.changes(admin, None)["cursor"]
+        # Ana was the last local member: Synapse drops the room's state.
+        self.leave(ana, room)
+        self.assertEqual(self.in_use(admin, activity), 1)
+        wanted = {"session_rooms": 1, "completions": 1, "summary_xp_sum": 2}
+        self.follow(admin, cursor, {activity: wanted})
+        self.assertLessEqual(wanted.items(), self.full_read(admin)[activity].items())
+        # A record built from nothing finds the left room in the change record.
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM pangea_activity_session_room_kept")
+            cur.execute("DELETE FROM pangea_activity_session_room_position")
+        self.assertEqual(self.in_use(admin, activity), 1)
+        self.assertLessEqual(wanted.items(), self.full_read(admin)[activity].items())
+        # Purged, the room leaves every read.
+        self.purge(admin, room)
+        self.assertEqual(self.in_use(admin, activity), 0)
+        self.assertNotIn(activity, self.full_read(admin))
 
     async def test_first_builds_at_once_all_answer(self) -> None:
         await self.setup_server()

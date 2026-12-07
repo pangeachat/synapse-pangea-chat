@@ -14,6 +14,13 @@ Design: activity-usage.instructions.md.
 Every answer holds activity ids, counts, sums and times only: never a Matrix
 id, a room id, a room name or a message.
 
+A session room everyone has left keeps counting: when the server leaves it,
+the module keeps a copy of its last plan, seats and summaries, and forgets
+the copy only once the room is purged from Synapse's ``rooms`` table.
+
+PostgreSQL only: the reads use its JSON functions and advisory locks. On
+SQLite they are not registered, and registration logs why.
+
 The cursor is quest_courses' own (its doc, "Space changes, from a cursor"):
 the same format, the same fit test and the same paging over Synapse's
 ``current_state_delta_stream``.
@@ -23,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import re
@@ -105,6 +113,8 @@ class Session:
     # Everyone who has ever joined the room. A seat whose holder never
     # joined (placed ahead of a join that then failed) is not a learner's.
     joined: FrozenSet[str] = frozenset()
+    # Only for the once-per-room log of a summary the app cannot read.
+    room: str = ""
 
 
 def _int(value: Any) -> Optional[int]:
@@ -208,7 +218,27 @@ def _card(uses: Any) -> Card:
     return Card(sum(points for points, _ in by_key.values()), words)
 
 
-def cards(raw: Any) -> Optional[Dict[str, Card]]:
+# Rooms whose unreadable summary is already reported in this process, by a
+# hash of the room id: every read that touches the room would otherwise
+# report it again. Only rooms with a bad summary are added, so it stays small.
+_REPORTED_UNREADABLE: Set[str] = set()
+
+
+def _report_unreadable(room: str) -> None:
+    key = hashlib.sha256(room.encode("utf-8")).hexdigest()[:12]
+    if key in _REPORTED_UNREADABLE:
+        return
+    _REPORTED_UNREADABLE.add(key)
+    # The app shows no card from this map either (and reports it); here the
+    # completions it covers are counted as not measured.
+    logger.error(
+        "activity_usage: a summary the app cannot read (room hash %s); its "
+        "completions count as not measured",
+        key,
+    )
+
+
+def cards(raw: Any, room: str = "") -> Optional[Dict[str, Card]]:
     """A whole ``{learner: uses}`` map read as the app's end-of-session card
     reads it (client ``ActivitySummaryAnalyticsModel.fromJson``): XP is the
     ``times_used`` of each different construct, vocabulary words the
@@ -220,17 +250,12 @@ def cards(raw: Any) -> Optional[Dict[str, Card]]:
     try:
         return {user: _card(uses) for user, uses in raw.items()}
     except _Unreadable:
-        # The app shows no card from this map either (and reports it); here
-        # the completions it covers are counted as not measured.
-        logger.error(
-            "activity_usage: a summary the app cannot read; its completions "
-            "count as not measured"
-        )
+        _report_unreadable(room)
         return None
 
 
 def learner_card(
-    summaries: Mapping[str, Mapping[str, Any]], user: str
+    summaries: Mapping[str, Mapping[str, Any]], user: str, room: str = ""
 ) -> Optional[Card]:
     """A learner's end-of-session card, as the app picks it
     (``activitySummaryAnalytics``): their own slot, written by themself; else
@@ -240,21 +265,21 @@ def learner_card(
     language; with no viewer, the newest stands in."""
     own = summaries.get(LEARNER_SLOT_PREFIX + user)
     if own is not None and own.get("sender") == user:
-        mine = cards(own.get("content"))
+        mine = cards(own.get("content"), room)
         if mine is not None and user in mine:
             return mine[user]
     shared = summaries.get(ROOM_SLOT)
     if shared is not None:
-        room = cards(shared.get("content"))
-        if room is not None:
-            return room.get(user)
+        everyone = cards(shared.get("content"), room)
+        if everyone is not None:
+            return everyone.get(user)
     newest: Optional[Tuple[int, Card]] = None
     for key, event in summaries.items():
         if key == ROOM_SLOT or key.startswith(LEARNER_SLOT_PREFIX):
             continue
         content = event.get("content")
         analytics = content.get("analytics") if isinstance(content, Mapping) else None
-        older = cards(analytics)
+        older = cards(analytics, room)
         if older is None or user not in older:
             continue
         ts = _int(event.get("origin_server_ts")) or 0
@@ -290,7 +315,7 @@ def activity_totals(activity_id: str, sessions: Iterable[Session]) -> Dict[str, 
                 continue
             completions += 1
             learners.add(user)
-            card = learner_card(session.summaries, user)
+            card = learner_card(session.summaries, user, session.room)
             if card is not None:
                 measured += 1
                 xp += card.xp
@@ -334,6 +359,30 @@ _CREATE_SESSION_ROOMS_INDEX_SQL = """
     CREATE INDEX IF NOT EXISTS pangea_activity_session_room_activity
     ON pangea_activity_session_room (activity_id)
 """
+# A copy of each session room the server has left (its last local member
+# left, so Synapse dropped its current state): the room's last plan, seats,
+# summaries and everyone who ever joined, as JSON. Its totals keep counting
+# until the room is purged; the reads join ``rooms``, so a purged room drops
+# out at once. It holds Matrix ids, as the state it copies does, and never
+# returns them.
+_CREATE_KEPT_SQL = """
+    CREATE TABLE IF NOT EXISTS pangea_activity_session_room_kept (
+        room_id TEXT PRIMARY KEY,
+        activity_id TEXT NOT NULL,
+        session TEXT NOT NULL
+    )
+"""
+_CREATE_KEPT_INDEX_SQL = """
+    CREATE INDEX IF NOT EXISTS pangea_activity_session_room_kept_activity
+    ON pangea_activity_session_room_kept (activity_id)
+"""
+# Kept rooms not yet purged.
+_KEPT_SQL = (
+    "pangea_activity_session_room_kept k "
+    "INNER JOIN rooms ON rooms.room_id = k.room_id"
+)
+# How many left rooms one statement copies.
+_KEEP_BATCH = 500
 # One row: the stream position the record is current up to.
 _CREATE_POSITION_SQL = """
     CREATE TABLE IF NOT EXISTS pangea_activity_session_room_position (
@@ -378,6 +427,8 @@ class ActivityUsageStore:
             txn.execute(_CREATE_SESSION_ROOMS_SQL)
             txn.execute(_CREATE_SESSION_ROOMS_INDEX_SQL)
             txn.execute(_CREATE_POSITION_SQL)
+            txn.execute(_CREATE_KEPT_SQL)
+            txn.execute(_CREATE_KEPT_INDEX_SQL)
 
         await self._db.runInteraction("activity_usage_create", create)
         self._ready = True
@@ -400,8 +451,7 @@ class ActivityUsageStore:
         )
 
     def _catch_up_txn(self, txn: Any, upto: int) -> None:
-        if isinstance(self._db.engine, PostgresEngine):
-            txn.execute("SELECT pg_advisory_xact_lock(?)", (_CATCH_UP_LOCK_KEY,))
+        txn.execute("SELECT pg_advisory_xact_lock(?)", (_CATCH_UP_LOCK_KEY,))
         txn.execute("SELECT position FROM pangea_activity_session_room_position")
         row = txn.fetchone()
         # A record at or past ``upto`` was caught up by another reader that
@@ -426,15 +476,19 @@ class ActivityUsageStore:
                 "WHERE activity_id IS NOT NULL AND activity_id <> ''",
                 (PLAN_TYPE,),
             )
-        else:
+            # Rooms left before now, as far back as the change record goes.
+            self._keep_txn(txn, self._plan_changes_txn(txn, None, upto)[1])
             txn.execute(
-                """
-                SELECT DISTINCT room_id FROM current_state_delta_stream
-                WHERE stream_id > ? AND stream_id <= ? AND type = ?
-                """,
-                (int(row[0]), upto, PLAN_TYPE),
+                "DELETE FROM pangea_activity_session_room_kept k "
+                "WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.room_id = k.room_id)"
             )
-            rooms = [room for (room,) in txn.fetchall()]
+            txn.execute(
+                "DELETE FROM pangea_activity_session_room_kept k WHERE EXISTS ("
+                "SELECT 1 FROM pangea_activity_session_room r "
+                "WHERE r.room_id = k.room_id)"
+            )
+        else:
+            rooms, left = self._plan_changes_txn(txn, int(row[0]), upto)
             if rooms:
                 clause, args = self._in("room_id", rooms)
                 txn.execute(
@@ -448,18 +502,117 @@ class ActivityUsageStore:
                     "WHERE activity_id IS NOT NULL AND activity_id <> ''",
                     (PLAN_TYPE, *args),
                 )
+                self._keep_txn(txn, left)
+                # A kept room whose plan is back is counted live again.
+                clause, args = self._in("k.room_id", rooms)
+                txn.execute(
+                    f"DELETE FROM pangea_activity_session_room_kept k WHERE {clause} "
+                    "AND EXISTS (SELECT 1 FROM pangea_activity_session_room r "
+                    "WHERE r.room_id = k.room_id)",
+                    args,
+                )
         txn.execute("DELETE FROM pangea_activity_session_room_position")
         txn.execute(
             "INSERT INTO pangea_activity_session_room_position (position) VALUES (?)",
             (upto,),
         )
 
+    def _plan_changes_txn(
+        self, txn: Any, since: Optional[int], upto: int
+    ) -> Tuple[List[str], Dict[str, int]]:
+        """The rooms whose plan changed in the range; and, of those, each one
+        whose latest plan change there dropped the plan with no new event
+        (the server left the room), with that change's stream position."""
+        txn.execute(
+            """
+            SELECT room_id, stream_id, event_id IS NULL
+            FROM current_state_delta_stream
+            WHERE stream_id > ? AND stream_id <= ? AND type = ? AND state_key = ''
+            ORDER BY stream_id
+            """,
+            (-1 if since is None else since, upto, PLAN_TYPE),
+        )
+        latest: Dict[str, Tuple[int, bool]] = {}
+        for room, stream, dropped in txn.fetchall():
+            latest[room] = (int(stream), bool(dropped))
+        left = {room: stream for room, (stream, dropped) in latest.items() if dropped}
+        return list(latest), left
+
+    def _keep_txn(self, txn: Any, left: Mapping[str, int]) -> None:
+        """Copy each left room's last plan, seats and summaries, read from the
+        events its drop replaced, into the kept table. A room whose events
+        are gone (purged) is skipped."""
+        rooms = list(left)
+        for start in range(0, len(rooms), _KEEP_BATCH):
+            batch = rooms[start : start + _KEEP_BATCH]
+            clause, args = self._in("d.room_id", batch)
+            txn.execute(
+                f"""
+                SELECT d.room_id, d.stream_id, d.type, d.state_key, ej.json
+                FROM current_state_delta_stream d
+                INNER JOIN event_json ej ON ej.event_id = d.prev_event_id
+                WHERE d.event_id IS NULL AND d.type IN (?, ?, ?) AND {clause}
+                """,
+                (PLAN_TYPE, ROLES_TYPE, SUMMARY_TYPE, *args),
+            )
+            sessions: Dict[str, Session] = {}
+            rest: List[Tuple[str, str, str, Dict[str, Any]]] = []
+            for room, stream, kind, state_key, raw in txn.fetchall():
+                if int(stream) != left[room]:
+                    continue
+                event = _event(raw)
+                content = event.get("content")
+                if kind == PLAN_TYPE and state_key == "":
+                    if isinstance(content, Mapping):
+                        sessions[room] = Session(plan=content, room=room)
+                else:
+                    rest.append((room, kind, state_key, event))
+            for room, kind, state_key, event in rest:
+                if room in sessions:
+                    _add_state(sessions[room], kind, state_key, event)
+            self._join_txn(txn, sessions)
+            for room, session in sessions.items():
+                activity = session.plan.get("activity_id")
+                if not isinstance(activity, str) or not activity:
+                    continue
+                txn.execute(
+                    """
+                    INSERT INTO pangea_activity_session_room_kept
+                        (room_id, activity_id, session)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (room_id) DO UPDATE
+                    SET activity_id = EXCLUDED.activity_id, session = EXCLUDED.session
+                    """,
+                    (room, activity, _session_json(session)),
+                )
+
+    def _join_txn(self, txn: Any, sessions: Dict[str, Session]) -> None:
+        if not sessions:
+            return
+        clause, args = self._in("room_id", list(sessions))
+        txn.execute(
+            f"""
+            SELECT DISTINCT room_id, user_id FROM room_memberships
+            WHERE membership = 'join' AND {clause}
+            """,
+            args,
+        )
+        _set_joined(sessions, txn.fetchall())
+
     async def session_rooms(self, activity_id: str) -> int:
         """Session rooms naming the activity now, finished or not."""
         await self.catch_up()
         rows = await self._db.execute(
             "activity_usage_in_use",
-            "SELECT COUNT(*) FROM pangea_activity_session_room WHERE activity_id = ?",
+            f"""
+            SELECT COUNT(*) FROM (
+                SELECT room_id FROM pangea_activity_session_room
+                WHERE activity_id = ?
+                UNION
+                SELECT k.room_id FROM {_KEPT_SQL} WHERE k.activity_id = ?
+            ) u
+            """,
+            activity_id,
             activity_id,
         )
         return int(rows[0][0])
@@ -533,11 +686,16 @@ class ActivityUsageStore:
         if not room_ids:
             return []
         clause, args = self._in("room_id", room_ids)
+        kept_clause, kept_args = self._in("k.room_id", room_ids)
         rows = await self._db.execute(
             "activity_usage_room_activities",
-            "SELECT DISTINCT activity_id FROM pangea_activity_session_room "
-            f"WHERE {clause}",
+            f"""
+            SELECT activity_id FROM pangea_activity_session_room WHERE {clause}
+            UNION
+            SELECT k.activity_id FROM {_KEPT_SQL} WHERE {kept_clause}
+            """,
             *args,
+            *kept_args,
         )
         return listable([a for (a,) in rows])
 
@@ -548,12 +706,17 @@ class ActivityUsageStore:
         await self.catch_up()
         rows = await self._db.execute(
             "activity_usage_activity_ids",
-            """
-            SELECT DISTINCT activity_id FROM pangea_activity_session_room
-            WHERE activity_id > ?
+            f"""
+            SELECT activity_id FROM (
+                SELECT activity_id FROM pangea_activity_session_room
+                WHERE activity_id > ?
+                UNION
+                SELECT k.activity_id FROM {_KEPT_SQL} WHERE k.activity_id > ?
+            ) u
             ORDER BY activity_id
             LIMIT ?
             """,
+            after,
             after,
             limit,
         )
@@ -587,10 +750,23 @@ class ActivityUsageStore:
             content = _event(raw).get("content")
             if not isinstance(content, Mapping) or activity not in by_activity:
                 continue
-            session = Session(plan=content)
+            session = Session(plan=content, room=room)
             sessions[room] = session
             by_activity[activity].append(session)
         await self._fill(sessions)
+        clause, args = self._in("k.activity_id", activity_ids)
+        kept = await self._db.execute(
+            "activity_usage_kept_sessions",
+            f"SELECT k.room_id, k.activity_id, k.session FROM {_KEPT_SQL} "
+            f"WHERE {clause}",
+            *args,
+        )
+        for room, activity, raw in kept:
+            if room in sessions or activity not in by_activity:
+                continue
+            copy = _session_from_json(room, raw)
+            if copy is not None:
+                by_activity[activity].append(copy)
         return [activity_totals(a, by_activity[a]) for a in activity_ids]
 
     async def _fill(self, sessions: Dict[str, Session]) -> None:
@@ -610,13 +786,7 @@ class ActivityUsageStore:
             *args,
         )
         for room, kind, state_key, raw in rows:
-            event = _event(raw)
-            session = sessions[room]
-            if kind == SUMMARY_TYPE:
-                session.summaries[state_key] = event
-            elif state_key == "" and isinstance(event.get("content"), Mapping):
-                session.roles = event["content"]
-                session.roles_ts = _int(event.get("origin_server_ts"))
+            _add_state(sessions[room], kind, state_key, _event(raw))
         clause, args = self._in("room_id", list(sessions))
         joins = await self._db.execute(
             "activity_usage_joined",
@@ -626,11 +796,69 @@ class ActivityUsageStore:
             """,
             *args,
         )
-        joined: Dict[str, Set[str]] = {}
-        for room, user in joins:
-            joined.setdefault(room, set()).add(user)
-        for room, session in sessions.items():
-            session.joined = frozenset(joined.get(room, ()))
+        _set_joined(sessions, joins)
+
+
+def _add_state(
+    session: Session, kind: str, state_key: str, event: Dict[str, Any]
+) -> None:
+    if kind == SUMMARY_TYPE:
+        session.summaries[state_key] = event
+    elif (
+        kind == ROLES_TYPE
+        and state_key == ""
+        and isinstance(event.get("content"), Mapping)
+    ):
+        session.roles = event["content"]
+        session.roles_ts = _int(event.get("origin_server_ts"))
+
+
+def _set_joined(sessions: Dict[str, Session], joins: Iterable[Tuple[str, str]]) -> None:
+    joined: Dict[str, Set[str]] = {}
+    for room, user in joins:
+        joined.setdefault(room, set()).add(user)
+    for room, session in sessions.items():
+        session.joined = frozenset(joined.get(room, ()))
+
+
+def _session_json(session: Session) -> str:
+    """What the totals read of a session, for the kept table: each summary
+    only as far as ``learner_card`` reads it."""
+    return json.dumps(
+        {
+            "plan": dict(session.plan),
+            "roles": dict(session.roles) if session.roles is not None else None,
+            "roles_ts": session.roles_ts,
+            "summaries": {
+                key: {
+                    "sender": event.get("sender"),
+                    "content": event.get("content"),
+                    "origin_server_ts": event.get("origin_server_ts"),
+                }
+                for key, event in session.summaries.items()
+            },
+            "joined": sorted(session.joined),
+        }
+    )
+
+
+def _session_from_json(room: str, raw: Any) -> Optional[Session]:
+    loaded = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    if not isinstance(loaded, Mapping) or not isinstance(loaded.get("plan"), Mapping):
+        # The module wrote every row itself, so this is a bug, not data.
+        logger.error("activity_usage: a kept session room's copy cannot be read")
+        return None
+    roles = loaded.get("roles")
+    summaries = loaded.get("summaries")
+    joined = loaded.get("joined")
+    return Session(
+        plan=loaded["plan"],
+        roles=roles if isinstance(roles, Mapping) else None,
+        roles_ts=_int(loaded.get("roles_ts")),
+        summaries=dict(summaries) if isinstance(summaries, Mapping) else {},
+        joined=frozenset(joined) if isinstance(joined, list) else frozenset(),
+        room=room,
+    )
 
 
 # What a CMS activity id can look like: the choreographer mints UUIDs, and
@@ -825,8 +1053,14 @@ class ActivityUsageResource(Resource):
         }
 
 
-def register_activity_usage(api: ModuleApi) -> ActivityUsageStore:
+def register_activity_usage(api: ModuleApi) -> Optional[ActivityUsageStore]:
     store = ActivityUsageStore(api)
+    if not isinstance(store._db.engine, PostgresEngine):
+        logger.warning(
+            "activity_usage: needs PostgreSQL; its reads are not registered "
+            "on this server"
+        )
+        return None
     for mode in ("in_use", "changes", "activities"):
         api.register_web_resource(
             path=PATH + mode, resource=ActivityUsageResource(api, store, mode)
