@@ -105,6 +105,42 @@ class TestInvitations(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await self.store.for_code("ABC2DEF"))
         self.assertTrue(await self.claims.code_in_use("abc2def"))
 
+    async def test_claimed_by_lists_only_the_callers_completed_course_claims(self):
+        self.assertEqual(await self.store.claimed_by("@teacher:x"), [])
+        await self.store.reserve_creation(self.ident, "@teacher:x")
+        # A claim still creating its course is not yet a claim.
+        self.assertEqual(await self.store.claimed_by("@teacher:x"), [])
+        await self.store.associate(self.ident, "@teacher:x", "!room:x")
+        await self.store.complete(self.ident, "@teacher:x", "!room:x", 10)
+        self.assertEqual(
+            await self.store.claimed_by("@teacher:x"),
+            [
+                {
+                    "invitation_id": self.ident,
+                    "room_id": "!room:x",
+                    "completed_at_ms": 10,
+                }
+            ],
+        )
+        self.assertEqual(await self.store.claimed_by("@other:x"), [])
+        # An additional-instructor claim into an existing course is not a course claim.
+        instructor, _ = await self.store.prepare(
+            "@operator:x",
+            "instructor-claimed",
+            {"kind": "instructor", "course_plan_id": "quest", "title": "Course"},
+            "colleague@school.example",
+            "mno4pqr",
+            2,
+            room_id="!room:x",
+        )
+        await self.store.reserve_creation(instructor, "@colleague:x")
+        await self.store.associate(instructor, "@colleague:x", "!room:x")
+        await self.store.complete_instructor(instructor, "@colleague:x", "!room:x", 11)
+        self.assertEqual(await self.store.claimed_by("@colleague:x"), [])
+        # A course invitation revoked after its claim no longer counts.
+        await self.store.revoke(self.ident)
+        self.assertEqual(await self.store.claimed_by("@teacher:x"), [])
+
     async def test_a_delivery_address_redirects_mail_but_not_the_claim_identity(self):
         """A corrected address (#936): later mail and the share kit go there, while
         the requesting address stays the one an account claims by without a link."""

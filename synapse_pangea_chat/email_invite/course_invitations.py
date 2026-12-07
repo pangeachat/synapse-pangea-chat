@@ -265,6 +265,33 @@ class CourseInvitationStore:
         rows = await self.db.runInteraction("pangea_invitation_for_emails", select)
         return [r for r in rows if canonicalise_email(r["requested_email"]) in wanted]
 
+    async def claimed_by(self, user):
+        """The course invitations ``user`` claimed to completion, oldest first:
+        each one's id, course room and completion time. An additional-instructor
+        invitation is not a course claim and is left out, as is one revoked
+        after its claim."""
+        await self.ensure()
+
+        def select(txn):
+            txn.execute(
+                SELECT
+                + "WHERE claimant = ? AND status = 'completed'"
+                + " ORDER BY completed_at_ms, invitation_id",
+                (user,),
+            )
+            return [self.row(r) for r in txn.fetchall()]
+
+        rows = await self.db.runInteraction("pangea_invitation_claimed_by", select)
+        return [
+            {
+                "invitation_id": r["invitation_id"],
+                "room_id": r["room_id"],
+                "completed_at_ms": r["completed_at_ms"],
+            }
+            for r in rows
+            if invitation_kind(r) == "course"
+        ]
+
     async def reserve_creation(self, invitation_id, user):
         await self.ensure()
 

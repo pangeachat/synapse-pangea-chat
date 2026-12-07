@@ -55,6 +55,12 @@ from synapse_pangea_chat.email_invite.instructor_invitations import (
     InstructorInvitationAPI,
 )
 from synapse_pangea_chat.email_invite.provision_course import CourseProvisioner
+from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
+    PATH as CLAIMED_COURSE_INVITATIONS_PATH,
+)
+from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
+    ClaimedCourseInvitationAPI,
+)
 from synapse_pangea_chat.email_invite.student_invitation_api import StudentInvitationAPI
 from synapse_pangea_chat.email_policy import EmailPolicy
 from synapse_pangea_chat.export_user_data import ExportUserData
@@ -519,6 +525,12 @@ class PangeaChat:
         api.register_web_resource(
             path="/_synapse/client/pangea/v1/invite_by_email",
             resource=self.invite_by_email_resource,
+        )
+        # The course invitations the caller claimed (the choreographer's
+        # promised-gift check reads it with the caller's own token).
+        api.register_web_resource(
+            path=CLAIMED_COURSE_INVITATIONS_PATH,
+            resource=ClaimedCourseInvitationAPI(api, course_claim_store.invitations),
         )
         # Which invitations a course's students joined through (the dashboard
         # and the runner read it): served at `…/student_invitations` through
