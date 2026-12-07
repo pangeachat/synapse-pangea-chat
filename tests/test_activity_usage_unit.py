@@ -411,10 +411,9 @@ class TestFullReadPages(unittest.TestCase):
         self.assertEqual(store.after, ["", "@ana:example.org"])
 
     def test_a_token_this_endpoint_did_not_return_is_refused(self) -> None:
-        code, _ = answer(
-            resource(self.Store(), "activities"), request(after="not base64!")
-        )
-        self.assertEqual(code, 400)
+        for token in ("not base64!", "YW!Jj", "abc-123", "YWJjZA"):
+            code, _ = answer(resource(self.Store(), "activities"), request(after=token))
+            self.assertEqual(code, 400, token)
 
 
 class FakeTxn:
@@ -427,8 +426,10 @@ class FakeTxn:
         oldest_change: int = 1,
         plan_changes: Optional[List[tuple]] = None,
         left_state: Optional[List[tuple]] = None,
+        last_issued: int = 10**9,
     ) -> None:
         self.position = position
+        self.last_issued = last_issued
         self.oldest_change = oldest_change
         # (room, stream, plan dropped) and the left rooms' last state rows.
         self.plan_changes = (
@@ -447,6 +448,8 @@ class FakeTxn:
     def fetchone(self) -> Any:
         if "FROM pangea_activity_session_room_position" in self._last:
             return None if self.position is None else (self.position,)
+        if "events_stream_seq" in self._last:
+            return (self.last_issued,)
         if "MIN(stream_id)" in self._last:
             return (self.oldest_change,)
         if "FROM events" in self._last:
@@ -484,6 +487,14 @@ class TestCatchUp(unittest.TestCase):
             txn = FakeTxn(position)
             catch_up(txn, 100)
             self.assertEqual(txn.wrote(), [], position)
+
+    def test_a_position_past_every_event_written_rebuilds(self) -> None:
+        # Only a broken restore puts it there; a record missing rooms would
+        # let the delete check pass, so it is rebuilt and reported.
+        txn = FakeTxn(500, last_issued=400)
+        with self.assertLogs(module.logger, "ERROR"):
+            catch_up(txn, 100)
+        self.assertIn("DELETE FROM pangea_activity_session_room", txn.sql)
 
     def test_no_position_builds_the_record_whole(self) -> None:
         txn = FakeTxn(None)

@@ -375,16 +375,20 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
                 "DELETE FROM pangea_activity_session_room WHERE activity_id = %s",
                 (activity,),
             )
-            # A position past the server's is another reader's later catch-up:
-            # it is left alone, so the room lost above stays lost.
+            # A position past every event Synapse has written (a broken
+            # restore) is rebuilt: a missing room would pass a delete check.
             cur.execute(
                 "UPDATE pangea_activity_session_room_position SET position = %s",
                 (10**15,),
             )
-        self.assertEqual(self.in_use(admin, activity), 0)
+        self.assertEqual(self.in_use(admin, activity), 1)
         # Once Synapse's state-change record no longer reaches back to the
         # position, the next read rebuilds the record whole.
         with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM pangea_activity_session_room WHERE activity_id = %s",
+                (activity,),
+            )
             cur.execute(
                 "DELETE FROM current_state_delta_stream WHERE stream_id < "
                 "(SELECT MAX(stream_id) FROM current_state_delta_stream)"

@@ -402,6 +402,14 @@ _PLANS_SQL = f"""
 """
 
 
+def _last_issued_txn(txn: Any) -> int:
+    """The highest stream id Synapse's event sequence has handed out; every
+    position a reader writes is at or below it."""
+    txn.execute("SELECT last_value FROM events_stream_seq")
+    row = txn.fetchone()
+    return int(row[0])
+
+
 class ActivityUsageStore:
     def __init__(self, api: ModuleApi) -> None:
         self._main = api._hs.get_datastores().main
@@ -454,14 +462,23 @@ class ActivityUsageStore:
         txn.execute("SELECT pg_advisory_xact_lock(?)", (_CATCH_UP_LOCK_KEY,))
         txn.execute("SELECT position FROM pangea_activity_session_room_position")
         row = txn.fetchone()
-        # A record at or past ``upto`` was caught up by another reader that
-        # read a later position first; it is current, so this one stops.
-        # (The record lives in Synapse's own database, so a restore takes it
-        # back to the same point as the state it follows.)
-        if row is not None and int(row[0]) >= upto:
+        # A position past every stream id Synapse has handed out cannot come
+        # from a reader: the module's tables were restored or edited apart
+        # from Synapse's. Its record may be missing rooms, and a missing room
+        # would let the delete check pass, so it is rebuilt.
+        broken = row is not None and int(row[0]) > _last_issued_txn(txn)
+        # Otherwise a record at or past ``upto`` was caught up by another
+        # reader that read a later position first; it is current.
+        if row is not None and int(row[0]) >= upto and not broken:
             return
-        if row is None or state_lost_before_txn(txn, int(row[0])):
-            if row is not None:
+        if broken:
+            logger.error(
+                "activity_usage: the session room record's position %s is past "
+                "every event Synapse has written; rebuilding it",
+                row[0],
+            )
+        if row is None or broken or state_lost_before_txn(txn, int(row[0])):
+            if row is not None and not broken:
                 logger.warning(
                     "activity_usage: the state-change record no longer reaches "
                     "position %s; rebuilding the session room record",
@@ -700,9 +717,9 @@ class ActivityUsageStore:
         return listable([a for (a,) in rows])
 
     async def activity_ids(self, after: str, limit: int) -> List[str]:
-        """Up to ``limit`` activity ids that sessions name, after ``after``,
-        before any is left out as not ``listable``: the caller pages on the
-        last one read, which reaches the caller only as an encoded ``next_after``."""
+        """Up to ``limit`` activity ids that sessions name, after ``after``.
+        Only ids ``listable`` keeps are read, so the page token, the last id
+        read, is always one the caller may see."""
         await self.catch_up()
         rows = await self._db.execute(
             "activity_usage_activity_ids",
@@ -713,11 +730,13 @@ class ActivityUsageStore:
                 UNION
                 SELECT k.activity_id FROM {_KEPT_SQL} WHERE k.activity_id > ?
             ) u
+            WHERE activity_id ~ ?
             ORDER BY activity_id
             LIMIT ?
             """,
             after,
             after,
+            _LISTABLE_ID_SQL,
             limit,
         )
         return [a for (a,) in rows]
@@ -865,6 +884,7 @@ def _session_from_json(room: str, raw: Any) -> Optional[Session]:
 # older ids are slugs. A room's plan is written by its members, so anything
 # else is left out rather than returned: it could carry a Matrix id or text.
 _LISTABLE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+_LISTABLE_ID_SQL = "^[A-Za-z0-9_.-]{1,128}$"
 
 
 def listable(activity_ids: Iterable[Optional[str]]) -> List[str]:
@@ -906,8 +926,8 @@ def _arg(request: SynapseRequest, name: str) -> Optional[str]:
 
 
 def after_token(activity_id: str) -> str:
-    """The page token: the last id read, which ``listable`` may have left
-    out, so it is encoded and never returned as it is."""
+    """The page token: the last id read, encoded so the caller treats it as
+    opaque."""
     return base64.urlsafe_b64encode(activity_id.encode("utf-8")).decode("ascii")
 
 
@@ -915,7 +935,9 @@ def from_after_token(token: Optional[str]) -> str:
     if token is None:
         return ""
     try:
-        return base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+        return base64.b64decode(
+            token.encode("ascii"), altchars=b"-_", validate=True
+        ).decode("utf-8")
     except (binascii.Error, UnicodeError, ValueError) as e:
         raise _BadRequest("after must be a next_after this endpoint returned") from e
 
