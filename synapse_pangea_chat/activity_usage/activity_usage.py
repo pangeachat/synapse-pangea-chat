@@ -1,0 +1,606 @@
+"""Server-admin reads of how each activity is used, for the CMS: whether any
+session room names it (the delete check), and its play and completion totals.
+
+Design: activity-usage.instructions.md.
+
+- ``GET /_synapse/client/pangea/v1/activity_usage/in_use?activity_id=``: how
+  many session rooms name one activity, read live.
+- ``GET /_synapse/client/pangea/v1/activity_usage/changes?since=``: the whole
+  totals of every activity whose sessions changed after a cursor; or
+  ``resync`` when there is no cursor or it no longer fits.
+- ``GET /_synapse/client/pangea/v1/activity_usage/activities?after=``: every
+  activity's whole totals, paged by activity id, for a start-over.
+
+Every answer holds activity ids, counts, sums and times only: never a Matrix
+id, a room id, a room name or a message.
+
+The cursor is quest_courses' own (its doc, "Space changes, from a cursor"):
+the same format, the same fit test and the same paging over Synapse's
+``current_state_delta_stream``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
+
+from synapse.api.errors import (
+    AuthError,
+    InvalidClientCredentialsError,
+    InvalidClientTokenError,
+    MissingClientTokenError,
+)
+from synapse.http import server
+from synapse.http.server import respond_with_json
+from synapse.http.site import SynapseRequest
+from synapse.logging.context import run_in_background
+from synapse.module_api import ModuleApi
+from synapse.storage.database import make_in_list_sql_clause
+from twisted.web.resource import Resource
+
+from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
+from synapse_pangea_chat.quest_courses.quest_courses import (
+    CHANGE_WINDOW,
+    ChangePage,
+    _page,
+    cursor_is_current,
+    format_cursor,
+    page_changes,
+    parse_cursor,
+    state_lost_before,
+)
+
+logger = logging.getLogger("synapse.module.synapse_pangea_chat.activity_usage")
+
+PATH = "/_synapse/client/pangea/v1/activity_usage/"
+
+PLAN_TYPE = "pangea.activity_plan"
+ROLES_TYPE = "pangea.activity_roles"
+SUMMARY_TYPE = "pangea.activity_summary"
+# The state key of the room's shared use (client#9246).
+ROOM_SLOT = "analytics"
+# The state key prefix of one learner's own use (client#9710).
+LEARNER_SLOT_PREFIX = "analytics:"
+
+DEFAULT_LIMIT = 200
+MAX_LIMIT = 1000
+
+
+# --------------------------------------------------------------------------
+# Pure decisions
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Session:
+    """What the totals need of one session room's current state. ``summaries``
+    maps each ``pangea.activity_summary`` state key to its whole event."""
+
+    plan: Mapping[str, Any]
+    roles: Optional[Mapping[str, Any]] = None
+    roles_ts: Optional[int] = None
+    summaries: Dict[str, Mapping[str, Any]] = field(default_factory=dict)
+
+
+def _int(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _learner_seats(
+    roles: Optional[Mapping[str, Any]],
+) -> Dict[str, Mapping[str, Any]]:
+    """Each learner's seat, by learner; the bot is never a learner. A learner
+    holding two seats counts once, finished if either seat is."""
+    seats = roles.get("roles") if isinstance(roles, Mapping) else None
+    out: Dict[str, Mapping[str, Any]] = {}
+    if not isinstance(seats, Mapping):
+        return out
+    for seat in seats.values():
+        if not isinstance(seat, Mapping):
+            continue
+        user = seat.get("user_id", seat.get("userId"))
+        if not isinstance(user, str) or is_probable_bot_user_id(user):
+            continue
+        if user not in out or _progress(seat) > _progress(out[user]):
+            out[user] = seat
+    return out
+
+
+def _progress(seat: Mapping[str, Any]) -> int:
+    return 2 if _completed(seat) else 1 if _finished(seat) else 0
+
+
+def _finished(seat: Mapping[str, Any]) -> bool:
+    return bool(seat.get("finished_at") or seat.get("finishedAt"))
+
+
+def _completed(seat: Mapping[str, Any]) -> bool:
+    """Finished and saved. "Wait, I'm not done" clears the finished time, so a
+    reopened seat stops counting."""
+    return _finished(seat) and bool(seat.get("archived_at") or seat.get("archivedAt"))
+
+
+class Card:
+    __slots__ = ("xp", "vocab_words")
+
+    def __init__(self, xp: int, vocab_words: int) -> None:
+        self.xp = xp
+        self.vocab_words = vocab_words
+
+
+def card_from_uses(raw: Any) -> Optional[Card]:
+    """One learner's use list as the app's end-of-session card counts it
+    (client ``ActivitySummaryAnalyticsModel``): XP is every construct's
+    ``times_used``; vocabulary words are the different vocab constructs, by
+    lemma and category (lower-cased, ``other`` when empty). ``None`` when the
+    list is not one the app reads."""
+    if not isinstance(raw, list):
+        return None
+    xp = 0
+    vocab: Set[Tuple[str, str]] = set()
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            return None
+        points = _int(entry.get("times_used", 0))
+        if points is None:
+            return None
+        xp += points
+        lemma = entry.get("lemma")
+        if entry.get("type") == "vocab" and isinstance(lemma, str):
+            category = entry.get("cat", entry.get("categories"))
+            if isinstance(category, list):
+                category = category[0] if category else None
+            category = category.lower() if isinstance(category, str) else ""
+            vocab.add((lemma, category or "other"))
+    return Card(xp, len(vocab))
+
+
+def learner_card(
+    summaries: Mapping[str, Mapping[str, Any]], user: str
+) -> Optional[Card]:
+    """A learner's end-of-session card, as the app picks it: their own slot,
+    written by themself; else the room's shared slot; else, in a room older
+    than the shared slot, the newest per-language summary that names them
+    (the same map under ``analytics``)."""
+    own = summaries.get(LEARNER_SLOT_PREFIX + user)
+    if own is not None and own.get("sender") == user:
+        content = own.get("content")
+        if isinstance(content, Mapping):
+            card = card_from_uses(content.get(user))
+            if card is not None:
+                return card
+    shared = summaries.get(ROOM_SLOT)
+    if shared is not None:
+        content = shared.get("content")
+        if isinstance(content, Mapping) and user in content:
+            return card_from_uses(content[user])
+        return None
+    newest: Optional[Tuple[int, Card]] = None
+    for key, event in summaries.items():
+        if key.startswith(LEARNER_SLOT_PREFIX):
+            continue
+        content = event.get("content")
+        analytics = content.get("analytics") if isinstance(content, Mapping) else None
+        if not isinstance(analytics, Mapping) or user not in analytics:
+            continue
+        card = card_from_uses(analytics[user])
+        ts = _int(event.get("origin_server_ts")) or 0
+        if card is not None and (newest is None or ts > newest[0]):
+            newest = (ts, card)
+    return newest[1] if newest else None
+
+
+def activity_totals(activity_id: str, sessions: Iterable[Session]) -> Dict[str, Any]:
+    """One activity's whole totals over every session room that names it."""
+    session_rooms = started = finished = completions = 0
+    measured = xp = vocab_words = 0
+    learners: Set[str] = set()
+    courses: Set[str] = set()
+    last_played: Optional[int] = None
+    for session in sessions:
+        session_rooms += 1
+        course = session.plan.get("source_course_id")
+        if isinstance(course, str) and course:
+            courses.add(course)
+        if session.roles is not None and session.roles_ts is not None:
+            last_played = max(last_played or 0, session.roles_ts)
+        seats = _learner_seats(session.roles)
+        if seats:
+            started += 1
+        for user, seat in seats.items():
+            if _finished(seat):
+                finished += 1
+            if not _completed(seat):
+                continue
+            completions += 1
+            learners.add(user)
+            card = learner_card(session.summaries, user)
+            if card is not None:
+                measured += 1
+                xp += card.xp
+                vocab_words += card.vocab_words
+    return {
+        "activity_id": activity_id,
+        "session_rooms": session_rooms,
+        "sessions_started": started,
+        "learners_finished": finished,
+        "completions": completions,
+        "distinct_learners": len(learners),
+        "courses": len(courses),
+        "last_played_ms": last_played,
+        "completions_with_summary": measured,
+        "summary_xp_sum": xp,
+        "vocab_words_sum": vocab_words,
+    }
+
+
+# --------------------------------------------------------------------------
+# Reads
+# --------------------------------------------------------------------------
+
+
+_ACTIVITY_ID_SQL = "json_extract_path_text(ej.json::json, 'content', 'activity_id')"
+
+
+class ActivityUsageStore:
+    def __init__(self, api: ModuleApi) -> None:
+        self._main = api._hs.get_datastores().main
+        self._db = self._main.db_pool
+
+    def _in(self, column: str, values: Sequence[str]) -> Tuple[str, List[Any]]:
+        clause, args = make_in_list_sql_clause(self._db.engine, column, values)
+        return clause, list(args)
+
+    def written_up_to(self) -> int:
+        return self._main.get_room_max_stream_ordering()
+
+    async def state_lost_before(self, cursor: int) -> bool:
+        return await state_lost_before(self._db, cursor)
+
+    async def session_rooms(self, activity_id: str) -> int:
+        """Session rooms naming the activity now, finished or not. Reads every
+        room's plan: no index covers a plan's activity id (the doc's open
+        question on cost)."""
+        rows = await self._db.execute(
+            "activity_usage_in_use",
+            f"""
+            SELECT COUNT(*) FROM current_state_events cse
+            INNER JOIN event_json ej ON ej.event_id = cse.event_id
+            WHERE cse.type = ? AND cse.state_key = ''
+                AND {_ACTIVITY_ID_SQL} = ?
+            """,
+            PLAN_TYPE,
+            activity_id,
+        )
+        return int(rows[0][0])
+
+    async def changes(
+        self, since: int, upto: int, limit: int
+    ) -> Tuple[ChangePage, List[str]]:
+        """A page of changes to session plans, seats and summaries, with the
+        activity ids of the plans those changes replaced: a room moved to
+        another activity leaves the old one's totals too."""
+        kinds = (PLAN_TYPE, ROLES_TYPE, SUMMARY_TYPE)
+        rows = await self._db.execute(
+            "activity_usage_changes",
+            """
+            SELECT stream_id, room_id, type, prev_event_id
+            FROM current_state_delta_stream
+            WHERE stream_id > ? AND stream_id <= ? AND type IN (?, ?, ?)
+            ORDER BY stream_id
+            LIMIT ?
+            """,
+            since,
+            upto,
+            *kinds,
+            limit + 1,
+        )
+        page = page_changes(
+            [(int(s), r, t == PLAN_TYPE) for s, r, t, _ in rows], limit, upto
+        )
+        if page.read_whole is not None:
+            rows = await self._db.execute(
+                "activity_usage_changes_at",
+                """
+                SELECT stream_id, room_id, type, prev_event_id
+                FROM current_state_delta_stream
+                WHERE stream_id = ? AND type IN (?, ?, ?)
+                """,
+                page.read_whole,
+                *kinds,
+            )
+            page = _page(
+                [(page.read_whole, r, t == PLAN_TYPE) for _, r, t, _ in rows],
+                page.cursor,
+                False,
+                page.read_whole,
+            )
+        kept = set(page.room_ids)
+        replaced = [
+            prev
+            for s, r, t, prev in rows
+            if t == PLAN_TYPE
+            and prev
+            and r in kept
+            and (page.read_whole is not None or int(s) <= page.cursor)
+        ]
+        return page, await self._plan_activities(replaced)
+
+    async def _plan_activities(self, event_ids: Sequence[str]) -> List[str]:
+        if not event_ids:
+            return []
+        clause, args = self._in("ej.event_id", event_ids)
+        rows = await self._db.execute(
+            "activity_usage_replaced_plans",
+            f"SELECT DISTINCT {_ACTIVITY_ID_SQL} FROM event_json ej WHERE {clause}",
+            *args,
+        )
+        return [a for (a,) in rows if a]
+
+    async def room_activities(self, room_ids: Sequence[str]) -> List[str]:
+        """The activity each room's current plan names, for the rooms that are
+        sessions."""
+        if not room_ids:
+            return []
+        clause, args = self._in("cse.room_id", room_ids)
+        rows = await self._db.execute(
+            "activity_usage_room_activities",
+            f"""
+            SELECT DISTINCT {_ACTIVITY_ID_SQL} FROM current_state_events cse
+            INNER JOIN event_json ej ON ej.event_id = cse.event_id
+            WHERE cse.type = ? AND cse.state_key = '' AND {clause}
+            """,
+            PLAN_TYPE,
+            *args,
+        )
+        return [a for (a,) in rows if a]
+
+    async def activity_ids(self, after: str, limit: int) -> List[str]:
+        """Up to ``limit`` activity ids that sessions name, after ``after``."""
+        rows = await self._db.execute(
+            "activity_usage_activity_ids",
+            f"""
+            SELECT DISTINCT {_ACTIVITY_ID_SQL} AS activity_id
+            FROM current_state_events cse
+            INNER JOIN event_json ej ON ej.event_id = cse.event_id
+            WHERE cse.type = ? AND cse.state_key = ''
+                AND {_ACTIVITY_ID_SQL} > ?
+            ORDER BY activity_id
+            LIMIT ?
+            """,
+            PLAN_TYPE,
+            after,
+            limit,
+        )
+        return [a for (a,) in rows]
+
+    async def totals(self, activity_ids: Sequence[str]) -> List[Dict[str, Any]]:
+        """Whole totals of each activity, in the order given; an activity no
+        session names any more comes back with zeros, so the caller replaces
+        what it held."""
+        if not activity_ids:
+            return []
+        clause, args = self._in(_ACTIVITY_ID_SQL, activity_ids)
+        plans = await self._db.execute(
+            "activity_usage_session_plans",
+            f"""
+            SELECT cse.room_id, ej.json FROM current_state_events cse
+            INNER JOIN event_json ej ON ej.event_id = cse.event_id
+            WHERE cse.type = ? AND cse.state_key = '' AND {clause}
+            """,
+            PLAN_TYPE,
+            *args,
+        )
+        sessions: Dict[str, Session] = {}
+        by_activity: Dict[str, List[Session]] = {a: [] for a in activity_ids}
+        for room, raw in plans:
+            content = _event(raw).get("content")
+            if not isinstance(content, Mapping):
+                continue
+            activity = content.get("activity_id")
+            if activity not in by_activity:
+                continue
+            session = Session(plan=content)
+            sessions[room] = session
+            by_activity[activity].append(session)
+        await self._fill(sessions)
+        return [activity_totals(a, by_activity[a]) for a in activity_ids]
+
+    async def _fill(self, sessions: Dict[str, Session]) -> None:
+        if not sessions:
+            return
+        clause, args = self._in("cse.room_id", list(sessions))
+        rows = await self._db.execute(
+            "activity_usage_session_state",
+            f"""
+            SELECT cse.room_id, cse.type, cse.state_key, ej.json
+            FROM current_state_events cse
+            INNER JOIN event_json ej ON ej.event_id = cse.event_id
+            WHERE cse.type IN (?, ?) AND {clause}
+            """,
+            ROLES_TYPE,
+            SUMMARY_TYPE,
+            *args,
+        )
+        for room, kind, state_key, raw in rows:
+            event = _event(raw)
+            session = sessions[room]
+            if kind == SUMMARY_TYPE:
+                session.summaries[state_key] = event
+            elif state_key == "" and isinstance(event.get("content"), Mapping):
+                session.roles = event["content"]
+                session.roles_ts = _int(event.get("origin_server_ts"))
+
+
+def _event(raw: Any) -> Dict[str, Any]:
+    loaded = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    return loaded if isinstance(loaded, dict) else {}
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+
+class _BadRequest(Exception):
+    pass
+
+
+class _WrongServer(Exception):
+    pass
+
+
+def _arg(request: SynapseRequest, name: str) -> Optional[str]:
+    args: Dict[bytes, list] = dict(request.args or {})
+    values = args.get(name.encode())
+    if not values:
+        return None
+    return values[0].decode("utf-8", "replace")
+
+
+def _limit(request: SynapseRequest) -> int:
+    raw = _arg(request, "limit")
+    if raw is None:
+        return DEFAULT_LIMIT
+    if not raw.isdigit() or not 1 <= int(raw) <= MAX_LIMIT:
+        raise _BadRequest(f"limit must be an integer from 1 to {MAX_LIMIT}")
+    return int(raw)
+
+
+class ActivityUsageResource(Resource):
+    isLeaf = True
+
+    def __init__(self, api: ModuleApi, store: ActivityUsageStore, mode: str) -> None:
+        super().__init__()
+        self._api = api
+        self._auth = api._hs.get_auth()
+        self._store = store
+        self._mode = mode
+
+    def render_GET(self, request: SynapseRequest):
+        run_in_background(self._handle, request)
+        return server.NOT_DONE_YET
+
+    async def _handle(self, request: SynapseRequest) -> None:
+        try:
+            requester = await self._auth.get_user_by_req(request)
+        # silent-ok: the caller's auth failure, answered 401 (logged at INFO)
+        except (
+            MissingClientTokenError,
+            InvalidClientTokenError,
+            InvalidClientCredentialsError,
+            AuthError,
+        ) as e:
+            logger.info("activity_usage: authentication failed: %s", e)
+            respond_with_json(
+                request,
+                401,
+                {"error": "Unauthorized", "errcode": "M_UNAUTHORIZED"},
+                send_cors=True,
+            )
+            return
+        try:
+            if not await self._api.is_user_admin(requester.user.to_string()):
+                respond_with_json(
+                    request,
+                    403,
+                    {"error": "Forbidden: server admin required"},
+                    send_cors=True,
+                )
+                return
+            body = await getattr(self, "_" + self._mode)(request)
+            respond_with_json(request, 200, body, send_cors=True)
+        # silent-ok: the caller's malformed request, answered 400 with the reason
+        except _BadRequest as e:
+            respond_with_json(request, 400, {"error": str(e)}, send_cors=True)
+        # silent-ok: a cursor from another server, refused 409 with the reason
+        except _WrongServer as e:
+            logger.warning("activity_usage: %s", e)
+            respond_with_json(
+                request,
+                409,
+                {"error": str(e), "errcode": "ORG.PANGEA.WRONG_SERVER"},
+                send_cors=True,
+            )
+        except Exception:
+            # The delete check reads a failure as in use (CMS activity-usage
+            # doc), so this must never answer with a count.
+            logger.exception("activity_usage: %s read failed", self._mode)
+            respond_with_json(
+                request, 500, {"error": "Internal server error"}, send_cors=True
+            )
+
+    async def _in_use(self, request: SynapseRequest) -> Dict[str, Any]:
+        activity_id = _arg(request, "activity_id")
+        if not activity_id:
+            raise _BadRequest("activity_id is required")
+        return {
+            "activity_id": activity_id,
+            "session_rooms": await self._store.session_rooms(activity_id),
+        }
+
+    async def _changes(self, request: SynapseRequest) -> Dict[str, Any]:
+        raw = _arg(request, "since")
+        limit = _limit(request)
+        written_up_to = self._store.written_up_to()
+        here = self._api.server_name
+        if raw is None:
+            return {"resync": True, "cursor": format_cursor(here, written_up_to)}
+        parsed = parse_cursor(raw)
+        if parsed is None:
+            raise _BadRequest("since must be a cursor this endpoint returned")
+        server_name, since = parsed
+        if server_name != here:
+            raise _WrongServer(
+                f"since is a cursor from {server_name}, not from this server ({here})"
+            )
+        lost = since <= written_up_to and await self._store.state_lost_before(since)
+        if not cursor_is_current(since, written_up_to, lost):
+            logger.warning(
+                "activity_usage: cursor %s does not fit (written up to %s, "
+                "changes lost: %s); the caller starts over",
+                since,
+                written_up_to,
+                lost,
+            )
+            return {"resync": True, "cursor": format_cursor(here, written_up_to)}
+        upto = min(written_up_to, since + CHANGE_WINDOW)
+        page, replaced = await self._store.changes(since, upto, limit)
+        current = await self._store.room_activities(page.room_ids)
+        activities = sorted(set(current) | set(replaced))
+        return {
+            "resync": False,
+            "activities": await self._store.totals(activities),
+            "cursor": format_cursor(here, page.cursor),
+            "caught_up": page.caught_up and upto == written_up_to,
+        }
+
+    async def _activities(self, request: SynapseRequest) -> Dict[str, Any]:
+        limit = _limit(request)
+        after = _arg(request, "after") or ""
+        ids = await self._store.activity_ids(after, limit)
+        return {
+            "activities": await self._store.totals(ids),
+            "next_after": ids[-1] if len(ids) == limit else None,
+        }
+
+
+def register_activity_usage(api: ModuleApi) -> ActivityUsageStore:
+    store = ActivityUsageStore(api)
+    for mode in ("in_use", "changes", "activities"):
+        api.register_web_resource(
+            path=PATH + mode, resource=ActivityUsageResource(api, store, mode)
+        )
+    return store

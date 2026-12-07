@@ -9,7 +9,7 @@ description: "The three reads that tell the CMS how each activity is used: wheth
 
 ## Purpose
 
-The team needs to know how each activity is used. Before deleting an activity, the CMS must know whether any session still names it. To rank activities on the CMS Review page, the team needs to know how often learners play and finish each one, and how they do. Each session room holds all of this in its state. This module gives the CMS three reads over every session room on the server, with or without a course link. All return totals per activity, never who played. How the CMS uses them is the CMS [activity usage](../../../cms/.github/instructions/activity-usage.instructions.md) doc.
+The team needs to know how each activity is used. Before deleting an activity, the CMS must know whether any session still names it. To rank activities on the CMS Review page, the team needs to know how often learners play and finish each one, and how they do. Each session room holds all of this in its state. This module gives the CMS three reads over every session room on the server, with or without a course link. All return totals per activity, never who played. How the CMS uses them is the CMS [activity usage](https://github.com/pangeachat/cms/blob/main/.github/instructions/activity-usage.instructions.md) doc.
 
 ## Who may call
 

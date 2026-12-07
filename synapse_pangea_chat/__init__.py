@@ -9,6 +9,7 @@ from synapse.events import EventBase
 from synapse.module_api import ModuleApi
 
 from synapse_pangea_chat.activity_session_previews import ActivitySessionPreviews
+from synapse_pangea_chat.activity_usage import register_activity_usage
 from synapse_pangea_chat.analytics_forward import (
     CONFIG_KEY as ANALYTICS_FORWARD_CONFIG_KEY,
 )
@@ -575,6 +576,11 @@ class PangeaChat:
         # Which course spaces and unclaimed courses use each quest, read by
         # the CMS content review (quest-courses.instructions.md).
         self.quest_courses = register_quest_courses(api, config, course_claim_store)
+
+        # --- Activity Usage ---
+        # Whether any session names an activity, and each activity's play and
+        # completion totals, read by the CMS (activity-usage.instructions.md).
+        self.activity_usage = register_activity_usage(api)
 
         # --- Course Member Emails ---
         # Registered only when enabled, so the path does not exist otherwise.

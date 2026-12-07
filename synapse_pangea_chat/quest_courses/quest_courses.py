@@ -223,6 +223,31 @@ def _plans_sql(where: str) -> str:
     """
 
 
+async def state_lost_before(db: Any, cursor: int) -> bool:
+    """Whether state was written after ``cursor`` but before the oldest
+    change still kept, so its changes are gone. Shared with every read that
+    follows Synapse's state-change record from a cursor (activity_usage)."""
+    rows = await db.execute(
+        "state_changes_oldest_kept",
+        "SELECT MIN(stream_id) FROM current_state_delta_stream",
+    )
+    oldest = rows[0][0] if rows else None
+    if oldest is None or cursor >= int(oldest):
+        return False
+    lost = await db.execute(
+        "state_changes_state_in_gap",
+        """
+        SELECT 1 FROM events
+        WHERE stream_ordering > ? AND stream_ordering < ?
+            AND state_key IS NOT NULL
+        LIMIT 1
+        """,
+        cursor,
+        int(oldest),
+    )
+    return bool(lost)
+
+
 class QuestCoursesStore:
     def __init__(
         self,
@@ -247,27 +272,7 @@ class QuestCoursesStore:
         return self._main.get_room_max_stream_ordering()
 
     async def state_lost_before(self, cursor: int) -> bool:
-        """Whether state was written after ``cursor`` but before the oldest
-        change still kept, so its changes are gone."""
-        rows = await self._db.execute(
-            "quest_courses_oldest_kept",
-            "SELECT MIN(stream_id) FROM current_state_delta_stream",
-        )
-        oldest = rows[0][0] if rows else None
-        if oldest is None or cursor >= int(oldest):
-            return False
-        lost = await self._db.execute(
-            "quest_courses_state_in_gap",
-            """
-            SELECT 1 FROM events
-            WHERE stream_ordering > ? AND stream_ordering < ?
-                AND state_key IS NOT NULL
-            LIMIT 1
-            """,
-            cursor,
-            int(oldest),
-        )
-        return bool(lost)
+        return await state_lost_before(self._db, cursor)
 
     async def changes(self, since: int, upto: int, limit: int) -> ChangePage:
         """Changes to course plans, room names and memberships: the plan says
