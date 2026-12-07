@@ -40,21 +40,33 @@ def event(sender, content, ts=0):
 VOCAB_A = {"lemma": "casa", "type": "vocab", "cat": "NOUN", "times_used": 3}
 VOCAB_A_AGAIN = {"lemma": "casa", "type": "vocab", "cat": "noun", "times_used": 1}
 VOCAB_B = {"lemma": "casa", "type": "vocab", "cat": "", "times_used": 1}
+VOCAB_A_CAPITAL = {"lemma": "Casa", "type": "vocab", "cat": "NOUN", "times_used": 1}
 MORPH = {"lemma": "Past", "type": "morph", "cat": "Tense", "times_used": 2}
 
 
 class TestCard(unittest.TestCase):
     def test_xp_is_every_use_and_words_are_distinct_vocab(self) -> None:
-        card = card_from_uses([VOCAB_A, VOCAB_A_AGAIN, VOCAB_B, MORPH])
+        card = card_from_uses([VOCAB_A, VOCAB_A_AGAIN, VOCAB_A_CAPITAL, VOCAB_B, MORPH])
         assert card is not None
-        self.assertEqual(card.xp, 7)
-        # casa/noun (twice, category case ignored) and casa/other.
+        self.assertEqual(card.xp, 8)
+        # casa/noun (three times, case ignored as the app's key does) and
+        # casa/other.
         self.assertEqual(card.vocab_words, 2)
 
     def test_a_list_the_app_cannot_read_is_no_card(self) -> None:
         self.assertIsNone(card_from_uses("nope"))
         self.assertIsNone(card_from_uses([{"times_used": "3"}]))
         self.assertIsNone(card_from_uses([3]))
+        # The app fails the whole card on an unknown type or a missing lemma.
+        self.assertIsNone(card_from_uses([VOCAB_A, {"lemma": "x", "type": "?"}]))
+        self.assertIsNone(card_from_uses([{"type": "vocab"}]))
+
+    def test_a_null_category_falls_back_to_categories(self) -> None:
+        entry = {"lemma": "ir", "type": "vocab", "cat": None, "categories": ["VERB"]}
+        same = {"lemma": "ir", "type": "vocab", "cat": "verb"}
+        card = card_from_uses([entry, same])
+        assert card is not None
+        self.assertEqual(card.vocab_words, 1)
 
 
 class TestLearnerCard(unittest.TestCase):
@@ -97,8 +109,8 @@ class TestTotals(unittest.TestCase):
                 roles=roles(seat(ANA, finished=False), seat(ANA, camel=True)),
                 roles_ts=9,
             ),
-            # Only the bot: not started.
-            Session(plan={"activity_id": "a"}, roles=roles(seat(BOT)), roles_ts=7),
+            # Only the bot: not started, and not when it was last played.
+            Session(plan={"activity_id": "a"}, roles=roles(seat(BOT)), roles_ts=11),
             # No seats, no course: still a session room.
             Session(plan={"activity_id": "a"}),
         ]

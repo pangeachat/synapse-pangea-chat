@@ -312,6 +312,37 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         again = self.changes(admin, start["cursor"])
         self.assertIn(activity, [a["activity_id"] for a in again["activities"]])
 
+        # A page of one change at a time still reaches every activity, and
+        # the full read pages one activity at a time.
+        more = [f"{activity}-{i}" for i in range(3)]
+        for other in more:
+            self.seats(
+                ana, self.session(ana, other, None), seat(ana_id, "r", False, False)
+            )
+        cursor = start["cursor"]
+        paged: Dict[str, Any] = {}
+        for _ in range(100):
+            page = self.ok(self.call("changes", admin, {"since": cursor, "limit": "1"}))
+            paged.update({a["activity_id"]: a for a in page["activities"]})
+            cursor = page["cursor"]
+            if page["caught_up"]:
+                break
+        self.assertTrue(set(more) <= set(paged), paged)
+        after: Optional[str] = None
+        listed: List[str] = []
+        for _ in range(500):
+            params = {"limit": "1"} if after is None else {"limit": "1", "after": after}
+            page = self.ok(self.call("activities", admin, params))
+            listed += [a["activity_id"] for a in page["activities"]]
+            after = page["next_after"]
+            if after is None:
+                break
+        self.assertEqual(sorted(listed), listed)
+        self.assertTrue({activity, *more} <= set(listed))
+        for limit in ("0", "x", "\u00b2", "1001"):
+            r = self.call("activities", admin, {"limit": limit})
+            self.assertEqual(r.status_code, 400, (limit, r.text))
+
         ahead = self.changes(admin, f"{SERVER_NAME}/{10**15}")
         self.assertTrue(ahead["resync"])
         bad = self.call("changes", admin, {"since": "x"})

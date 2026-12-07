@@ -73,6 +73,8 @@ SUMMARY_TYPE = "pangea.activity_summary"
 ROOM_SLOT = "analytics"
 # The state key prefix of one learner's own use (client#9710).
 LEARNER_SLOT_PREFIX = "analytics:"
+# The construct types the app's card reads (client ``ConstructTypeEnum``).
+CARD_TYPES = ("vocab", "morph")
 
 DEFAULT_LIMIT = 200
 MAX_LIMIT = 1000
@@ -144,8 +146,10 @@ def card_from_uses(raw: Any) -> Optional[Card]:
     """One learner's use list as the app's end-of-session card counts it
     (client ``ActivitySummaryAnalyticsModel``): XP is every construct's
     ``times_used``; vocabulary words are the different vocab constructs, by
-    lemma and category (lower-cased, ``other`` when empty). ``None`` when the
-    list is not one the app reads."""
+    the app's own key (``ConstructIdentifier.string``: lemma and category,
+    lower-cased, the category ``other`` when empty). ``None`` when the app
+    could not read the list, which shows no card: an entry with an unknown
+    type or no lemma fails the whole card there (``fromJson`` throws)."""
     if not isinstance(raw, list):
         return None
     xp = 0
@@ -154,16 +158,19 @@ def card_from_uses(raw: Any) -> Optional[Card]:
         if not isinstance(entry, Mapping):
             return None
         points = _int(entry.get("times_used", 0))
-        if points is None:
+        lemma = entry.get("lemma")
+        kind = entry.get("type")
+        if points is None or not isinstance(lemma, str) or kind not in CARD_TYPES:
             return None
         xp += points
-        lemma = entry.get("lemma")
-        if entry.get("type") == "vocab" and isinstance(lemma, str):
-            category = entry.get("cat", entry.get("categories"))
+        if kind == "vocab":
+            category = entry.get("cat")
+            if category is None:
+                category = entry.get("categories")
             if isinstance(category, list):
                 category = category[0] if category else None
             category = category.lower() if isinstance(category, str) else ""
-            vocab.add((lemma, category or "other"))
+            vocab.add((lemma.lower(), category or "other"))
     return Card(xp, len(vocab))
 
 
@@ -214,11 +221,13 @@ def activity_totals(activity_id: str, sessions: Iterable[Session]) -> Dict[str, 
         course = session.plan.get("source_course_id")
         if isinstance(course, str) and course:
             courses.add(course)
-        if session.roles is not None and session.roles_ts is not None:
-            last_played = max(last_played or 0, session.roles_ts)
         seats = _learner_seats(session.roles)
         if seats:
             started += 1
+            # Only a session a learner played: a seat the bot alone holds is
+            # not play.
+            if session.roles_ts is not None:
+                last_played = max(last_played or 0, session.roles_ts)
         for user, seat in seats.items():
             if _finished(seat):
                 finished += 1
@@ -396,7 +405,8 @@ class ActivityUsageStore:
         plans = await self._db.execute(
             "activity_usage_session_plans",
             f"""
-            SELECT cse.room_id, ej.json FROM current_state_events cse
+            SELECT cse.room_id, {_ACTIVITY_ID_SQL}, ej.json
+            FROM current_state_events cse
             INNER JOIN event_json ej ON ej.event_id = cse.event_id
             WHERE cse.type = ? AND cse.state_key = '' AND {clause}
             """,
@@ -405,12 +415,11 @@ class ActivityUsageStore:
         )
         sessions: Dict[str, Session] = {}
         by_activity: Dict[str, List[Session]] = {a: [] for a in activity_ids}
-        for room, raw in plans:
+        # The activity id as the SQL read it, so a room counts here exactly
+        # when the live read and the id paging count it.
+        for room, activity, raw in plans:
             content = _event(raw).get("content")
-            if not isinstance(content, Mapping):
-                continue
-            activity = content.get("activity_id")
-            if activity not in by_activity:
+            if not isinstance(content, Mapping) or activity not in by_activity:
                 continue
             session = Session(plan=content)
             sessions[room] = session
@@ -474,7 +483,7 @@ def _limit(request: SynapseRequest) -> int:
     raw = _arg(request, "limit")
     if raw is None:
         return DEFAULT_LIMIT
-    if not raw.isdigit() or not 1 <= int(raw) <= MAX_LIMIT:
+    if not (raw.isascii() and raw.isdigit()) or not 1 <= int(raw) <= MAX_LIMIT:
         raise _BadRequest(f"limit must be an integer from 1 to {MAX_LIMIT}")
     return int(raw)
 
