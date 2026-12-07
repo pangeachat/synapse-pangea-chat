@@ -50,6 +50,7 @@ from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
 from synapse.storage.database import make_in_list_sql_clause
+from synapse.storage.engines import PostgresEngine
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
@@ -62,7 +63,9 @@ from synapse_pangea_chat.quest_courses.quest_courses import (
     page_changes,
     parse_cursor,
     state_lost_before,
+    state_lost_before_txn,
 )
+from synapse_pangea_chat.schema_lock import lock_schema
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.activity_usage")
 
@@ -312,10 +315,46 @@ def activity_totals(activity_id: str, sessions: Iterable[Session]) -> Dict[str, 
 _ACTIVITY_ID_SQL = "json_extract_path_text(ej.json::json, 'content', 'activity_id')"
 
 
+# The module's own record of which activity each session room's plan names,
+# so no read scans every room's state: Synapse has no index on a plan's
+# activity id, nor on the session room type (``room_stats_state.room_type``
+# is unindexed, and older session rooms carry none). Kept current from
+# Synapse's record of state changes before every read, and rebuilt whole
+# when that record no longer reaches back to where it stopped.
+_CREATE_SESSION_ROOMS_SQL = """
+    CREATE TABLE IF NOT EXISTS pangea_activity_session_room (
+        room_id TEXT PRIMARY KEY,
+        activity_id TEXT NOT NULL
+    )
+"""
+_CREATE_SESSION_ROOMS_INDEX_SQL = """
+    CREATE INDEX IF NOT EXISTS pangea_activity_session_room_activity
+    ON pangea_activity_session_room (activity_id)
+"""
+# One row: the stream position the record is current up to.
+_CREATE_POSITION_SQL = """
+    CREATE TABLE IF NOT EXISTS pangea_activity_session_room_position (
+        lock CHAR(1) NOT NULL DEFAULT 'X' UNIQUE CHECK (lock = 'X'),
+        position BIGINT NOT NULL
+    )
+"""
+# Serialises the catch-up across Synapse's processes; distinct from the
+# module's other advisory keys (schema_lock.py).
+_CATCH_UP_LOCK_KEY = 741882941
+
+_PLANS_SQL = f"""
+    SELECT cse.room_id, {_ACTIVITY_ID_SQL}
+    FROM current_state_events cse
+    INNER JOIN event_json ej ON ej.event_id = cse.event_id
+    WHERE cse.type = ? AND cse.state_key = ''
+"""
+
+
 class ActivityUsageStore:
     def __init__(self, api: ModuleApi) -> None:
         self._main = api._hs.get_datastores().main
         self._db = self._main.db_pool
+        self._ready = False
 
     def _in(self, column: str, values: Sequence[str]) -> Tuple[str, List[Any]]:
         clause, args = make_in_list_sql_clause(self._db.engine, column, values)
@@ -327,19 +366,88 @@ class ActivityUsageStore:
     async def state_lost_before(self, cursor: int) -> bool:
         return await state_lost_before(self._db, cursor)
 
+    async def _ensure(self) -> None:
+        if self._ready:
+            return
+
+        def create(txn: Any) -> None:
+            lock_schema(txn)
+            txn.execute(_CREATE_SESSION_ROOMS_SQL)
+            txn.execute(_CREATE_SESSION_ROOMS_INDEX_SQL)
+            txn.execute(_CREATE_POSITION_SQL)
+
+        await self._db.runInteraction("activity_usage_create", create)
+        self._ready = True
+
+    async def catch_up(self) -> None:
+        """Bring the session room record up to everything Synapse has
+        written. Every read calls this first, so a session started a moment
+        ago counts."""
+        await self._ensure()
+        upto = self.written_up_to()
+        await self._db.runInteraction(
+            "activity_usage_catch_up", self._catch_up_txn, upto
+        )
+
+    def _catch_up_txn(self, txn: Any, upto: int) -> None:
+        if isinstance(self._db.engine, PostgresEngine):
+            txn.execute("SELECT pg_advisory_xact_lock(?)", (_CATCH_UP_LOCK_KEY,))
+        txn.execute("SELECT position FROM pangea_activity_session_room_position")
+        row = txn.fetchone()
+        # A record ahead of what Synapse has written (a restored database) is
+        # rebuilt too.
+        if row is None or int(row[0]) > upto or state_lost_before_txn(txn, int(row[0])):
+            if row is not None:
+                logger.warning(
+                    "activity_usage: the state-change record no longer reaches "
+                    "position %s; rebuilding the session room record",
+                    row[0],
+                )
+            # Whole: every room's current plan. Later changes replay
+            # harmlessly, since each one rereads the room's current plan.
+            txn.execute("DELETE FROM pangea_activity_session_room")
+            txn.execute(
+                "INSERT INTO pangea_activity_session_room (room_id, activity_id) "
+                f"SELECT * FROM ({_PLANS_SQL}) p(room_id, activity_id) "
+                "WHERE activity_id IS NOT NULL AND activity_id <> ''",
+                (PLAN_TYPE,),
+            )
+        elif int(row[0]) < upto:
+            txn.execute(
+                """
+                SELECT DISTINCT room_id FROM current_state_delta_stream
+                WHERE stream_id > ? AND stream_id <= ? AND type = ?
+                """,
+                (int(row[0]), upto, PLAN_TYPE),
+            )
+            rooms = [room for (room,) in txn.fetchall()]
+            if rooms:
+                clause, args = self._in("room_id", rooms)
+                txn.execute(
+                    f"DELETE FROM pangea_activity_session_room WHERE {clause}",
+                    args,
+                )
+                clause, args = self._in("cse.room_id", rooms)
+                txn.execute(
+                    "INSERT INTO pangea_activity_session_room (room_id, activity_id) "
+                    f"SELECT * FROM ({_PLANS_SQL} AND {clause}) p(room_id, activity_id) "
+                    "WHERE activity_id IS NOT NULL AND activity_id <> ''",
+                    (PLAN_TYPE, *args),
+                )
+        else:
+            return
+        txn.execute("DELETE FROM pangea_activity_session_room_position")
+        txn.execute(
+            "INSERT INTO pangea_activity_session_room_position (position) VALUES (?)",
+            (upto,),
+        )
+
     async def session_rooms(self, activity_id: str) -> int:
-        """Session rooms naming the activity now, finished or not. Reads every
-        room's plan: no index covers a plan's activity id (the doc's open
-        question on cost)."""
+        """Session rooms naming the activity now, finished or not."""
+        await self.catch_up()
         rows = await self._db.execute(
             "activity_usage_in_use",
-            f"""
-            SELECT COUNT(*) FROM current_state_events cse
-            INNER JOIN event_json ej ON ej.event_id = cse.event_id
-            WHERE cse.type = ? AND cse.state_key = ''
-                AND {_ACTIVITY_ID_SQL} = ?
-            """,
-            PLAN_TYPE,
+            "SELECT COUNT(*) FROM pangea_activity_session_room WHERE activity_id = ?",
             activity_id,
         )
         return int(rows[0][0])
@@ -409,18 +517,14 @@ class ActivityUsageStore:
 
     async def room_activities(self, room_ids: Sequence[str]) -> List[str]:
         """The activity each room's current plan names, for the rooms that are
-        sessions."""
+        sessions. The caller has caught the record up."""
         if not room_ids:
             return []
-        clause, args = self._in("cse.room_id", room_ids)
+        clause, args = self._in("room_id", room_ids)
         rows = await self._db.execute(
             "activity_usage_room_activities",
-            f"""
-            SELECT DISTINCT {_ACTIVITY_ID_SQL} FROM current_state_events cse
-            INNER JOIN event_json ej ON ej.event_id = cse.event_id
-            WHERE cse.type = ? AND cse.state_key = '' AND {clause}
-            """,
-            PLAN_TYPE,
+            "SELECT DISTINCT activity_id FROM pangea_activity_session_room "
+            f"WHERE {clause}",
             *args,
         )
         return listable([a for (a,) in rows])
@@ -429,18 +533,15 @@ class ActivityUsageStore:
         """Up to ``limit`` activity ids that sessions name, after ``after``,
         before any is left out as not ``listable``: the caller pages on the
         last one read."""
+        await self.catch_up()
         rows = await self._db.execute(
             "activity_usage_activity_ids",
-            f"""
-            SELECT DISTINCT {_ACTIVITY_ID_SQL} AS activity_id
-            FROM current_state_events cse
-            INNER JOIN event_json ej ON ej.event_id = cse.event_id
-            WHERE cse.type = ? AND cse.state_key = ''
-                AND {_ACTIVITY_ID_SQL} > ?
+            """
+            SELECT DISTINCT activity_id FROM pangea_activity_session_room
+            WHERE activity_id > ?
             ORDER BY activity_id
             LIMIT ?
             """,
-            PLAN_TYPE,
             after,
             limit,
         )
@@ -449,25 +550,27 @@ class ActivityUsageStore:
     async def totals(self, activity_ids: Sequence[str]) -> List[Dict[str, Any]]:
         """Whole totals of each activity, in the order given; an activity no
         session names any more comes back with zeros, so the caller replaces
-        what it held."""
+        what it held. The caller has caught the record up."""
         if not activity_ids:
             return []
-        clause, args = self._in(_ACTIVITY_ID_SQL, activity_ids)
+        clause, args = self._in("r.activity_id", activity_ids)
         plans = await self._db.execute(
             "activity_usage_session_plans",
             f"""
-            SELECT cse.room_id, {_ACTIVITY_ID_SQL}, ej.json
-            FROM current_state_events cse
+            SELECT r.room_id, r.activity_id, ej.json
+            FROM pangea_activity_session_room r
+            INNER JOIN current_state_events cse
+                ON cse.room_id = r.room_id AND cse.type = ? AND cse.state_key = ''
             INNER JOIN event_json ej ON ej.event_id = cse.event_id
-            WHERE cse.type = ? AND cse.state_key = '' AND {clause}
+            WHERE {clause}
             """,
             PLAN_TYPE,
             *args,
         )
         sessions: Dict[str, Session] = {}
         by_activity: Dict[str, List[Session]] = {a: [] for a in activity_ids}
-        # The activity id as the SQL read it, so a room counts here exactly
-        # when the live read and the id paging count it.
+        # The activity id as the record holds it, so a room counts here
+        # exactly when the live read and the id paging count it.
         for room, activity, raw in plans:
             content = _event(raw).get("content")
             if not isinstance(content, Mapping) or activity not in by_activity:
@@ -674,6 +777,7 @@ class ActivityUsageResource(Resource):
             )
             return {"resync": True, "cursor": format_cursor(here, written_up_to)}
         upto = min(written_up_to, since + CHANGE_WINDOW)
+        await self._store.catch_up()
         page, replaced = await self._store.changes(since, upto, limit)
         current = await self._store.room_activities(page.room_ids)
         activities = sorted(set(current) | set(replaced))

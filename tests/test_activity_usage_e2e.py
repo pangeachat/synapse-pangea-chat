@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
+import psycopg2
 import requests
 
 from tests.base_e2e import SERVER_NAME, BaseSynapseE2ETest
@@ -326,6 +327,33 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
             },
         )
         self.assertFalse([a for a in found if " " in a or ":" in a], found)
+
+    async def test_the_session_room_record_rebuilds_when_it_cannot_follow(
+        self,
+    ) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, ana = await self.new_user("ana")
+        activity = f"record-{self.tag}"
+        self.session(ana, activity, None)
+        self.assertEqual(self.in_use(admin, activity), 1)
+        # A record that lost a room and stands ahead of the server (as after
+        # a database restore) is rebuilt whole on the next read.
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM pangea_activity_session_room WHERE activity_id = %s",
+                (activity,),
+            )
+            cur.execute(
+                "UPDATE pangea_activity_session_room_position SET position = %s",
+                (10**15,),
+            )
+        self.assertEqual(self.in_use(admin, activity), 1)
+        # A plan removed from a room drops it from the record.
+        room = self.session(ana, activity, None)
+        self.assertEqual(self.in_use(admin, activity), 2)
+        self.put(ana, room, PLAN, "", {})
+        self.assertEqual(self.in_use(admin, activity), 1)
 
     async def test_a_plan_moved_to_another_activity_reports_both(self) -> None:
         await self.setup_server()

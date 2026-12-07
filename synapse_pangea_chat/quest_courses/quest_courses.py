@@ -223,29 +223,29 @@ def _plans_sql(where: str) -> str:
     """
 
 
-async def state_lost_before(db: Any, cursor: int) -> bool:
+def state_lost_before_txn(txn: Any, cursor: int) -> bool:
     """Whether state was written after ``cursor`` but before the oldest
     change still kept, so its changes are gone. Shared with every read that
     follows Synapse's state-change record from a cursor (activity_usage)."""
-    rows = await db.execute(
-        "state_changes_oldest_kept",
-        "SELECT MIN(stream_id) FROM current_state_delta_stream",
-    )
-    oldest = rows[0][0] if rows else None
+    txn.execute("SELECT MIN(stream_id) FROM current_state_delta_stream")
+    row = txn.fetchone()
+    oldest = row[0] if row else None
     if oldest is None or cursor >= int(oldest):
         return False
-    lost = await db.execute(
-        "state_changes_state_in_gap",
+    txn.execute(
         """
         SELECT 1 FROM events
         WHERE stream_ordering > ? AND stream_ordering < ?
             AND state_key IS NOT NULL
         LIMIT 1
         """,
-        cursor,
-        int(oldest),
+        (cursor, int(oldest)),
     )
-    return bool(lost)
+    return txn.fetchone() is not None
+
+
+async def state_lost_before(db: Any, cursor: int) -> bool:
+    return await db.runInteraction("state_changes_lost", state_lost_before_txn, cursor)
 
 
 class QuestCoursesStore:
