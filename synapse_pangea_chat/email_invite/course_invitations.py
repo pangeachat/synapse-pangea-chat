@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -17,6 +18,11 @@ from synapse.util.threepids import canonicalise_email
 
 from synapse_pangea_chat.email_invite.course_claims import admin_code_digest
 from synapse_pangea_chat.schema_lock import lock_schema
+
+# A request key is returned to its claimant only when it is an identifier such
+# as ``conference-signup:<id>`` or a record id: a caller may prepare under any
+# text, and a key that could hold an address is not the claimant's to read.
+SHAREABLE_REQUEST_KEY = re.compile(r"[A-Za-z0-9:_-]{1,200}")
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS pangea_course_invitation (
@@ -264,6 +270,40 @@ class CourseInvitationStore:
 
         rows = await self.db.runInteraction("pangea_invitation_for_emails", select)
         return [r for r in rows if canonicalise_email(r["requested_email"]) in wanted]
+
+    async def claimed_by(self, user):
+        """The course invitations ``user`` claimed to completion, oldest first:
+        each one's id, course room, completion time and the request key its
+        caller prepared it under, which names the request the course was built
+        for (``None`` unless it is a plain identifier, see
+        ``SHAREABLE_REQUEST_KEY``). An additional-instructor invitation is not a
+        course claim and is left out, as is one revoked after its claim. Never
+        the address."""
+        await self.ensure()
+
+        def select(txn):
+            txn.execute(
+                "SELECT request_key, "
+                + SELECT[len("SELECT ") :]
+                + "WHERE claimant = ? AND status = 'completed'"
+                + " ORDER BY completed_at_ms, invitation_id",
+                (user,),
+            )
+            return [(r[0], self.row(r[1:])) for r in txn.fetchall()]
+
+        rows = await self.db.runInteraction("pangea_invitation_claimed_by", select)
+        return [
+            {
+                "invitation_id": r["invitation_id"],
+                "room_id": r["room_id"],
+                "completed_at_ms": r["completed_at_ms"],
+                "request_key": (
+                    key if key and SHAREABLE_REQUEST_KEY.fullmatch(key) else None
+                ),
+            }
+            for key, r in rows
+            if invitation_kind(r) == "course"
+        ]
 
     async def reserve_creation(self, invitation_id, user):
         await self.ensure()
