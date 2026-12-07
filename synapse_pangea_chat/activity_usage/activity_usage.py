@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import (
     Any,
     Dict,
+    FrozenSet,
     Iterable,
     List,
     Mapping,
@@ -94,6 +96,9 @@ class Session:
     roles: Optional[Mapping[str, Any]] = None
     roles_ts: Optional[int] = None
     summaries: Dict[str, Mapping[str, Any]] = field(default_factory=dict)
+    # Everyone who has ever joined the room. A seat whose holder never
+    # joined (placed ahead of a join that then failed) is not a learner's.
+    joined: FrozenSet[str] = frozenset()
 
 
 def _int(value: Any) -> Optional[int]:
@@ -101,10 +106,11 @@ def _int(value: Any) -> Optional[int]:
 
 
 def _learner_seats(
-    roles: Optional[Mapping[str, Any]],
+    roles: Optional[Mapping[str, Any]], joined: FrozenSet[str]
 ) -> Dict[str, Mapping[str, Any]]:
-    """Each learner's seat, by learner; the bot is never a learner. A learner
-    holding two seats counts once, finished if either seat is."""
+    """Each learner's seat, by learner: a seat held by someone who joined the
+    room. The bot is never a learner. A learner holding two seats counts
+    once, at the furthest either reached."""
     seats = roles.get("roles") if isinstance(roles, Mapping) else None
     out: Dict[str, Mapping[str, Any]] = {}
     if not isinstance(seats, Mapping):
@@ -113,7 +119,11 @@ def _learner_seats(
         if not isinstance(seat, Mapping):
             continue
         user = seat.get("user_id", seat.get("userId"))
-        if not isinstance(user, str) or is_probable_bot_user_id(user):
+        if (
+            not isinstance(user, str)
+            or user not in joined
+            or is_probable_bot_user_id(user)
+        ):
             continue
         if user not in out or _progress(seat) > _progress(out[user]):
             out[user] = seat
@@ -142,70 +152,109 @@ class Card:
         self.vocab_words = vocab_words
 
 
+class _Unreadable(Exception):
+    """A use the app's ``fromJson`` throws on: it then shows no card from
+    the whole map the use is in."""
+
+
+def _construct_key(entry: Any) -> Tuple[str, int]:
+    """One use as the app reads it (client ``ConstructIdentifier.fromJson``
+    and ``ConstructUsage``): its key, ``ConstructIdentifier.string``, and its
+    XP."""
+    if not isinstance(entry, Mapping):
+        raise _Unreadable()
+    kind = entry.get("type")
+    lemma = entry.get("lemma")
+    if kind not in CARD_TYPES or not isinstance(lemma, str):
+        raise _Unreadable()
+    # ``json['cat'] ?? json['categories']``; a list gives its first item,
+    # which must be text or null; any other value is no category.
+    category = entry.get("cat")
+    if category is None:
+        category = entry.get("categories")
+    if isinstance(category, list):
+        if not category:
+            raise _Unreadable()
+        category = category[0]
+        if category is not None and not isinstance(category, str):
+            raise _Unreadable()
+    if not isinstance(category, str) or category == "":
+        category = "other"
+    # ``as int? ?? 0``: null is 0, anything but a whole number throws.
+    points = entry.get("times_used")
+    if points is None:
+        points = 0
+    if _int(points) is None:
+        raise _Unreadable()
+    return f"{lemma}:{kind}-{category}".lower(), points
+
+
+def _card(uses: Any) -> Card:
+    if not isinstance(uses, list):
+        raise _Unreadable()
+    # The app keys each use by ``ConstructIdentifier.string``, so a later use
+    # with the same key replaces an earlier one, XP included.
+    by_key: Dict[str, Tuple[int, str]] = {}
+    for entry in uses:
+        key, points = _construct_key(entry)
+        by_key[key] = (points, entry["type"])
+    words = sum(1 for _, kind in by_key.values() if kind == "vocab")
+    return Card(sum(points for points, _ in by_key.values()), words)
+
+
 def card_from_uses(raw: Any) -> Optional[Card]:
     """One learner's use list as the app's end-of-session card counts it
-    (client ``ActivitySummaryAnalyticsModel``): XP is every construct's
-    ``times_used``; vocabulary words are the different vocab constructs, by
-    the app's own key (``ConstructIdentifier.string``: lemma and category,
-    lower-cased, the category ``other`` when empty). ``None`` when the app
-    could not read the list, which shows no card: an entry with an unknown
-    type or no lemma fails the whole card there (``fromJson`` throws)."""
-    if not isinstance(raw, list):
+    (client ``ActivitySummaryAnalyticsModel``): XP is the ``times_used`` of
+    each different construct; vocabulary words are the different vocab
+    constructs. ``None`` when the app could not read the list."""
+    try:
+        return _card(raw)
+    except _Unreadable:
         return None
-    xp = 0
-    vocab: Set[Tuple[str, str]] = set()
-    for entry in raw:
-        if not isinstance(entry, Mapping):
-            return None
-        points = _int(entry.get("times_used", 0))
-        lemma = entry.get("lemma")
-        kind = entry.get("type")
-        if points is None or not isinstance(lemma, str) or kind not in CARD_TYPES:
-            return None
-        xp += points
-        if kind == "vocab":
-            category = entry.get("cat")
-            if category is None:
-                category = entry.get("categories")
-            if isinstance(category, list):
-                category = category[0] if category else None
-            category = category.lower() if isinstance(category, str) else ""
-            vocab.add((lemma.lower(), category or "other"))
-    return Card(xp, len(vocab))
+
+
+def cards(raw: Any) -> Optional[Dict[str, Card]]:
+    """A whole ``{learner: uses}`` map read as the app reads it: one use it
+    cannot read fails the map, and so every card in it (``fromJson``)."""
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        return {user: _card(uses) for user, uses in raw.items()}
+    except _Unreadable:
+        return None
 
 
 def learner_card(
     summaries: Mapping[str, Mapping[str, Any]], user: str
 ) -> Optional[Card]:
-    """A learner's end-of-session card, as the app picks it: their own slot,
-    written by themself; else the room's shared slot; else, in a room older
-    than the shared slot, the newest per-language summary that names them
-    (the same map under ``analytics``)."""
+    """A learner's end-of-session card, as the app picks it
+    (``activitySummaryAnalytics``): their own slot, written by themself; else
+    the room's shared slot when the app can read it; else, in a room older
+    than the shared slot, the newest per-language summary whose map names
+    them and can be read. The app picks the older summary by the viewer's own
+    language; with no viewer, the newest stands in."""
     own = summaries.get(LEARNER_SLOT_PREFIX + user)
     if own is not None and own.get("sender") == user:
-        content = own.get("content")
-        if isinstance(content, Mapping):
-            card = card_from_uses(content.get(user))
-            if card is not None:
-                return card
+        mine = cards(own.get("content"))
+        if mine is not None and user in mine:
+            return mine[user]
     shared = summaries.get(ROOM_SLOT)
     if shared is not None:
-        content = shared.get("content")
-        if isinstance(content, Mapping) and user in content:
-            return card_from_uses(content[user])
-        return None
+        room = cards(shared.get("content"))
+        if room is not None:
+            return room.get(user)
     newest: Optional[Tuple[int, Card]] = None
     for key, event in summaries.items():
-        if key.startswith(LEARNER_SLOT_PREFIX):
+        if key == ROOM_SLOT or key.startswith(LEARNER_SLOT_PREFIX):
             continue
         content = event.get("content")
         analytics = content.get("analytics") if isinstance(content, Mapping) else None
-        if not isinstance(analytics, Mapping) or user not in analytics:
+        older = cards(analytics)
+        if older is None or user not in older:
             continue
-        card = card_from_uses(analytics[user])
         ts = _int(event.get("origin_server_ts")) or 0
-        if card is not None and (newest is None or ts > newest[0]):
-            newest = (ts, card)
+        if newest is None or ts > newest[0]:
+            newest = (ts, older[user])
     return newest[1] if newest else None
 
 
@@ -221,11 +270,12 @@ def activity_totals(activity_id: str, sessions: Iterable[Session]) -> Dict[str, 
         course = session.plan.get("source_course_id")
         if isinstance(course, str) and course:
             courses.add(course)
-        seats = _learner_seats(session.roles)
+        seats = _learner_seats(session.roles, session.joined)
         if seats:
             started += 1
             # Only a session a learner played: a seat the bot alone holds is
-            # not play.
+            # not play. Any later write to the seats moves it, the bot's
+            # included.
             if session.roles_ts is not None:
                 last_played = max(last_played or 0, session.roles_ts)
         for user, seat in seats.items():
@@ -356,7 +406,7 @@ class ActivityUsageStore:
             f"SELECT DISTINCT {_ACTIVITY_ID_SQL} FROM event_json ej WHERE {clause}",
             *args,
         )
-        return [a for (a,) in rows if a]
+        return listable([a for (a,) in rows])
 
     async def room_activities(self, room_ids: Sequence[str]) -> List[str]:
         """The activity each room's current plan names, for the rooms that are
@@ -374,10 +424,12 @@ class ActivityUsageStore:
             PLAN_TYPE,
             *args,
         )
-        return [a for (a,) in rows if a]
+        return listable([a for (a,) in rows])
 
     async def activity_ids(self, after: str, limit: int) -> List[str]:
-        """Up to ``limit`` activity ids that sessions name, after ``after``."""
+        """Up to ``limit`` activity ids that sessions name, after ``after``,
+        before any is left out as not ``listable``: the caller pages on the
+        last one read."""
         rows = await self._db.execute(
             "activity_usage_activity_ids",
             f"""
@@ -451,6 +503,38 @@ class ActivityUsageStore:
             elif state_key == "" and isinstance(event.get("content"), Mapping):
                 session.roles = event["content"]
                 session.roles_ts = _int(event.get("origin_server_ts"))
+        clause, args = self._in("room_id", list(sessions))
+        joins = await self._db.execute(
+            "activity_usage_joined",
+            f"""
+            SELECT DISTINCT room_id, user_id FROM room_memberships
+            WHERE membership = 'join' AND {clause}
+            """,
+            *args,
+        )
+        joined: Dict[str, Set[str]] = {}
+        for room, user in joins:
+            joined.setdefault(room, set()).add(user)
+        for room, session in sessions.items():
+            session.joined = frozenset(joined.get(room, ()))
+
+
+# What a CMS activity id can look like: the choreographer mints UUIDs, and
+# older ids are slugs. A room's plan is written by its members, so anything
+# else is left out rather than returned: it could carry a Matrix id or text.
+_LISTABLE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+
+
+def listable(activity_ids: Iterable[Optional[str]]) -> List[str]:
+    ids = [a for a in activity_ids if a]
+    kept = [a for a in ids if _LISTABLE_ID.fullmatch(a)]
+    if len(kept) < len(ids):
+        # Never the ids themselves: they may hold what must not be logged.
+        logger.warning(
+            "activity_usage: left out %d activity id(s) that are not CMS ids",
+            len(ids) - len(kept),
+        )
+    return kept
 
 
 def _event(raw: Any) -> Dict[str, Any]:
@@ -512,11 +596,13 @@ class ActivityUsageResource(Resource):
             InvalidClientCredentialsError,
             AuthError,
         ) as e:
+            # Synapse's own answer: 401 for a missing or unknown token, its
+            # own code (a locked or suspended account) otherwise.
             logger.info("activity_usage: authentication failed: %s", e)
             respond_with_json(
                 request,
-                401,
-                {"error": "Unauthorized", "errcode": "M_UNAUTHORIZED"},
+                e.code,
+                {"error": e.msg, "errcode": e.errcode},
                 send_cors=True,
             )
             return
@@ -525,7 +611,10 @@ class ActivityUsageResource(Resource):
                 respond_with_json(
                     request,
                     403,
-                    {"error": "Forbidden: server admin required"},
+                    {
+                        "error": "Forbidden: server admin required",
+                        "errcode": "M_FORBIDDEN",
+                    },
                     send_cors=True,
                 )
                 return
@@ -601,7 +690,7 @@ class ActivityUsageResource(Resource):
         after = _arg(request, "after") or ""
         ids = await self._store.activity_ids(after, limit)
         return {
-            "activities": await self._store.totals(ids),
+            "activities": await self._store.totals(listable(ids)),
             "next_after": ids[-1] if len(ids) == limit else None,
         }
 

@@ -1,12 +1,22 @@
 """Pure counting of the activity-usage reads (activity-usage.instructions.md)."""
 
+import asyncio
 import unittest
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional
+from unittest import mock
 
+from synapse.api.errors import AuthError
+
+from synapse_pangea_chat.activity_usage import activity_usage as module
 from synapse_pangea_chat.activity_usage.activity_usage import (
+    ActivityUsageResource,
+    ActivityUsageStore,
     Session,
     activity_totals,
     card_from_uses,
     learner_card,
+    listable,
 )
 
 ANA = "@ana:x"
@@ -48,9 +58,11 @@ class TestCard(unittest.TestCase):
     def test_xp_is_every_use_and_words_are_distinct_vocab(self) -> None:
         card = card_from_uses([VOCAB_A, VOCAB_A_AGAIN, VOCAB_A_CAPITAL, VOCAB_B, MORPH])
         assert card is not None
-        self.assertEqual(card.xp, 8)
-        # casa/noun (three times, case ignored as the app's key does) and
-        # casa/other.
+        # The app keys each use by its lower-cased word, type and category,
+        # and a later use with the same key replaces the earlier: casa/noun
+        # keeps its last XP (1), plus casa/other (1) and the grammar (2).
+        self.assertEqual(card.xp, 4)
+        # casa/noun and casa/other.
         self.assertEqual(card.vocab_words, 2)
 
     def test_a_list_the_app_cannot_read_is_no_card(self) -> None:
@@ -60,6 +72,19 @@ class TestCard(unittest.TestCase):
         # The app fails the whole card on an unknown type or a missing lemma.
         self.assertIsNone(card_from_uses([VOCAB_A, {"lemma": "x", "type": "?"}]))
         self.assertIsNone(card_from_uses([{"type": "vocab"}]))
+
+    def test_a_null_xp_is_zero(self) -> None:
+        card = card_from_uses([{"lemma": "ir", "type": "vocab", "times_used": None}])
+        assert card is not None
+        self.assertEqual((card.xp, card.vocab_words), (0, 1))
+
+    def test_a_category_the_app_cannot_read_is_no_card(self) -> None:
+        for categories in ([], [3]):
+            entry = {"lemma": "ir", "type": "vocab", "categories": categories}
+            self.assertIsNone(card_from_uses([entry]), categories)
+        # A null first item is no category, not an error.
+        entry = {"lemma": "ir", "type": "vocab", "categories": [None]}
+        self.assertIsNotNone(card_from_uses([entry]))
 
     def test_a_null_category_falls_back_to_categories(self) -> None:
         entry = {"lemma": "ir", "type": "vocab", "cat": None, "categories": ["VERB"]}
@@ -83,6 +108,23 @@ class TestLearnerCard(unittest.TestCase):
         }
         self.assertEqual(card_xp(summaries, ANA), 2)
         self.assertEqual(card_xp(summaries, BEN), 1)
+
+    def test_one_unreadable_learner_fails_the_whole_shared_slot(self) -> None:
+        # The app reads the shared slot as one map: one bad use and nobody
+        # gets a card from it, so the older summary is read instead.
+        summaries = {
+            "analytics": event(ANA, {ANA: [VOCAB_A], BEN: [{"type": "?"}]}),
+            "es": event(BOT, {"analytics": {ANA: [MORPH]}}, ts=1),
+        }
+        self.assertEqual(card_xp(summaries, ANA), 2)
+        self.assertIsNone(learner_card(summaries, BEN))
+
+    def test_an_unreadable_own_slot_falls_back_to_the_room(self) -> None:
+        summaries = {
+            "analytics:" + ANA: event(ANA, {ANA: "not a list"}),
+            "analytics": event(ANA, {ANA: [MORPH]}),
+        }
+        self.assertEqual(card_xp(summaries, ANA), 2)
 
     def test_a_slot_written_by_someone_else_is_ignored(self) -> None:
         summaries = {"analytics:" + ANA: event(BEN, {ANA: [MORPH]})}
@@ -108,15 +150,28 @@ class TestTotals(unittest.TestCase):
                 roles=roles(seat(ANA), seat(BEN, saved=False), seat(BOT)),
                 roles_ts=5,
                 summaries={"analytics": event(ANA, {ANA: [VOCAB_A]})},
+                joined=frozenset({ANA, BEN, BOT}),
             ),
             Session(
                 plan={"activity_id": "a", "source_course_id": "c1"},
                 # Two seats for one learner count once, as completed.
                 roles=roles(seat(ANA, finished=False), seat(ANA, camel=True)),
                 roles_ts=9,
+                joined=frozenset({ANA}),
             ),
             # Only the bot: not started, and not when it was last played.
-            Session(plan={"activity_id": "a"}, roles=roles(seat(BOT)), roles_ts=11),
+            Session(
+                plan={"activity_id": "a"},
+                roles=roles(seat(BOT)),
+                roles_ts=11,
+                joined=frozenset({BOT}),
+            ),
+            # A seat placed ahead of a join that failed is nobody's play.
+            Session(
+                plan={"activity_id": "a"},
+                roles=roles(seat(BEN, finished=False, saved=False)),
+                roles_ts=13,
+            ),
             # No seats, no course: still a session room.
             Session(plan={"activity_id": "a"}),
         ]
@@ -124,7 +179,7 @@ class TestTotals(unittest.TestCase):
             activity_totals("a", sessions),
             {
                 "activity_id": "a",
-                "session_rooms": 4,
+                "session_rooms": 5,
                 "sessions_started": 2,
                 "learners_finished": 3,
                 "completions": 2,
@@ -144,6 +199,7 @@ class TestTotals(unittest.TestCase):
             plan={"activity_id": "a"},
             roles=roles({"user_id": ANA, "finished_at": None, "archived_at": DONE}),
             roles_ts=1,
+            joined=frozenset({ANA}),
         )
         totals = activity_totals("a", [reopened])
         self.assertEqual(totals["completions"], 0)
@@ -154,3 +210,145 @@ class TestTotals(unittest.TestCase):
         totals = activity_totals("gone", [])
         self.assertEqual(totals["session_rooms"], 0)
         self.assertIsNone(totals["last_played_ms"])
+
+
+class TestListable(unittest.TestCase):
+    def test_only_ids_shaped_like_cms_ids_are_returned(self) -> None:
+        ids = ["0f8e-4a1b", "legacy_slug.v2", None, "", "@ana:x", "!room:x", "hi there"]
+        with self.assertLogs(module.logger, "WARNING") as logged:
+            self.assertEqual(listable(ids), ["0f8e-4a1b", "legacy_slug.v2"])
+        # The count is logged, never the ids.
+        self.assertNotIn("@ana", "".join(logged.output))
+
+
+# --------------------------------------------------------------------------
+# The store and the resource, over fakes
+# --------------------------------------------------------------------------
+
+
+class FakeDb:
+    """Answers each query by its description, recording the arguments."""
+
+    engine = SimpleNamespace(supports_using_any_list=True)
+
+    def __init__(self, answers: Dict[str, Any]) -> None:
+        self.answers = answers
+        self.calls: List[tuple] = []
+
+    async def execute(self, desc: str, sql: str, *args: Any) -> Any:
+        self.calls.append((desc, args))
+        answer = self.answers[desc]
+        return answer(*args) if callable(answer) else answer
+
+
+def fake_store(db: FakeDb, written_up_to: int = 1000) -> ActivityUsageStore:
+    store = ActivityUsageStore.__new__(ActivityUsageStore)
+    store._db = db  # type: ignore[assignment]
+    store._main = SimpleNamespace(  # type: ignore[assignment]
+        get_room_max_stream_ordering=lambda: written_up_to
+    )
+    return store
+
+
+class TestStoreChanges(unittest.TestCase):
+    def test_one_stream_position_larger_than_a_page_is_read_whole(self) -> None:
+        # Three plan changes share position 7, more than a page of two: the
+        # page reads position 7 whole and the plans each change replaced.
+        crowded = [
+            (7, "!a", "pangea.activity_plan", "$old-a"),
+            (7, "!b", "pangea.activity_plan", "$old-b"),
+            (7, "!c", "pangea.activity_roles", None),
+        ]
+        db = FakeDb(
+            {
+                "activity_usage_changes": crowded,
+                "activity_usage_changes_at": crowded,
+                "activity_usage_replaced_plans": [("old-1",), ("@not:an-id",)],
+            }
+        )
+        page, replaced = asyncio.run(fake_store(db).changes(5, 100, 2))
+        self.assertEqual(page.room_ids, ["!a", "!b", "!c"])
+        self.assertEqual(page.cursor, 7)
+        self.assertFalse(page.caught_up)
+        self.assertEqual(replaced, ["old-1"])
+        replaced_args = dict(db.calls)["activity_usage_replaced_plans"]
+        self.assertEqual(set(replaced_args[0]), {"$old-a", "$old-b"})
+
+    def test_a_truncated_page_ignores_the_row_past_it(self) -> None:
+        # Position 9 is past the page (limit 1 reads two rows); its replaced
+        # plan belongs to the next page.
+        rows = [
+            (8, "!a", "pangea.activity_roles", None),
+            (9, "!b", "pangea.activity_plan", "$old-b"),
+        ]
+        db = FakeDb({"activity_usage_changes": rows})
+        page, replaced = asyncio.run(fake_store(db).changes(5, 100, 1))
+        self.assertEqual((page.room_ids, page.cursor), (["!a"], 8))
+        self.assertEqual(replaced, [])
+        self.assertNotIn("activity_usage_replaced_plans", dict(db.calls))
+
+
+def request(**args: str) -> Any:
+    return SimpleNamespace(args={k.encode(): [v.encode()] for k, v in args.items()})
+
+
+def resource(
+    store: Any, mode: str, admin: bool = True, auth_error: Optional[Exception] = None
+) -> ActivityUsageResource:
+    async def get_user_by_req(_request: Any) -> Any:
+        if auth_error is not None:
+            raise auth_error
+        return SimpleNamespace(user=SimpleNamespace(to_string=lambda: "@admin:x"))
+
+    async def is_user_admin(_user: str) -> bool:
+        return admin
+
+    made = ActivityUsageResource.__new__(ActivityUsageResource)
+    made._api = SimpleNamespace(  # type: ignore[assignment]
+        server_name="here.test", is_user_admin=is_user_admin
+    )
+    made._auth = SimpleNamespace(  # type: ignore[assignment]
+        get_user_by_req=get_user_by_req
+    )
+    made._store = store
+    made._mode = mode
+    return made
+
+
+def answer(made: ActivityUsageResource, req: Any) -> tuple:
+    with mock.patch.object(module, "respond_with_json") as respond:
+        asyncio.run(made._handle(req))
+    respond.assert_called_once()
+    _, code, body = respond.call_args.args
+    return code, body
+
+
+class TestResource(unittest.TestCase):
+    def test_a_failed_live_read_answers_500_and_no_count(self) -> None:
+        class Failing:
+            async def session_rooms(self, _activity: str) -> int:
+                raise RuntimeError("database gone")
+
+        with self.assertLogs(module.logger, "ERROR"):
+            code, body = answer(resource(Failing(), "in_use"), request(activity_id="a"))
+        self.assertEqual(code, 500)
+        self.assertNotIn("session_rooms", body)
+
+    def test_a_cursor_whose_changes_were_lost_starts_over(self) -> None:
+        class Lost:
+            def written_up_to(self) -> int:
+                return 500
+
+            async def state_lost_before(self, cursor: int) -> bool:
+                return cursor == 40
+
+        code, body = answer(resource(Lost(), "changes"), request(since="here.test/40"))
+        self.assertEqual(code, 200)
+        self.assertEqual(body, {"resync": True, "cursor": "here.test/500"})
+
+    def test_synapse_auth_answers_keep_their_own_code(self) -> None:
+        locked = AuthError(401, "User account has been locked", "M_USER_LOCKED")
+        code, body = answer(resource(None, "in_use", auth_error=locked), request())
+        self.assertEqual((code, body["errcode"]), (401, "M_USER_LOCKED"))
+        code, body = answer(resource(None, "in_use", admin=False), request())
+        self.assertEqual((code, body["errcode"]), (403, "M_FORBIDDEN"))

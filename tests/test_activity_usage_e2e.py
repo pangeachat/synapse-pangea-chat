@@ -248,9 +248,10 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
             "distinct_learners": 2,
             "courses": 2,
             "completions_with_summary": 2,
-            # Ana's own slot (2 words, 4 XP) + Ben's room slot (1 word, 3 XP
-            # of grammar and 2 XP per listed vocab use).
-            "summary_xp_sum": 4 + 7,
+            # Ana's own slot (2 words, 4 XP) + Ben's room slot (1 word: his
+            # two "c" uses share a key, so the app keeps the last one's 2 XP,
+            # plus 3 XP of grammar).
+            "summary_xp_sum": 4 + 5,
             "vocab_words_sum": 2 + 1,
         }
         totals = self.full_read(admin)[activity]
@@ -280,6 +281,51 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
                 }
             },
         )
+
+    async def test_older_rooms_seat_spellings_and_ids_that_are_not_cms_ids(
+        self,
+    ) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        ana_id, ana = await self.new_user("ana")
+        ben_id, _ = await self.new_user("ben")
+        activity = f"older-{self.tag}"
+        room = self.session(ana, activity, None, invite=[ben_id])
+        # Ana holds two seats, one in the app's older camelCase spelling;
+        # she counts once, as completed. Ben was seated but never joined, so
+        # his seat is nobody's play.
+        seats = {
+            "a": seat(ana_id, "guide", False, False),
+            "b": {"userId": ana_id, "finishedAt": DONE, "archivedAt": DONE},
+            "c": seat(ben_id, "tourist", True, True),
+        }
+        self.put(ana, room, ROLES, "", {"roles": seats})
+        # A room summarized before the shared slot existed: one summary per
+        # language, the map under ``analytics``.
+        self.put(ana, room, SUMMARY, "es", {"analytics": {ana_id: uses("a")}})
+        # A plan naming something that is not a CMS id is never listed.
+        for odd in (ana_id, f"hi there {self.tag}"):
+            self.session(ana, odd, None)
+
+        found = self.full_read(admin)
+        totals = found[activity]
+        self.assertIsInstance(totals.pop("last_played_ms"), int)
+        self.assertEqual(
+            totals,
+            {
+                "activity_id": activity,
+                "session_rooms": 1,
+                "sessions_started": 1,
+                "learners_finished": 1,
+                "completions": 1,
+                "distinct_learners": 1,
+                "courses": 0,
+                "completions_with_summary": 1,
+                "summary_xp_sum": 2,
+                "vocab_words_sum": 1,
+            },
+        )
+        self.assertFalse([a for a in found if " " in a or ":" in a], found)
 
     async def test_a_plan_moved_to_another_activity_reports_both(self) -> None:
         await self.setup_server()
