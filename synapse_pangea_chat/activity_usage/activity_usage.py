@@ -1060,6 +1060,7 @@ def register_activity_usage(api: ModuleApi) -> Optional[ActivityUsageStore]:
             "activity_usage: needs PostgreSQL; its reads are not registered "
             "on this server"
         )
+        # silent-ok: SQLite homeservers are local dev only; logged above
         return None
     for mode in ("in_use", "changes", "activities"):
         api.register_web_resource(
