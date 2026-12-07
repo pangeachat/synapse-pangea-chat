@@ -69,14 +69,20 @@ class TestCard(unittest.TestCase):
         self.assertEqual(card.vocab_words, 1)
 
 
+def card_xp(summaries, user) -> int:
+    card = learner_card(summaries, user)
+    assert card is not None
+    return card.xp
+
+
 class TestLearnerCard(unittest.TestCase):
     def test_the_learners_own_slot_wins_over_the_rooms(self) -> None:
         summaries = {
             "analytics:" + ANA: event(ANA, {ANA: [MORPH]}),
             "analytics": event(ANA, {ANA: [VOCAB_A], BEN: [VOCAB_B]}),
         }
-        self.assertEqual(learner_card(summaries, ANA).xp, 2)
-        self.assertEqual(learner_card(summaries, BEN).xp, 1)
+        self.assertEqual(card_xp(summaries, ANA), 2)
+        self.assertEqual(card_xp(summaries, BEN), 1)
 
     def test_a_slot_written_by_someone_else_is_ignored(self) -> None:
         summaries = {"analytics:" + ANA: event(BEN, {ANA: [MORPH]})}
@@ -90,7 +96,7 @@ class TestLearnerCard(unittest.TestCase):
             "en": event(BOT, {"analytics": {ANA: [MORPH]}}, ts=2),
             "canonical": event(BOT, {"summary": "text"}, ts=3),
         }
-        self.assertEqual(learner_card(summaries, ANA).xp, 2)
+        self.assertEqual(card_xp(summaries, ANA), 2)
         self.assertIsNone(learner_card(summaries, BEN))
 
 
