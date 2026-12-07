@@ -359,6 +359,8 @@ _CREATE_SESSION_ROOMS_INDEX_SQL = """
     CREATE INDEX IF NOT EXISTS pangea_activity_session_room_activity
     ON pangea_activity_session_room (activity_id)
 """
+CREATE_TYPE = "m.room.create"
+
 # A copy of each session room the server has left (its last local member
 # left, so Synapse dropped its current state): the room's last plan, seats,
 # summaries and everyone who ever joined, as JSON. Its totals keep counting
@@ -432,11 +434,18 @@ class ActivityUsageStore:
 
         def create(txn: Any) -> None:
             lock_schema(txn)
+            txn.execute("SELECT to_regclass('pangea_activity_session_room_kept')")
+            row = txn.fetchone()
+            kept_is_new = row is None or row[0] is None
             txn.execute(_CREATE_SESSION_ROOMS_SQL)
             txn.execute(_CREATE_SESSION_ROOMS_INDEX_SQL)
             txn.execute(_CREATE_POSITION_SQL)
             txn.execute(_CREATE_KEPT_SQL)
             txn.execute(_CREATE_KEPT_INDEX_SQL)
+            if kept_is_new:
+                # A record built before rooms were kept never copied the
+                # rooms left before it: the next catch-up builds it whole.
+                txn.execute("DELETE FROM pangea_activity_session_room_position")
 
         await self._db.runInteraction("activity_usage_create", create)
         self._ready = True
@@ -496,10 +505,6 @@ class ActivityUsageStore:
             # Rooms left before now, as far back as the change record goes.
             self._keep_txn(txn, self._plan_changes_txn(txn, None, upto)[1])
             txn.execute(
-                "DELETE FROM pangea_activity_session_room_kept k "
-                "WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.room_id = k.room_id)"
-            )
-            txn.execute(
                 "DELETE FROM pangea_activity_session_room_kept k WHERE EXISTS ("
                 "SELECT 1 FROM pangea_activity_session_room r "
                 "WHERE r.room_id = k.room_id)"
@@ -528,6 +533,13 @@ class ActivityUsageStore:
                     "WHERE r.room_id = k.room_id)",
                     args,
                 )
+        # A purged room's copy is deleted, not only hidden by the reads' join:
+        # it holds the learners' ids and summaries. A purge writes no event,
+        # so this runs at the next catch-up that follows any new one.
+        txn.execute(
+            "DELETE FROM pangea_activity_session_room_kept k "
+            "WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.room_id = k.room_id)"
+        )
         txn.execute("DELETE FROM pangea_activity_session_room_position")
         txn.execute(
             "INSERT INTO pangea_activity_session_room_position (position) VALUES (?)",
@@ -568,14 +580,18 @@ class ActivityUsageStore:
                 SELECT d.room_id, d.stream_id, d.type, d.state_key, ej.json
                 FROM current_state_delta_stream d
                 INNER JOIN event_json ej ON ej.event_id = d.prev_event_id
-                WHERE d.event_id IS NULL AND d.type IN (?, ?, ?) AND {clause}
+                WHERE d.event_id IS NULL AND d.type IN (?, ?, ?, ?) AND {clause}
                 """,
-                (PLAN_TYPE, ROLES_TYPE, SUMMARY_TYPE, *args),
+                (CREATE_TYPE, PLAN_TYPE, ROLES_TYPE, SUMMARY_TYPE, *args),
             )
             sessions: Dict[str, Session] = {}
             rest: List[Tuple[str, str, str, Dict[str, Any]]] = []
+            server_left: Set[str] = set()
             for room, stream, kind, state_key, raw in txn.fetchall():
                 if int(stream) != left[room]:
+                    continue
+                if kind == CREATE_TYPE:
+                    server_left.add(room)
                     continue
                 event = _event(raw)
                 content = event.get("content")
@@ -587,20 +603,34 @@ class ActivityUsageStore:
             for room, kind, state_key, event in rest:
                 if room in sessions:
                     _add_state(sessions[room], kind, state_key, event)
+            # Leaving a room drops every key, the create event's too. A plan
+            # dropped while the server stays in the room is a state reset:
+            # the room is not kept, as before rooms were kept.
+            reset = [room for room in sessions if room not in server_left]
+            if reset:
+                logger.warning(
+                    "activity_usage: %d session plan(s) dropped by a state reset; "
+                    "those rooms are no longer counted",
+                    len(reset),
+                )
+            sessions = {r: v for r, v in sessions.items() if r in server_left}
             self._join_txn(txn, sessions)
+            rows = []
             for room, session in sessions.items():
                 activity = session.plan.get("activity_id")
-                if not isinstance(activity, str) or not activity:
-                    continue
-                txn.execute(
+                if isinstance(activity, str) and activity:
+                    rows.append((room, activity, _session_json(session)))
+            if rows:
+                txn.execute_values(
                     """
                     INSERT INTO pangea_activity_session_room_kept
                         (room_id, activity_id, session)
-                    VALUES (?, ?, ?)
+                    VALUES ?
                     ON CONFLICT (room_id) DO UPDATE
                     SET activity_id = EXCLUDED.activity_id, session = EXCLUDED.session
                     """,
-                    (room, activity, _session_json(session)),
+                    rows,
+                    fetch=False,
                 )
 
     def _join_txn(self, txn: Any, sessions: Dict[str, Session]) -> None:

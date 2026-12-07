@@ -428,6 +428,17 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         self.purge(admin, room)
         self.assertEqual(self.in_use(admin, activity), 0)
         self.assertNotIn(activity, self.full_read(admin))
+        # Its copy is deleted, not only hidden, by the next catch-up that
+        # follows any new event (a purge writes none).
+        self.session(ana, f"after-{self.tag}", None)
+        self.in_use(admin, activity)
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM pangea_activity_session_room_kept "
+                "WHERE room_id = %s",
+                (room,),
+            )
+            self.assertEqual(cur.fetchone()[0], 0)
 
     async def test_first_builds_at_once_all_answer(self) -> None:
         await self.setup_server()

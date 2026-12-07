@@ -445,6 +445,11 @@ class FakeTxn:
         self.args.append(args)
         self._last = sql
 
+    def execute_values(self, sql: str, values: Any, fetch: bool = True) -> None:
+        self.sql.append(sql)
+        self.args.append(list(values))
+        self._last = sql
+
     def fetchone(self) -> Any:
         if "FROM pangea_activity_session_room_position" in self._last:
             return None if self.position is None else (self.position,)
@@ -470,9 +475,10 @@ class FakeTxn:
 
     def kept(self) -> List[Any]:
         return [
-            args
-            for q, args in zip(self.sql, self.args)
+            row
+            for q, rows in zip(self.sql, self.args)
             if "INSERT INTO pangea_activity_session_room_kept" in q
+            for row in rows
         ]
 
 
@@ -516,9 +522,11 @@ class TestCatchUp(unittest.TestCase):
         self.assertNotIn("DELETE FROM pangea_activity_session_room", txn.sql)
         self.assertTrue(any("current_state_delta_stream" in q for q in txn.sql))
         self.assertEqual(
-            txn.wrote(), ["DELETE", "INSERT", "DELETE", "DELETE", "INSERT"]
+            txn.wrote(), ["DELETE", "INSERT", "DELETE", "DELETE", "DELETE", "INSERT"]
         )
         self.assertEqual(txn.kept(), [])
+        # A purged room's copy is deleted on every catch-up.
+        self.assertTrue(any("NOT EXISTS (SELECT 1 FROM rooms" in q for q in txn.sql))
 
     def test_a_room_the_server_left_is_kept_from_its_last_state(self) -> None:
         def row(kind: str, key: str, content: Any, stream: int = 30) -> tuple:
@@ -534,6 +542,7 @@ class TestCatchUp(unittest.TestCase):
             10,
             plan_changes=[("!gone", 20, False), ("!gone", 30, True)],
             left_state=[
+                row("m.room.create", "", {}),
                 row("pangea.activity_plan", "", {"activity_id": "act-1"}),
                 row("pangea.activity_roles", "", roles(seat(ANA))),
                 row("pangea.activity_summary", "analytics", {ANA: [MORPH]}),
@@ -548,6 +557,48 @@ class TestCatchUp(unittest.TestCase):
         assert copy is not None
         totals = activity_totals("act-1", [copy])
         self.assertEqual((totals["completions"], totals["summary_xp_sum"]), (1, 2))
+
+    def test_a_plan_dropped_by_a_state_reset_is_not_kept(self) -> None:
+        # The server is still in the room: its create event was not dropped.
+        txn = FakeTxn(
+            10,
+            plan_changes=[("!reset", 30, True)],
+            left_state=[
+                (
+                    "!reset",
+                    30,
+                    "pangea.activity_plan",
+                    "",
+                    json.dumps({"content": {"activity_id": "act-1"}}),
+                )
+            ],
+        )
+        with self.assertLogs(module.logger, "WARNING") as logged:
+            catch_up(txn, 100)
+        self.assertEqual(txn.kept(), [])
+        self.assertNotIn("!reset", "".join(logged.output))
+
+    def test_left_rooms_past_one_batch_are_all_kept(self) -> None:
+        def left(room: str) -> List[tuple]:
+            return [
+                (room, 30, "m.room.create", "", "{}"),
+                (
+                    room,
+                    30,
+                    "pangea.activity_plan",
+                    "",
+                    json.dumps({"content": {"activity_id": "act-" + room[1:]}}),
+                ),
+            ]
+
+        txn = FakeTxn(
+            10,
+            plan_changes=[("!a", 30, True), ("!b", 30, True)],
+            left_state=left("!a") + left("!b"),
+        )
+        with mock.patch.object(module, "_KEEP_BATCH", 1):
+            catch_up(txn, 100)
+        self.assertEqual({r[0] for r in txn.kept()}, {"!a", "!b"})
 
     def test_a_room_whose_plan_came_back_is_not_kept(self) -> None:
         txn = FakeTxn(10, plan_changes=[("!r", 20, True), ("!r", 25, False)])
@@ -569,3 +620,25 @@ class TestRegistration(unittest.TestCase):
             self.assertIsNone(module.register_activity_usage(api))  # type: ignore[arg-type]
         self.assertEqual(registered, [])
         self.assertIn("PostgreSQL", "".join(logged.output))
+
+
+class TestEnsure(unittest.TestCase):
+    def run_create(self, kept_exists: bool) -> FakeTxn:
+        txn = FakeTxn(None)
+        txn.fetchone = lambda: ("t",) if kept_exists else (None,)  # type: ignore[method-assign]
+
+        class Db:
+            async def runInteraction(self, _desc: str, func: Any) -> None:
+                func(txn)
+
+        store = ActivityUsageStore.__new__(ActivityUsageStore)
+        store._db = Db()  # type: ignore[assignment]
+        store._ready = False
+        with mock.patch.object(module, "lock_schema"):
+            asyncio.run(store._ensure())
+        return txn
+
+    def test_a_record_built_before_rooms_were_kept_is_built_again(self) -> None:
+        drop = "DELETE FROM pangea_activity_session_room_position"
+        self.assertIn(drop, self.run_create(kept_exists=False).sql)
+        self.assertNotIn(drop, self.run_create(kept_exists=True).sql)
