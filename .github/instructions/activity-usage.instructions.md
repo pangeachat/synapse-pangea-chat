@@ -5,8 +5,6 @@ description: "The three reads that tell the CMS how each activity is used: wheth
 
 # Activity usage (Synapse)
 
-**Intended — not yet implemented** ([admin-dash-api#595](https://github.com/pangeachat/admin-dash-api/issues/595), [cms#697](https://github.com/pangeachat/cms/issues/697)).
-
 ## Purpose
 
 Before deleting an activity, the CMS must know whether any session still names it. To rank activities on the CMS Review page, the team needs to know how often learners play and finish each one, and how they do. This module gives the CMS three reads over every session room on the server, with or without a course link. How the CMS uses them is the CMS [activity usage](https://github.com/pangeachat/cms/blob/main/.github/instructions/activity-usage.instructions.md) doc.
