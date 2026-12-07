@@ -119,6 +119,7 @@ class TestInvitations(unittest.IsolatedAsyncioTestCase):
                     "invitation_id": self.ident,
                     "room_id": "!room:x",
                     "completed_at_ms": 10,
+                    "request_key": "request-1",
                 }
             ],
         )

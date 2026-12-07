@@ -1,10 +1,13 @@
 """``GET /_synapse/client/pangea/v1/course_invitations/mine/claimed``: the
-course invitations the caller claimed.
+course invitations the caller claimed, each with the request key it was
+prepared under.
 
 Read with the caller's own token, so an account only ever learns its own
 claims. The choreographer reads it to give a promised gift to whoever claimed
-a course built for a promised request: the claim is the proof, whatever
-address the account signed up with (create-course-space.instructions.md).
+a course built for a promised request, which the request key names (a
+booth signup's invitation is prepared under ``conference-signup:<submission
+id>``): the claim is the proof, whatever address the account signed up with
+(create-course-space.instructions.md).
 Never the address.
 """
 

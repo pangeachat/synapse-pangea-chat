@@ -249,6 +249,7 @@ class TestClaimedCourseSpaceE2E(BaseSynapseE2ETest):
         mine = self._get(teacher, path)["invitations"]
         self.assertEqual([c["room_id"] for c in mine], [room_id])
         self.assertTrue(mine[0]["invitation_id"])
+        self.assertEqual(mine[0]["request_key"], f"claimed-read-{self.tag}")
         self.assertNotIn("requested_email", mine[0])
         _, other = await self.new_user("not-the-claimant")
         self.assertEqual(self._get(other, path)["invitations"], [])

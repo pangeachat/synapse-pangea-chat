@@ -267,19 +267,21 @@ class CourseInvitationStore:
 
     async def claimed_by(self, user):
         """The course invitations ``user`` claimed to completion, oldest first:
-        each one's id, course room and completion time. An additional-instructor
-        invitation is not a course claim and is left out, as is one revoked
-        after its claim."""
+        each one's id, course room, completion time and the request key its
+        caller prepared it under, which names the request the course was built
+        for. An additional-instructor invitation is not a course claim and is
+        left out, as is one revoked after its claim. Never the address."""
         await self.ensure()
 
         def select(txn):
             txn.execute(
-                SELECT
+                "SELECT request_key, "
+                + SELECT[len("SELECT ") :]
                 + "WHERE claimant = ? AND status = 'completed'"
                 + " ORDER BY completed_at_ms, invitation_id",
                 (user,),
             )
-            return [self.row(r) for r in txn.fetchall()]
+            return [(r[0], self.row(r[1:])) for r in txn.fetchall()]
 
         rows = await self.db.runInteraction("pangea_invitation_claimed_by", select)
         return [
@@ -287,8 +289,9 @@ class CourseInvitationStore:
                 "invitation_id": r["invitation_id"],
                 "room_id": r["room_id"],
                 "completed_at_ms": r["completed_at_ms"],
+                "request_key": key,
             }
-            for r in rows
+            for key, r in rows
             if invitation_kind(r) == "course"
         ]
 
