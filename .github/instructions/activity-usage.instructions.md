@@ -17,7 +17,7 @@ Only a server admin may call these reads, because they read rooms the caller is 
 
 ## What is counted
 
-A session room is any room whose `pangea.activity_plan` names an `activity_id`. Everything below is read from the room's current state, so a later change replaces an earlier one.
+A session room is any room whose `pangea.activity_plan` names an `activity_id`. Everything below is read from the room's current state, so a later change replaces an earlier one. A room everyone has left counts with its last state until it is purged.
 
 - **Sessions started:** session rooms where at least one learner holds a seat in `pangea.activity_roles`.
 - **Learners finished:** seats with a `finished_at` time.
@@ -29,7 +29,7 @@ A session room is any room whose `pangea.activity_plan` names an `activity_id`. 
 
 ## Read by activity: is it in use?
 
-This read takes one activity id and returns how many session rooms name it, finished or not, with or without a learner. The CMS delete check calls it at the moment of the delete. It answers from the server's current state, so a session started a minute ago counts. When the read fails, it says so, and the CMS treats a failure as in use and refuses the delete.
+This read takes one activity id and returns how many session rooms name it, finished or not, with or without a learner. The CMS delete check calls it when deleting. It answers from the server's current state, so a session started a minute ago counts. A failed read says so, and the CMS then refuses the delete.
 
 ## Finding an activity's rooms
 
@@ -39,13 +39,13 @@ Synapse cannot find rooms by the activity their plan names, so the module keeps 
 
 This read returns, for every activity whose sessions changed after the caller's cursor, that activity's whole current totals, with the cursor to send next time. Whole totals let an undone completion come out right.
 
-The changes come from Synapse's own record of changes to room state, and the cursor follows the [quest courses](quest-courses.instructions.md#space-changes-from-a-cursor) rules: it is the point up to which Synapse has finished writing that record; the same cursor returns the same activities again; and a cursor sent to another server is refused. A caller with no cursor, or one older than the record Synapse keeps, gets no totals: it is told to start over, with the current cursor.
+The changes come from Synapse's record of room state changes, and the cursor follows the [quest courses](quest-courses.instructions.md#space-changes-from-a-cursor) rules: it is the point up to which Synapse has finished writing that record; the same cursor returns the same activities again; and a cursor sent to another server is refused. A caller with no cursor, or one older than the record Synapse keeps, gets no totals: it is told to start over, with the current cursor.
 
 ## Full read: every activity, page by page
 
 Starting over uses this read: every activity's whole totals, a page at a time in `activity_id` order. The caller reads every page, then follows changes from the cursor it was given. The first full read is also the backfill.
 
-The CMS also runs it nightly and drops any activity it did not return. A deleted session room leaves no change to follow, so this is how its counts leave the CMS.
+The CMS also runs it nightly and drops any activity it did not return. A purged session room leaves no change to follow, so this is how its counts leave the CMS.
 
 ## Not covered
 
@@ -53,6 +53,6 @@ A redacted plan, roles or summary event does not appear as a change. These event
 
 ## Open questions
 
-- Translation rows share their original's `activity_id`, so every total covers all the languages an activity is played in. This is assumed, not yet confirmed.
+- Translation rows share their original's `activity_id`, so every total covers all the languages an activity is played in. This is assumed, not confirmed.
 - What first building the list costs on production; it is measured only locally.
 - Whether a room where no learner ever held a seat should count as a session started. As written it does not, though it still counts as in use for the delete check.
