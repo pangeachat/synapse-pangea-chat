@@ -226,6 +226,20 @@ class TestClaimedCourseSpaceE2E(BaseSynapseE2ETest):
         homeserver, so the catalog also lists what the others published."""
         return sorted(c["room_id"] for c in body["chunk"] if c["room_id"] in mine)
 
+    async def test_the_claimant_alone_reads_its_course_claim(self) -> None:
+        operator, _, teacher = await self._setup()
+        room_id = self._claimed(operator, teacher, "claimed-read")
+        path = "/_synapse/client/pangea/v1/course_invitations/mine/claimed"
+        mine = self._get(teacher, path)["invitations"]
+        self.assertEqual([c["room_id"] for c in mine], [room_id])
+        self.assertTrue(mine[0]["invitation_id"])
+        self.assertEqual(mine[0]["request_key"], f"claimed-read-{self.tag}")
+        self.assertNotIn("requested_email", mine[0])
+        _, other = await self.new_user("not-the-claimant")
+        self.assertEqual(self._get(other, path)["invitations"], [])
+        anonymous = requests.get(f"{self.server_url}{path}", timeout=10)
+        self.assertEqual(anonymous.status_code, 403, anonymous.text)
+
     async def test_course_plan_state_event_and_catalog_visibility(self) -> None:
         operator, _, teacher = await self._setup()
 
