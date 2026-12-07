@@ -21,6 +21,8 @@ the same format, the same fit test and the same paging over Synapse's
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import re
@@ -51,6 +53,7 @@ from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
 from synapse.storage.database import make_in_list_sql_clause
 from synapse.storage.engines import PostgresEngine
+from synapse.storage.engines._base import IsolationLevel
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
@@ -385,8 +388,15 @@ class ActivityUsageStore:
         ago counts."""
         await self._ensure()
         upto = self.written_up_to()
+        # READ COMMITTED, so each statement after the lock sees what the
+        # reader that held it before committed. At Synapse's default
+        # REPEATABLE READ the snapshot is taken at the lock statement, before
+        # that commit, and two first builds collide on the primary key.
         await self._db.runInteraction(
-            "activity_usage_catch_up", self._catch_up_txn, upto
+            "activity_usage_catch_up",
+            self._catch_up_txn,
+            upto,
+            isolation_level=IsolationLevel.READ_COMMITTED,
         )
 
     def _catch_up_txn(self, txn: Any, upto: int) -> None:
@@ -394,9 +404,13 @@ class ActivityUsageStore:
             txn.execute("SELECT pg_advisory_xact_lock(?)", (_CATCH_UP_LOCK_KEY,))
         txn.execute("SELECT position FROM pangea_activity_session_room_position")
         row = txn.fetchone()
-        # A record ahead of what Synapse has written (a restored database) is
-        # rebuilt too.
-        if row is None or int(row[0]) > upto or state_lost_before_txn(txn, int(row[0])):
+        # A record at or past ``upto`` was caught up by another reader that
+        # read a later position first; it is current, so this one stops.
+        # (The record lives in Synapse's own database, so a restore takes it
+        # back to the same point as the state it follows.)
+        if row is not None and int(row[0]) >= upto:
+            return
+        if row is None or state_lost_before_txn(txn, int(row[0])):
             if row is not None:
                 logger.warning(
                     "activity_usage: the state-change record no longer reaches "
@@ -412,7 +426,7 @@ class ActivityUsageStore:
                 "WHERE activity_id IS NOT NULL AND activity_id <> ''",
                 (PLAN_TYPE,),
             )
-        elif int(row[0]) < upto:
+        else:
             txn.execute(
                 """
                 SELECT DISTINCT room_id FROM current_state_delta_stream
@@ -434,8 +448,6 @@ class ActivityUsageStore:
                     "WHERE activity_id IS NOT NULL AND activity_id <> ''",
                     (PLAN_TYPE, *args),
                 )
-        else:
-            return
         txn.execute("DELETE FROM pangea_activity_session_room_position")
         txn.execute(
             "INSERT INTO pangea_activity_session_room_position (position) VALUES (?)",
@@ -532,7 +544,7 @@ class ActivityUsageStore:
     async def activity_ids(self, after: str, limit: int) -> List[str]:
         """Up to ``limit`` activity ids that sessions name, after ``after``,
         before any is left out as not ``listable``: the caller pages on the
-        last one read."""
+        last one read, which reaches the caller only as an encoded ``next_after``."""
         await self.catch_up()
         rows = await self._db.execute(
             "activity_usage_activity_ids",
@@ -665,6 +677,21 @@ def _arg(request: SynapseRequest, name: str) -> Optional[str]:
     return values[0].decode("utf-8", "replace")
 
 
+def after_token(activity_id: str) -> str:
+    """The page token: the last id read, which ``listable`` may have left
+    out, so it is encoded and never returned as it is."""
+    return base64.urlsafe_b64encode(activity_id.encode("utf-8")).decode("ascii")
+
+
+def from_after_token(token: Optional[str]) -> str:
+    if token is None:
+        return ""
+    try:
+        return base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+    except (binascii.Error, UnicodeError, ValueError) as e:
+        raise _BadRequest("after must be a next_after this endpoint returned") from e
+
+
 def _limit(request: SynapseRequest) -> int:
     raw = _arg(request, "limit")
     if raw is None:
@@ -790,11 +817,11 @@ class ActivityUsageResource(Resource):
 
     async def _activities(self, request: SynapseRequest) -> Dict[str, Any]:
         limit = _limit(request)
-        after = _arg(request, "after") or ""
+        after = from_after_token(_arg(request, "after"))
         ids = await self._store.activity_ids(after, limit)
         return {
             "activities": await self._store.totals(listable(ids)),
-            "next_after": ids[-1] if len(ids) == limit else None,
+            "next_after": after_token(ids[-1]) if len(ids) == limit else None,
         }
 
 

@@ -6,6 +6,7 @@ every assertion is scoped to the activity ids its own test made.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
@@ -337,23 +338,56 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         activity = f"record-{self.tag}"
         self.session(ana, activity, None)
         self.assertEqual(self.in_use(admin, activity), 1)
-        # A record that lost a room and stands ahead of the server (as after
-        # a database restore) is rebuilt whole on the next read.
         with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
             cur.execute(
                 "DELETE FROM pangea_activity_session_room WHERE activity_id = %s",
                 (activity,),
             )
+            # A position past the server's is another reader's later catch-up:
+            # it is left alone, so the room lost above stays lost.
             cur.execute(
                 "UPDATE pangea_activity_session_room_position SET position = %s",
                 (10**15,),
             )
+        self.assertEqual(self.in_use(admin, activity), 0)
+        # Once Synapse's state-change record no longer reaches back to the
+        # position, the next read rebuilds the record whole.
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM current_state_delta_stream WHERE stream_id < "
+                "(SELECT MAX(stream_id) FROM current_state_delta_stream)"
+            )
+            cur.execute("UPDATE pangea_activity_session_room_position SET position = 1")
         self.assertEqual(self.in_use(admin, activity), 1)
         # A plan removed from a room drops it from the record.
         room = self.session(ana, activity, None)
         self.assertEqual(self.in_use(admin, activity), 2)
         self.put(ana, room, PLAN, "", {})
         self.assertEqual(self.in_use(admin, activity), 1)
+
+    async def test_first_builds_at_once_all_answer(self) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, ana = await self.new_user("ana")
+        activity = f"race-{self.tag}"
+        for _ in range(3):
+            self.session(ana, activity, None)
+        self.assertEqual(self.in_use(admin, activity), 3)  # makes the tables
+        for _ in range(3):
+            # A record never built: every reader starts the first build.
+            with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+                cur.execute("DELETE FROM pangea_activity_session_room")
+                cur.execute("DELETE FROM pangea_activity_session_room_position")
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                answers = list(
+                    pool.map(
+                        lambda _: self.call("in_use", admin, {"activity_id": activity}),
+                        range(6),
+                    )
+                )
+            for r in answers:
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["session_rooms"], 3)
 
     async def test_a_plan_moved_to_another_activity_reports_both(self) -> None:
         await self.setup_server()

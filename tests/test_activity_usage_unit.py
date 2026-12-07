@@ -364,3 +364,100 @@ class TestResource(unittest.TestCase):
         self.assertEqual((code, body["errcode"]), (401, "M_USER_LOCKED"))
         code, body = answer(resource(None, "in_use", admin=False), request())
         self.assertEqual((code, body["errcode"]), (403, "M_FORBIDDEN"))
+
+
+class TestFullReadPages(unittest.TestCase):
+    class Store:
+        def __init__(self) -> None:
+            self.after: List[str] = []
+
+        async def activity_ids(self, after: str, limit: int) -> List[str]:
+            self.after.append(after)
+            return ["good-1", "@ana:example.org"][:limit]
+
+        async def totals(self, ids: List[str]) -> List[Dict[str, Any]]:
+            return [{"activity_id": a} for a in ids]
+
+    def test_the_page_token_never_shows_an_id_the_filter_left_out(self) -> None:
+        store = self.Store()
+        with self.assertLogs(module.logger, "ERROR"):
+            code, body = answer(resource(store, "activities"), request(limit="2"))
+        self.assertEqual(code, 200)
+        self.assertEqual(body["activities"], [{"activity_id": "good-1"}])
+        self.assertNotIn("@", body["next_after"])
+        self.assertNotIn("ana", body["next_after"])
+        # Sent back, it pages on from the id it stands for.
+        with self.assertLogs(module.logger, "ERROR"):
+            answer(
+                resource(store, "activities"),
+                request(limit="2", after=body["next_after"]),
+            )
+        self.assertEqual(store.after, ["", "@ana:example.org"])
+
+    def test_a_token_this_endpoint_did_not_return_is_refused(self) -> None:
+        code, _ = answer(
+            resource(self.Store(), "activities"), request(after="not base64!")
+        )
+        self.assertEqual(code, 400)
+
+
+class FakeTxn:
+    """Answers the catch-up's reads by a fragment of their SQL and records
+    every statement."""
+
+    def __init__(self, position: Optional[int], oldest_change: int = 1) -> None:
+        self.position = position
+        self.oldest_change = oldest_change
+        self.sql: List[str] = []
+        self._last = ""
+
+    def execute(self, sql: str, args: Any = ()) -> None:
+        self.sql.append(sql)
+        self._last = sql
+
+    def fetchone(self) -> Any:
+        if "FROM pangea_activity_session_room_position" in self._last:
+            return None if self.position is None else (self.position,)
+        if "MIN(stream_id)" in self._last:
+            return (self.oldest_change,)
+        if "FROM events" in self._last:
+            return (1,)
+        raise AssertionError(self._last)
+
+    def fetchall(self) -> Any:
+        return [("!a",)]
+
+    def wrote(self) -> List[str]:
+        return [q.split()[0] for q in self.sql if q.split()[0] in ("DELETE", "INSERT")]
+
+
+def catch_up(txn: FakeTxn, upto: int) -> None:
+    store = fake_store(FakeDb({}))
+    store._catch_up_txn(txn, upto)
+
+
+class TestCatchUp(unittest.TestCase):
+    def test_a_position_at_or_past_this_readers_is_left_alone(self) -> None:
+        for position in (100, 150):
+            txn = FakeTxn(position)
+            catch_up(txn, 100)
+            self.assertEqual(txn.wrote(), [], position)
+
+    def test_no_position_builds_the_record_whole(self) -> None:
+        txn = FakeTxn(None)
+        catch_up(txn, 100)
+        self.assertEqual(txn.wrote(), ["DELETE", "INSERT", "DELETE", "INSERT"])
+        self.assertIn("DELETE FROM pangea_activity_session_room", txn.sql)
+
+    def test_a_position_the_change_record_no_longer_reaches_rebuilds(self) -> None:
+        txn = FakeTxn(10, oldest_change=50)
+        with self.assertLogs(module.logger, "WARNING"):
+            catch_up(txn, 100)
+        self.assertIn("DELETE FROM pangea_activity_session_room", txn.sql)
+
+    def test_a_position_behind_follows_only_the_rooms_that_changed(self) -> None:
+        txn = FakeTxn(10)
+        catch_up(txn, 100)
+        self.assertNotIn("DELETE FROM pangea_activity_session_room", txn.sql)
+        self.assertTrue(any("current_state_delta_stream" in q for q in txn.sql))
+        self.assertEqual(txn.wrote(), ["DELETE", "INSERT", "DELETE", "INSERT"])
