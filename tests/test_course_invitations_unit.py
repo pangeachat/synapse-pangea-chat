@@ -142,6 +142,22 @@ class TestInvitations(unittest.IsolatedAsyncioTestCase):
         await self.store.revoke(self.ident)
         self.assertEqual(await self.store.claimed_by("@teacher:x"), [])
 
+    async def test_a_request_key_that_could_hold_an_address_is_not_returned(self):
+        keyed, _ = await self.store.prepare(
+            "@operator:x",
+            "conference:someone@school.example",
+            self.spec,
+            "other@school.example",
+            "stu5vwx",
+            3,
+        )
+        await self.store.reserve_creation(keyed, "@claimant:x")
+        await self.store.associate(keyed, "@claimant:x", "!keyed:x")
+        await self.store.complete(keyed, "@claimant:x", "!keyed:x", 12)
+        [row] = await self.store.claimed_by("@claimant:x")
+        self.assertEqual(row["invitation_id"], keyed)
+        self.assertIsNone(row["request_key"])
+
     async def test_a_delivery_address_redirects_mail_but_not_the_claim_identity(self):
         """A corrected address (#936): later mail and the share kit go there, while
         the requesting address stays the one an account claims by without a link."""
