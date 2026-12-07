@@ -554,7 +554,7 @@ class TestRegistration(unittest.TestCase):
             ),
             register_web_resource=lambda path, resource: registered.append(path),
         )
-        with self.assertLogs(module.logger, "WARNING") as logged:
+        with self.assertLogs(module.logger, "ERROR") as logged:
             self.assertIsNone(module.register_activity_usage(api))  # type: ignore[arg-type]
         self.assertEqual(registered, [])
         self.assertIn("PostgreSQL", "".join(logged.output))

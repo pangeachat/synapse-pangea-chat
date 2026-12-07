@@ -19,7 +19,7 @@ the module keeps a copy of its last plan, seats and summaries, and forgets
 the copy only once the room is purged from Synapse's ``rooms`` table.
 
 PostgreSQL only: the reads use its JSON functions and advisory locks. On
-SQLite they are not registered, and registration logs why.
+SQLite they are not registered, and registration logs an error.
 
 The cursor is quest_courses' own (its doc, "Space changes, from a cursor"):
 the same format, the same fit test and the same paging over Synapse's
@@ -1056,11 +1056,10 @@ class ActivityUsageResource(Resource):
 def register_activity_usage(api: ModuleApi) -> Optional[ActivityUsageStore]:
     store = ActivityUsageStore(api)
     if not isinstance(store._db.engine, PostgresEngine):
-        logger.warning(
+        logger.error(
             "activity_usage: needs PostgreSQL; its reads are not registered "
             "on this server"
         )
-        # silent-ok: SQLite homeservers are local dev only; logged above
         return None
     for mode in ("in_use", "changes", "activities"):
         api.register_web_resource(
