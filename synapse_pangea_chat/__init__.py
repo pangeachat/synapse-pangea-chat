@@ -9,6 +9,7 @@ from synapse.events import EventBase
 from synapse.module_api import ModuleApi
 
 from synapse_pangea_chat.activity_session_previews import ActivitySessionPreviews
+from synapse_pangea_chat.activity_usage import register_activity_usage
 from synapse_pangea_chat.analytics_forward import (
     CONFIG_KEY as ANALYTICS_FORWARD_CONFIG_KEY,
 )
@@ -45,6 +46,12 @@ from synapse_pangea_chat.discussion_room import (
 )
 from synapse_pangea_chat.email_invite import InviteByEmail
 from synapse_pangea_chat.email_invite.claim_by_email import ClaimByEmail
+from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
+    PATH as CLAIMED_COURSE_INVITATIONS_PATH,
+)
+from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
+    ClaimedCourseInvitationAPI,
+)
 from synapse_pangea_chat.email_invite.course_claim_emails import CourseClaimMailer
 from synapse_pangea_chat.email_invite.course_claim_notice import CourseClaimNotifier
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
@@ -519,6 +526,12 @@ class PangeaChat:
             path="/_synapse/client/pangea/v1/invite_by_email",
             resource=self.invite_by_email_resource,
         )
+        # The course invitations the caller claimed (the choreographer's
+        # promised-gift check reads it with the caller's own token).
+        api.register_web_resource(
+            path=CLAIMED_COURSE_INVITATIONS_PATH,
+            resource=ClaimedCourseInvitationAPI(api, course_claim_store.invitations),
+        )
         # Which invitations a course's students joined through (the dashboard
         # and the runner read it): served at `…/student_invitations` through
         # register_student_invitations above, which shares that path.
@@ -575,6 +588,11 @@ class PangeaChat:
         # Which course spaces and unclaimed courses use each quest, read by
         # the CMS content review (quest-courses.instructions.md).
         self.quest_courses = register_quest_courses(api, config, course_claim_store)
+
+        # --- Activity Usage ---
+        # Whether any session names an activity, and each activity's play and
+        # completion totals, read by the CMS (activity-usage.instructions.md).
+        self.activity_usage = register_activity_usage(api)
 
         # --- Course Member Emails ---
         # Registered only when enabled, so the path does not exist otherwise.

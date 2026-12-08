@@ -26,7 +26,9 @@ from synapse.media.filepath import MediaFilePaths
 from synapse.metrics.background_process_metrics import run_as_background_process
 from synapse.module_api import ModuleApi
 from synapse.types import JsonMapping, StateMap
+from twisted.web.iweb import IBodyProducer
 from twisted.web.resource import Resource
+from zope.interface import implementer
 
 from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.export_user_data.is_rate_limited import is_rate_limited
@@ -542,7 +544,7 @@ class ExportUserData(Resource):
                         ],
                     }
                 ),
-                _BytesProducer(multipart_body),
+                cast(IBodyProducer, _BytesProducer(multipart_body)),
             )
         )
 
@@ -679,7 +681,7 @@ class ExportUserData(Resource):
                         ],
                     }
                 ),
-                _BytesProducer(body_bytes),
+                cast(IBodyProducer, _BytesProducer(body_bytes)),
             )
         )
 
@@ -903,6 +905,7 @@ def _media_type_to_ext(media_type: str) -> str:
     return mapping.get(media_type, "")
 
 
+@implementer(IBodyProducer)
 class _BytesProducer:
     """A simple IBodyProducer for Twisted's Agent."""
 
@@ -917,6 +920,10 @@ class _BytesProducer:
         return defer.succeed(None)
 
     def pauseProducing(self) -> None:
+        pass
+
+    def resumeProducing(self) -> None:
+        # startProducing writes the complete in-memory body synchronously.
         pass
 
     def stopProducing(self) -> None:

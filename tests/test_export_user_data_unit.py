@@ -3,6 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from synapse.api.errors import StoreError
+from twisted.web.iweb import IBodyProducer
+from zope.interface.verify import verifyObject
 
 import synapse_pangea_chat.export_user_data.export_user_data as export_module
 from synapse_pangea_chat.config import PangeaChatConfig
@@ -11,6 +13,7 @@ from synapse_pangea_chat.export_user_data.export_user_data import (
     ExportUserData,
     JsonExfiltrationWriter,
     _background_process_args,
+    _BytesProducer,
     _looping_call_interval_seconds,
     _media_type_to_ext,
 )
@@ -317,3 +320,15 @@ class TestProcessScheduledExportsRetries(unittest.IsolatedAsyncioTestCase):
         await handler._process_scheduled_exports()
 
         self.assertEqual(handler._export_user_now.await_count, 2)
+
+
+class TestBytesProducerContract(unittest.TestCase):
+    def test_declares_and_implements_the_http_body_contract(self):
+        body = b"export payload"
+        producer = _BytesProducer(body)
+        self.assertTrue(verifyObject(IBodyProducer, producer))
+        self.assertEqual(producer.length, len(body))
+        consumer = SimpleNamespace(write=MagicMock())
+        finished = producer.startProducing(consumer)
+        consumer.write.assert_called_once_with(body)
+        self.assertTrue(finished.called)
