@@ -766,7 +766,10 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
             },
         )
         self.assertEqual(self.course_lists(admin, loose), 1)
-        self.assertEqual(self.course_lists(admin, "a b"), 0)
+        # An id no list could record is refused, never read as unused.
+        self.assertEqual(
+            self.call("in_use", admin, {"activity_id": "a b"}).status_code, 400
+        )
         # Teacher-mode pins name activities too (the app shows them when a
         # course has no valid list).
         self.put(
@@ -794,6 +797,32 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         self.assertEqual(self.course_lists(admin, pinned), 1)
         self.put(teacher, space, COURSE_LIST, "", {})
         self.assertEqual(self.course_lists(admin, pinned), 0)
+
+    async def test_escapes_postgres_refuses_are_rewritten_and_no_other(
+        self,
+    ) -> None:
+        from synapse_pangea_chat.activity_usage import activity_usage as module
+
+        await self.setup_server()
+        cases = [
+            (r'{"a":"x\u0000y"}', {"a": "x_y"}),
+            (r'{"a":"\u0000\u0000\u0000\u0000"}', {"a": "____"}),
+            (r'{"a":"\\u0000"}', {"a": "\\u0000"}),
+            (r'{"a":"\\\u0000"}', {"a": "\\_"}),
+            (r'{"a":"\\\\\u0000"}', {"a": "\\\\_"}),
+            (r'{"a":"\ud800"}', {"a": "_"}),
+            (r'{"a":"\uDC00x"}', {"a": "_x"}),
+            (r'{"a":"\ud83d\ude00"}', {"a": "__"}),
+            (r'{"\u0000k":1}', {"_k": 1}),
+            (r'{"a":"\u00e9\n"}', {"a": "\u00e9\n"}),
+        ]
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            for raw, expected in cases:
+                cur.execute(
+                    f"SELECT {module._jsonb('x.t')} FROM (SELECT %s::text AS t) x",
+                    (raw,),
+                )
+                self.assertEqual(cur.fetchone()[0], expected, raw)
 
     async def test_an_event_with_a_nul_escape_still_counts(self) -> None:
         await self.setup_server()

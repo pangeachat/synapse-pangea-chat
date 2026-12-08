@@ -351,13 +351,16 @@ def activity_totals(activity_id: str, sessions: Iterable[Session]) -> Dict[str, 
 
 # A NUL or surrogate escape in event JSON text, not one escaped itself: an
 # even run of backslashes before it, after the start or another character.
+# Both halves of a valid pair (any emoji, as Synapse stores JSON ASCII-only)
+# match too and become ``__``: harmless, as activity ids are ASCII. A NUL
+# inside an id becomes ``_``, so such an id counts as its rewritten form.
 _ODD_ESCAPE = r"(^|[^\\])((\\\\)*)\\u(0000|[dD][89a-fA-F][0-9a-fA-F][0-9a-fA-F])"
 
 
 def _jsonb(column: str) -> str:
     """Event JSON text as ``jsonb``. Postgres refuses a NUL or a lone
     surrogate escape in any JSON it reads, and Synapse stores what clients
-    send, so each such escape becomes ``_`` first: one odd event must not
+    send, so each such escape (paired surrogates too) becomes ``_`` first: one odd event must not
     stop every read. Twice, since a match takes the character before it and
     so skips an escape that directly follows another."""
 
@@ -594,10 +597,12 @@ class ActivityUsageStore:
         await self._db.runInteraction("activity_usage_create", create)
         self._ready = True
 
-    async def catch_up(self) -> None:
-        """Bring the session room record up to everything Synapse has
-        written. Every read calls this first, so a session started a moment
-        ago counts."""
+    async def catch_up(self, lists: bool = False) -> None:
+        """Bring the session room record, and with ``lists`` the course list
+        record, up to everything Synapse has written. Every read calls this
+        first, so a session started or a list edited a moment ago counts. Only
+        ``in_use`` asks for lists, so a list event no read can parse fails
+        that check (closed) without holding back the totals reads."""
         await self._ensure()
         upto = self.written_up_to()
         # READ COMMITTED, so each statement after the lock sees what the
@@ -608,15 +613,18 @@ class ActivityUsageStore:
             "activity_usage_catch_up",
             self._catch_up_txn,
             upto,
+            lists,
             isolation_level=IsolationLevel.READ_COMMITTED,
         )
 
-    def _catch_up_txn(self, txn: Any, upto: int) -> None:
+    def _catch_up_txn(self, txn: Any, upto: int, lists: bool = True) -> None:
         txn.execute("SELECT pg_advisory_xact_lock(?)", (_CATCH_UP_LOCK_KEY,))
         since = self._resume_txn(txn, SESSION_POSITION, upto, "session room")
         if since is not _CURRENT:
             self._sessions_txn(txn, since, upto)
             self._set_position_txn(txn, SESSION_POSITION, upto)
+        if not lists:
+            return
         since = self._resume_txn(txn, LIST_POSITION, upto, "course list")
         if since is not _CURRENT:
             self._course_lists_txn(txn, since, upto)
@@ -802,7 +810,6 @@ class ActivityUsageStore:
         """Bring the course list rows up to ``upto``: whole when ``since`` is
         None, else only for the spaces whose list or pins changed after it."""
         for kind in LIST_TYPES:
-            changed, dropped = self._changes_txn(txn, kind, since, upto)
             if since is None:
                 # Every space holding this state now is read again. A space
                 # that no longer holds it keeps its rows: they are its last
@@ -815,21 +822,10 @@ class ActivityUsageStore:
                     (kind, kind),
                 )
                 _insert_list_ids_txn(txn, kind, _CURRENT_LISTS_SQL, (kind,))
-            else:
-                held = [room for room in changed if room not in dropped]
-                for start in range(0, len(held), _KEEP_BATCH):
-                    batch = held[start : start + _KEEP_BATCH]
-                    clause, args = self._in("room_id", batch)
-                    txn.execute(
-                        "DELETE FROM pangea_activity_course_list "
-                        f"WHERE kind = ? AND {clause}",
-                        (kind, *args),
-                    )
-                    clause, args = self._in("cse.room_id", batch)
-                    _insert_list_ids_txn(
-                        txn, kind, f"{_CURRENT_LISTS_SQL} AND {clause}", (kind, *args)
-                    )
-            self._dropped_lists_txn(txn, kind, dropped)
+            # Current state may already be past ``upto``, so each space the
+            # record shows changing is set from its version as of ``upto``,
+            # which a whole build's read of current state may have missed.
+            self._list_versions_txn(txn, kind, since, upto)
         if since is None:
             # The reads join ``rooms``, so a purged space's rows already count
             # for nothing; they hold only activity ids. Sweeping the whole
@@ -840,42 +836,40 @@ class ActivityUsageStore:
                 "WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.room_id = c.room_id)"
             )
 
-    def _dropped_lists_txn(
-        self, txn: Any, kind: str, dropped: Mapping[str, int]
+    def _list_versions_txn(
+        self, txn: Any, kind: str, since: Optional[int], upto: int
     ) -> None:
-        """Each space whose ``kind`` state was last dropped (the server left
-        it, or a state reset) keeps the ids of the version the drop replaced.
-        When that version's event is gone, the space keeps the rows it had and
-        the gap is reported."""
-        rooms = list(dropped)
-        missing = 0
-        for start in range(0, len(rooms), _KEEP_BATCH):
-            batch = rooms[start : start + _KEEP_BATCH]
-            clause, args = self._in("d.room_id", batch)
-            txn.execute(
-                f"""
-                SELECT d.room_id, d.stream_id, ej.event_id
-                FROM current_state_delta_stream d
-                LEFT JOIN event_json ej ON ej.event_id = d.prev_event_id
-                WHERE d.event_id IS NULL AND d.type = ? AND d.state_key = ''
-                AND {clause}
-                """,
-                (kind, *args),
-            )
-            last: Dict[str, Optional[str]] = {}
-            for room, stream, event_id in txn.fetchall():
-                if int(stream) == dropped[room]:
-                    last[room] = event_id
-            found = {room: e for room, e in last.items() if e is not None}
-            missing += len(batch) - len(found)
-            if not found:
-                continue
-            clause, args = self._in("room_id", list(found))
+        """Set each space whose ``kind`` state changed in the range to the
+        ids of its version as of ``upto``: the event its latest change there
+        wrote or, for a drop (the server left, or a state reset), the one the
+        drop replaced, so a dropped list keeps counting. When that event
+        cannot be read, the space keeps the rows it had and the gap is
+        reported."""
+        txn.execute(
+            """
+            SELECT d.room_id, d.stream_id, ej.event_id
+            FROM current_state_delta_stream d
+            LEFT JOIN event_json ej
+                ON ej.event_id = COALESCE(d.event_id, d.prev_event_id)
+            WHERE d.stream_id > ? AND d.stream_id <= ? AND d.type = ?
+            AND d.state_key = ''
+            ORDER BY d.stream_id
+            """,
+            (-1 if since is None else since, upto, kind),
+        )
+        latest: Dict[str, Optional[str]] = {}
+        for room, _stream, event_id in txn.fetchall():
+            latest[room] = event_id
+        found = [(room, e) for room, e in latest.items() if e is not None]
+        missing = len(latest) - len(found)
+        for start in range(0, len(found), _KEEP_BATCH):
+            batch = found[start : start + _KEEP_BATCH]
+            clause, args = self._in("room_id", [room for room, _ in batch])
             txn.execute(
                 f"DELETE FROM pangea_activity_course_list WHERE kind = ? AND {clause}",
                 (kind, *args),
             )
-            clause, args = self._in("ej.event_id", list(found.values()))
+            clause, args = self._in("ej.event_id", [e for _, e in batch])
             _insert_list_ids_txn(
                 txn,
                 kind,
@@ -884,7 +878,7 @@ class ActivityUsageStore:
             )
         if missing:
             logger.error(
-                "activity_usage: %d dropped %s event(s) could not be read; those "
+                "activity_usage: %d %s event(s) could not be read; those "
                 "spaces keep the activities last recorded for them",
                 missing,
                 kind,
@@ -907,7 +901,7 @@ class ActivityUsageStore:
         """The session rooms naming the activity now, finished or not; and
         the course spaces whose Can-Do list or pins name it, shown or
         removed."""
-        await self.catch_up()
+        await self.catch_up(lists=True)
         rows = await self._db.execute(
             "activity_usage_in_use",
             f"""
@@ -1317,6 +1311,10 @@ class ActivityUsageResource(Resource):
         activity_id = _arg(request, "activity_id")
         if not activity_id:
             raise _BadRequest("activity_id is required")
+        # The course list record keeps only ids shaped like CMS ids, so any
+        # other would read as unused there: refused rather than counted 0.
+        if not _LISTABLE_ID.fullmatch(activity_id):
+            raise _BadRequest("activity_id is not an activity id")
         session_rooms, course_lists = await self._store.in_use(activity_id)
         return {
             "activity_id": activity_id,

@@ -374,6 +374,15 @@ class TestResource(unittest.TestCase):
             body, {"activity_id": "a", "session_rooms": 2, "course_lists": 3}
         )
 
+    def test_in_use_refuses_an_id_no_list_could_record(self) -> None:
+        class Never:
+            async def in_use(self, _activity: str) -> tuple:
+                raise AssertionError("not asked")
+
+        for bad in ("a b", "x" * 129, "@user:server"):
+            code, _ = answer(resource(Never(), "in_use"), request(activity_id=bad))
+            self.assertEqual(code, 400, bad)
+
     def test_a_cursor_whose_changes_were_lost_starts_over(self) -> None:
         class Lost:
             def written_up_to(self) -> int:
@@ -445,7 +454,6 @@ class FakeTxn:
         last_issued: int = 10**9,
         list_position: Optional[int] = CURRENT,
         list_changes: Optional[List[tuple]] = None,
-        dropped_lists: Optional[List[tuple]] = None,
     ) -> None:
         self.position = position
         self.last_issued = last_issued
@@ -456,11 +464,10 @@ class FakeTxn:
         )
         self.left_state = left_state or []
         # Course lists (``pangea.course_missions`` only; pins never change
-        # here): the position, (room, stream, dropped) changes, and each
-        # drop as (room, stream, replaced event id or None when it is gone).
+        # here): the position and each change as (room, stream, the event
+        # holding the version it left, or None when that event is gone).
         self.list_position = list_position
         self.list_changes = list_changes or []
-        self.dropped_lists = dropped_lists or []
         self.sql: List[str] = []
         self.args: List[Any] = []
         self._last = ""
@@ -495,8 +502,6 @@ class FakeTxn:
         if kinds:
             if module.COURSE_LIST_TYPE not in kinds:
                 return []
-            if "LEFT JOIN event_json ej ON ej.event_id = d.prev_event_id" in self._last:
-                return self.dropped_lists
             if "FROM current_state_delta_stream" in self._last:
                 return self.list_changes
         if "INNER JOIN event_json ej ON ej.event_id = d.prev_event_id" in self._last:
@@ -667,14 +672,22 @@ class TestCourseListCatchUp(unittest.TestCase):
     def test_lists_follow_their_own_position(self) -> None:
         # Session rooms current, lists behind: only the lists catch up, and
         # only their position moves.
-        txn = FakeTxn(150, list_position=10, list_changes=[("!c1", 20, False)])
+        txn = FakeTxn(150, list_position=10, list_changes=[("!c1", 20, "$v1")])
         catch_up(txn, 100)
-        self.assertEqual(txn.list_inserts(), [("current", {"!c1"})])
+        self.assertEqual(txn.list_inserts(), [("replaced", {"$v1"})])
         moved = [q for q in txn.sql if q.startswith("INSERT INTO pangea_activity")]
         self.assertTrue(all("course_list" in q for q in moved), moved)
         self.assertIn(
             "INSERT INTO pangea_activity_course_list_position", " ".join(moved)
         )
+
+    def test_the_totals_reads_catch_up_no_list(self) -> None:
+        # Only ``in_use`` needs the lists: a list no read can parse must not
+        # hold back the totals.
+        txn = FakeTxn(10, list_position=None)
+        fake_store(FakeDb({}))._catch_up_txn(txn, 100, lists=False)
+        self.assertEqual(txn.list_inserts(), [])
+        self.assertFalse(any("course_list_position" in q for q in txn.sql))
 
     def test_a_current_list_position_reads_no_list(self) -> None:
         txn = FakeTxn(10, list_position=100)
@@ -697,6 +710,15 @@ class TestCourseListCatchUp(unittest.TestCase):
         # keeps its rows.
         cleared = [q for q in txn.sql if "c.kind = ? AND EXISTS" in q]
         self.assertEqual(len(cleared), 2)
+        # A whole build sweeps purged spaces' rows.
+        self.assertTrue(any(_SWEEP in q for q in txn.sql))
+
+    def test_a_whole_build_then_sets_recorded_changes_as_of_upto(self) -> None:
+        # The list was dropped after ``upto``, so current state misses it;
+        # its version as of ``upto`` is read from the record instead.
+        txn = FakeTxn(100, list_position=None, list_changes=[("!c1", 90, "$v")])
+        catch_up(txn, 100)
+        self.assertEqual(txn.list_inserts(), [("current", set()), ("replaced", {"$v"})])
 
     def test_a_list_position_out_of_reach_or_impossible_rebuilds(self) -> None:
         with self.assertLogs(module.logger, "WARNING"):
@@ -708,43 +730,31 @@ class TestCourseListCatchUp(unittest.TestCase):
             catch_up(txn, 100)
         self.assertEqual(txn.list_inserts()[0], ("current", set()))
 
-    def test_a_changed_list_is_read_again_and_others_left_alone(self) -> None:
-        txn = FakeTxn(100, list_position=10, list_changes=[("!c1", 20, False)])
+    def test_a_changed_list_is_read_from_its_version_and_others_left_alone(
+        self,
+    ) -> None:
+        txn = FakeTxn(100, list_position=10, list_changes=[("!c1", 20, "$v1")])
         catch_up(txn, 100)
         self.assertEqual(txn.list_deletes(), [{"!c1"}])
-        self.assertEqual(txn.list_inserts(), [("current", {"!c1"})])
+        # Never from current state, which may be past ``upto``.
+        self.assertEqual(txn.list_inserts(), [("replaced", {"$v1"})])
         # Purged spaces are swept only by a whole build: no full scan per edit.
-        self.assertFalse(
-            any(
-                "pangea_activity_course_list c WHERE NOT EXISTS (SELECT 1 FROM rooms"
-                in q
-                for q in txn.sql
-            )
-        )
+        self.assertFalse(any(_SWEEP in q for q in txn.sql))
 
-    def test_a_dropped_list_keeps_its_last_version(self) -> None:
-        # The server left, or a state reset: both keep the replaced list.
+    def test_the_latest_change_in_range_wins(self) -> None:
+        # Edited, then dropped (the server left, or a state reset): the
+        # record gives the event the drop replaced, so its ids keep counting.
         txn = FakeTxn(
             100,
             list_position=10,
-            list_changes=[("!gone", 20, False), ("!gone", 30, True)],
-            dropped_lists=[
-                ("!gone", 30, "$last"),
-                # An earlier drop is not the space's last version.
-                ("!gone", 12, "$older"),
-            ],
+            list_changes=[("!gone", 20, "$edit"), ("!gone", 30, "$last")],
         )
         catch_up(txn, 100)
         self.assertEqual(txn.list_deletes(), [{"!gone"}])
         self.assertEqual(txn.list_inserts(), [("replaced", {"$last"})])
 
-    def test_a_dropped_list_whose_event_is_gone_keeps_its_rows(self) -> None:
-        txn = FakeTxn(
-            100,
-            list_position=10,
-            list_changes=[("!gone", 30, True)],
-            dropped_lists=[("!gone", 30, None)],
-        )
+    def test_a_version_whose_event_is_gone_keeps_its_rows(self) -> None:
+        txn = FakeTxn(100, list_position=10, list_changes=[("!gone", 30, None)])
         with self.assertLogs(module.logger, "ERROR") as logged:
             catch_up(txn, 100)
         self.assertEqual(txn.list_deletes(), [])
@@ -755,11 +765,16 @@ class TestCourseListCatchUp(unittest.TestCase):
         txn = FakeTxn(
             100,
             list_position=10,
-            list_changes=[("!a", 20, False), ("!b", 21, False)],
+            list_changes=[("!a", 20, "$a"), ("!b", 21, "$b")],
         )
         with mock.patch.object(module, "_KEEP_BATCH", 1):
             catch_up(txn, 100)
-        self.assertEqual(txn.list_inserts(), [("current", {"!a"}), ("current", {"!b"})])
+        self.assertEqual(
+            txn.list_inserts(), [("replaced", {"$a"}), ("replaced", {"$b"})]
+        )
+
+
+_SWEEP = "pangea_activity_course_list c WHERE NOT EXISTS (SELECT 1 FROM rooms"
 
 
 class TestRegistration(unittest.TestCase):
