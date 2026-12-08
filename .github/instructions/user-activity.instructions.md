@@ -4,7 +4,7 @@ applyTo: "synapse_pangea_chat/user_activity/**"
 
 # User Activity Endpoints
 
-Four Synapse module endpoints that power the engagement runner (three reads and the refresh of the kept activity table). Called by the [bot engagement doc](../../../pangea-bot/.github/instructions/engagement.instructions.md).
+Four Synapse module endpoints that power the engagement runner (three reads and the refresh of the kept activity table). Called by the engagement runner in `pangeachat/engagement`.
 
 ## Endpoints
 
@@ -164,15 +164,6 @@ What this gives up, and why that is enough: the times are as fresh as the last r
 4. **Filter, assemble & paginate** — Apply `include_user_id` / `exclude_user_id`, sort by `created_ts` desc, then slice for pagination.
 
 The `user_courses`, `course_activities` and notification-cooldown queries on `events` are scoped by room or sender and timestamp; the users route itself never queries `events` or `user_ips` at request time (the kept activity table, above).
-
-## Bot-Side Consumer
-
-The [engagement doc](../../../pangea-bot/.github/instructions/engagement.instructions.md) in `pangea-bot`:
-
-1. Paginates through all users via `user_activity`
-2. For each inactive user, fetches their courses via `user_courses` — picks the first course (most recently active)
-3. Calls `course_activities` with `exclude_user_id=<user_id>` to find activity rooms the user hasn't joined
-4. Picks the newest eligible room and invites the user
 
 ## Key Files
 
