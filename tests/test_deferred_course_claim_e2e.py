@@ -112,6 +112,28 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
             self.request("GET", status_path, op).json()["status"], "prepared"
         )
         self.assertEqual(self.request("GET", status_path, student).status_code, 403)
+        # The course's one link, read by an administrator to give by hand: the link
+        # the first email carried, the same at every read, and no email is sent.
+        self.assertEqual(
+            self.request("GET", status_path + "/link", student).status_code, 403
+        )
+        link = self.request("GET", status_path + "/link", op)
+        self.assertEqual(link.status_code, 200, link.text)
+        self.assertEqual(
+            link.json(), {"invitation_id": ident, "claim_url": APP + "/" + code}
+        )
+        self.assertEqual(link.headers["Cache-Control"], "no-store")
+        self.assertEqual(
+            self.request("GET", status_path + "/link", op).json(), link.json()
+        )
+        self.assertEqual(
+            self.request("POST", status_path + "/link", op, {}).status_code, 405
+        )
+        self.assertEqual(
+            self.request("GET", status_path + "/other", op).status_code, 404
+        )
+        self.assertEqual(len(self.sink.messages_to(email)), 1)
+        self.assertNotIn(code, "\n".join(self.server_log()))
         reminder = self.post(
             "v2/send_course_claim_reminder",
             op,
@@ -134,7 +156,8 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
         new_code = re.search(
             re.escape(APP) + r"/([a-zA-Z0-9]{7})", body_text(message)
         ).group(1)
-        self.assertNotEqual(code, new_code)
+        # A reminder carries the same link as the first email.
+        self.assertEqual(code, new_code)
         self.cms.seed_engagement_copy(
             "course_invite/class_link",
             {
@@ -193,6 +216,10 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
             stolen = self.post("v1/knock_with_code", student, {"access_code": link})
             self.assertEqual(stolen.status_code, 404, stolen.text)
         self.assertEqual(len(self.sink.messages_to(email)), 3)
+        # A claimed course has no link to give.
+        self.assertEqual(
+            self.request("GET", status_path + "/link", op).status_code, 409
+        )
         self.assertEqual(
             self.post(
                 "v1/preview_with_code", teacher, {"access_code": code}

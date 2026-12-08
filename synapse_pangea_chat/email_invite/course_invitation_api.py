@@ -112,7 +112,15 @@ class CourseInvitationAPI(Resource):
             operator = requester.user.to_string()
             if not await self.api.is_user_admin(operator):
                 raise SynapseError(403, "Admin access required")
-            if self.mode == "status" and method == "POST":
+            if self.mode == "status" and self._subpath(request) == ["link"]:
+                if method != "GET":
+                    raise SynapseError(405, "Method not allowed")
+                result = await self.link(operator)
+                # The answer is a credential: no cache or proxy keeps it.
+                request.setHeader(b"Cache-Control", b"no-store")
+            elif self.mode == "status" and self._subpath(request):
+                raise SynapseError(404, "Not found", Codes.NOT_FOUND)
+            elif self.mode == "status" and method == "POST":
                 body = await extract_body_json(request)
                 if not isinstance(body, dict):
                     raise SynapseError(400, "Expected a JSON object")
@@ -155,6 +163,46 @@ class CourseInvitationAPI(Resource):
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
+
+    @staticmethod
+    def _subpath(request):
+        """What follows the invitation id in the path, as text."""
+        return [
+            part.decode("ascii", errors="replace")
+            for part in (getattr(request, "postpath", None) or [])
+            if part
+        ]
+
+    async def link(self, operator=None):
+        """The course's one claim link, for an administrator to give the educator
+        by hand. Sends nothing. Only a prepared invitation has one."""
+        ident = self.invitation_id
+        if not ident:
+            raise SynapseError(404, "Invitation not found")
+        if ident.startswith("!"):
+            raise SynapseError(400, "A room-backed course has no stored claim link")
+        code = await self.link_code(ident)
+        # Who read it and for which invitation; never the link.
+        logger.info("Invitation %s claim link read by %s", ident, operator)
+        return {
+            "invitation_id": ident,
+            "claim_url": build_join_url(self.config.app_base_url, code),
+        }
+
+    async def link_code(self, ident):
+        """The code of the invitation's claim link, given one first if it was
+        prepared before links were kept."""
+        found = await self.invitations.claim_code(ident)
+        if found is None:
+            raise SynapseError(404, "Invitation not found")
+        status, code = found
+        if status != "prepared":
+            raise SynapseError(
+                409,
+                "Only a prepared invitation has a claim link",
+                additional_fields={"status": status},
+            )
+        return code or await self.invitations.keep_claim_code(ident, await self.code())
 
     async def code(self):
         code = await new_unique_code(self.api._hs.get_datastores().main, self.claims)
@@ -203,7 +251,7 @@ class CourseInvitationAPI(Resource):
         # The invitation is stored before any email goes out, so a failed send leaves it
         # prepared and eligible for an explicit resend.
         if created and send_email:
-            await self.send(ident, code, email, spec=spec)
+            await self.send(ident, await self.link_code(ident), email, spec=spec)
         return await self.invitations.status(ident)
 
     async def replace(self, operator, body):
@@ -388,7 +436,8 @@ class CourseInvitationAPI(Resource):
         # ``claimed_email`` is accepted from older callers and ignored: the email at the
         # claim is the CMS's published copy, read then (claim_email_copy.py).
         address = send_to or await self.invitations.delivery_address(ident)
-        await self.send(ident, await self.code(), address, rendered=rendered)
+        # Every email carries the course's one link.
+        await self.send(ident, await self.link_code(ident), address, rendered=rendered)
         return await self.invitations.status(ident)
 
     async def send(self, ident, code, email, spec=None, rendered=None):
