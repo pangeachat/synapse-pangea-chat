@@ -546,7 +546,7 @@ class FakeTxn:
 
 def catch_up(txn: FakeTxn, upto: int) -> None:
     store = fake_store(FakeDb({}))
-    store._catch_up_txn(txn, upto)
+    store._catch_up_txn(txn, upto, lists=True)
 
 
 class TestCatchUp(unittest.TestCase):
@@ -718,7 +718,12 @@ class TestCourseListCatchUp(unittest.TestCase):
         # its version as of ``upto`` is read from the record instead.
         txn = FakeTxn(100, list_position=None, list_changes=[("!c1", 90, "$v")])
         catch_up(txn, 100)
-        self.assertEqual(txn.list_inserts(), [("current", set()), ("replaced", {"$v"})])
+        # Then current state, for every other space only.
+        self.assertEqual(
+            txn.list_inserts(), [("replaced", {"$v"}), ("current", {"!c1"})]
+        )
+        current = [q for q in txn.sql if "AND NOT (cse.room_id" in q]
+        self.assertEqual(len(current), 1)
 
     def test_a_list_position_out_of_reach_or_impossible_rebuilds(self) -> None:
         with self.assertLogs(module.logger, "WARNING"):

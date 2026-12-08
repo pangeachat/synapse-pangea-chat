@@ -617,7 +617,7 @@ class ActivityUsageStore:
             isolation_level=IsolationLevel.READ_COMMITTED,
         )
 
-    def _catch_up_txn(self, txn: Any, upto: int, lists: bool = True) -> None:
+    def _catch_up_txn(self, txn: Any, upto: int, lists: bool) -> None:
         txn.execute("SELECT pg_advisory_xact_lock(?)", (_CATCH_UP_LOCK_KEY,))
         since = self._resume_txn(txn, SESSION_POSITION, upto, "session room")
         if since is not _CURRENT:
@@ -821,11 +821,19 @@ class ActivityUsageStore:
                     "AND cse.state_key = '')",
                     (kind, kind),
                 )
-                _insert_list_ids_txn(txn, kind, _CURRENT_LISTS_SQL, (kind,))
             # Current state may already be past ``upto``, so each space the
-            # record shows changing is set from its version as of ``upto``,
-            # which a whole build's read of current state may have missed.
-            self._list_versions_txn(txn, kind, since, upto)
+            # record shows changing is set from its version as of ``upto``.
+            read = self._list_versions_txn(txn, kind, since, upto)
+            if since is None:
+                # The rest are read from current state once: their last change
+                # is older than the record (so current state is that version),
+                # or its event could not be read.
+                source, args = _CURRENT_LISTS_SQL, [kind]
+                if read:
+                    clause, more = self._in("cse.room_id", sorted(read))
+                    source += f" AND NOT ({clause})"
+                    args += list(more)
+                _insert_list_ids_txn(txn, kind, source, args)
         if since is None:
             # The reads join ``rooms``, so a purged space's rows already count
             # for nothing; they hold only activity ids. Sweeping the whole
@@ -838,13 +846,13 @@ class ActivityUsageStore:
 
     def _list_versions_txn(
         self, txn: Any, kind: str, since: Optional[int], upto: int
-    ) -> None:
+    ) -> Set[str]:
         """Set each space whose ``kind`` state changed in the range to the
         ids of its version as of ``upto``: the event its latest change there
         wrote or, for a drop (the server left, or a state reset), the one the
         drop replaced, so a dropped list keeps counting. When that event
         cannot be read, the space keeps the rows it had and the gap is
-        reported."""
+        reported. Returns the spaces whose version was read."""
         txn.execute(
             """
             SELECT d.room_id, d.stream_id, ej.event_id
@@ -883,6 +891,7 @@ class ActivityUsageStore:
                 missing,
                 kind,
             )
+        return {room for room, _ in found}
 
     def _join_txn(self, txn: Any, sessions: Dict[str, Session]) -> None:
         if not sessions:
