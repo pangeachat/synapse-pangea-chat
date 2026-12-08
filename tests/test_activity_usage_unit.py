@@ -17,6 +17,7 @@ from synapse_pangea_chat.activity_usage.activity_usage import (
     Session,
     activity_totals,
     cards,
+    course_list_activities,
     learner_card,
     listable,
 )
@@ -354,13 +355,25 @@ def answer(made: ActivityUsageResource, req: Any) -> tuple:
 class TestResource(unittest.TestCase):
     def test_a_failed_live_read_answers_500_and_no_count(self) -> None:
         class Failing:
-            async def session_rooms(self, _activity: str) -> int:
+            async def in_use(self, _activity: str) -> int:
                 raise RuntimeError("database gone")
 
         with self.assertLogs(module.logger, "ERROR"):
             code, body = answer(resource(Failing(), "in_use"), request(activity_id="a"))
         self.assertEqual(code, 500)
         self.assertNotIn("session_rooms", body)
+        self.assertNotIn("course_lists", body)
+
+    def test_in_use_answers_both_counts(self) -> None:
+        class Counting:
+            async def in_use(self, _activity: str) -> tuple:
+                return 2, 3
+
+        code, body = answer(resource(Counting(), "in_use"), request(activity_id="a"))
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            body, {"activity_id": "a", "session_rooms": 2, "course_lists": 3}
+        )
 
     def test_a_cursor_whose_changes_were_lost_starts_over(self) -> None:
         class Lost:
@@ -427,6 +440,9 @@ class FakeTxn:
         plan_changes: Optional[List[tuple]] = None,
         left_state: Optional[List[tuple]] = None,
         last_issued: int = 10**9,
+        list_changes: Optional[List[tuple]] = None,
+        lists: Optional[List[tuple]] = None,
+        left_lists: Optional[List[tuple]] = None,
     ) -> None:
         self.position = position
         self.last_issued = last_issued
@@ -436,6 +452,12 @@ class FakeTxn:
             plan_changes if plan_changes is not None else [("!a", 20, False)]
         )
         self.left_state = left_state or []
+        # Course lists: (room, stream, dropped) changes; each space's current
+        # list as (room, event json); and the left spaces' drops as
+        # (room, stream, type, replaced event json).
+        self.list_changes = list_changes or []
+        self.lists = lists or []
+        self.left_lists = left_lists or []
         self.sql: List[str] = []
         self.args: List[Any] = []
         self._last = ""
@@ -462,6 +484,15 @@ class FakeTxn:
         raise AssertionError(self._last)
 
     def fetchall(self) -> Any:
+        lists = module.COURSE_LIST_TYPE in tuple(self.args[-1])
+        if "LEFT JOIN event_json ej ON ej.event_id = d.prev_event_id" in self._last:
+            return self.left_lists
+        if lists and "FROM current_state_delta_stream" in self._last:
+            return self.list_changes
+        if lists and "FROM current_state_events cse" in self._last:
+            # ``= ANY(?)``: the rooms come as one list argument.
+            rooms = {r for arg in self.args[-1][1:] for r in arg}
+            return [r for r in self.lists if not rooms or r[0] in rooms]
         if "INNER JOIN event_json ej ON ej.event_id = d.prev_event_id" in self._last:
             return self.left_state
         if "FROM current_state_delta_stream" in self._last:
@@ -472,6 +503,14 @@ class FakeTxn:
 
     def wrote(self) -> List[str]:
         return [q.split()[0] for q in self.sql if q.split()[0] in ("DELETE", "INSERT")]
+
+    def listed(self) -> set:
+        return {
+            row
+            for q, rows in zip(self.sql, self.args)
+            if "INSERT INTO pangea_activity_course_list" in q
+            for row in rows
+        }
 
     def kept(self) -> List[Any]:
         return [
@@ -505,8 +544,12 @@ class TestCatchUp(unittest.TestCase):
     def test_no_position_builds_the_record_whole(self) -> None:
         txn = FakeTxn(None)
         catch_up(txn, 100)
+        # Sessions, then course lists, then purged copies of each, then the
+        # position.
         self.assertEqual(
-            txn.wrote(), ["DELETE", "INSERT", "DELETE", "DELETE", "DELETE", "INSERT"]
+            txn.wrote(),
+            ["DELETE", "INSERT", "DELETE", "DELETE", "DELETE", "DELETE", "DELETE"]
+            + ["INSERT"],
         )
         self.assertIn("DELETE FROM pangea_activity_session_room", txn.sql)
 
@@ -522,7 +565,8 @@ class TestCatchUp(unittest.TestCase):
         self.assertNotIn("DELETE FROM pangea_activity_session_room", txn.sql)
         self.assertTrue(any("current_state_delta_stream" in q for q in txn.sql))
         self.assertEqual(
-            txn.wrote(), ["DELETE", "INSERT", "DELETE", "DELETE", "DELETE", "INSERT"]
+            txn.wrote(),
+            ["DELETE", "INSERT", "DELETE", "DELETE", "DELETE", "DELETE", "INSERT"],
         )
         self.assertEqual(txn.kept(), [])
         # A purged room's copy is deleted on every catch-up.
@@ -606,6 +650,144 @@ class TestCatchUp(unittest.TestCase):
         self.assertEqual(txn.kept(), [])
 
 
+def course_list(*missions: Any, removed: Any = None) -> str:
+    content: Dict[str, Any] = {"version": 1, "revision": 1, "missions": list(missions)}
+    if removed is not None:
+        content["removed_missions"] = removed
+    return json.dumps({"content": content})
+
+
+class TestCourseListActivities(unittest.TestCase):
+    def test_shown_hidden_and_removed_can_dos_all_count(self) -> None:
+        content = json.loads(
+            course_list(
+                {"lo_id": "lo1", "activity_ids": ["a", "b"]},
+                {"lo_id": "lo2", "activity_ids": [], "removed_activity_ids": ["c"]},
+                removed=[{"lo_id": "lo3", "activity_ids": ["d"], "shown_count": 1}],
+            )
+        )["content"]
+        self.assertEqual(course_list_activities(content), {"a", "b", "c", "d"})
+
+    def test_a_list_the_app_would_refuse_still_counts_its_ids(self) -> None:
+        # The delete check refuses when in doubt: a bad version, a duplicate
+        # Can-Do or a non-text id elsewhere does not hide the ids that are
+        # there.
+        content = {
+            "version": 7,
+            "missions": [
+                {"lo_id": "lo1", "activity_ids": ["a", 3, None, ""]},
+                {"lo_id": "lo1", "activity_ids": "b"},
+                "junk",
+            ],
+            "removed_missions": [{"activity_ids": ["c"]}],
+        }
+        self.assertEqual(course_list_activities(content), {"a", "c"})
+
+    def test_anything_but_a_list_names_nothing(self) -> None:
+        contents: List[Any] = [None, [], "x", {}, {"missions": {"a": 1}}]
+        for content in contents:
+            self.assertEqual(course_list_activities(content), set(), content)
+
+    def test_only_the_fields_of_the_shape_count(self) -> None:
+        # A removed Can-Do has no hidden list; a note is text, not ids.
+        content = {
+            "missions": [{"lo_id": "lo1", "activity_ids": [], "note": "a"}],
+            "removed_missions": [{"activity_ids": [], "removed_activity_ids": ["x"]}],
+        }
+        self.assertEqual(course_list_activities(content), set())
+
+
+class TestCourseListCatchUp(unittest.TestCase):
+    LIST = course_list({"lo_id": "lo1", "activity_ids": ["a"]})
+
+    def test_a_whole_build_reads_every_list_the_server_holds(self) -> None:
+        txn = FakeTxn(None, lists=[("!c1", self.LIST), ("!c2", "{}")])
+        catch_up(txn, 100)
+        self.assertEqual(txn.listed(), {("!c1", "a")})
+        # Only spaces the server is in are cleared: a left space keeps its
+        # rows past the reach of the change record.
+        [clear] = [
+            q
+            for q in txn.sql
+            if "DELETE FROM pangea_activity_course_list c" in q
+            and "EXISTS (SELECT 1 FROM current_state_events" in q
+        ]
+        self.assertIn("cse.type = ?", clear)
+
+    def test_a_changed_list_is_read_again_and_others_left_alone(self) -> None:
+        txn = FakeTxn(
+            10,
+            list_changes=[("!c1", 20, False)],
+            lists=[("!c1", self.LIST), ("!c2", self.LIST)],
+        )
+        catch_up(txn, 100)
+        self.assertEqual(txn.listed(), {("!c1", "a")})
+        cleared = [
+            a
+            for q, a in zip(txn.sql, txn.args)
+            if q.startswith("DELETE FROM pangea_activity_course_list WHERE")
+        ]
+        self.assertEqual(cleared, [[["!c1"]]])
+
+    def test_no_changed_list_writes_nothing_but_the_purge_cleanup(self) -> None:
+        txn = FakeTxn(10, list_changes=[])
+        catch_up(txn, 100)
+        self.assertEqual(txn.listed(), set())
+        self.assertFalse(
+            any(
+                q.startswith("DELETE FROM pangea_activity_course_list WHERE")
+                for q in txn.sql
+            )
+        )
+        self.assertTrue(
+            any(
+                "pangea_activity_course_list c WHERE NOT EXISTS (SELECT 1 FROM rooms"
+                in q
+                for q in txn.sql
+            )
+        )
+
+    def test_a_space_the_server_left_keeps_its_last_list(self) -> None:
+        txn = FakeTxn(
+            10,
+            list_changes=[("!gone", 20, False), ("!gone", 30, True)],
+            left_lists=[
+                ("!gone", 30, "m.room.create", "{}"),
+                ("!gone", 30, "pangea.course_missions", self.LIST),
+                # An earlier drop is not the space's last list.
+                (
+                    "!gone",
+                    12,
+                    "pangea.course_missions",
+                    course_list({"lo_id": "lo9", "activity_ids": ["old"]}),
+                ),
+            ],
+        )
+        catch_up(txn, 100)
+        self.assertEqual(txn.listed(), {("!gone", "a")})
+
+    def test_a_list_dropped_by_a_state_reset_names_nothing(self) -> None:
+        txn = FakeTxn(
+            10,
+            list_changes=[("!reset", 30, True)],
+            left_lists=[("!reset", 30, "pangea.course_missions", self.LIST)],
+        )
+        with self.assertLogs(module.logger, "WARNING") as logged:
+            catch_up(txn, 100)
+        self.assertEqual(txn.listed(), set())
+        self.assertNotIn("!reset", "".join(logged.output))
+
+    def test_changed_spaces_past_one_batch_are_all_read(self) -> None:
+        txn = FakeTxn(
+            10,
+            list_changes=[("!a", 20, False), ("!b", 21, False)],
+            lists=[("!a", self.LIST), ("!b", self.LIST)],
+        )
+        with mock.patch.object(module, "_KEEP_BATCH", 1):
+            catch_up(txn, 100)
+        self.assertEqual(txn.listed(), {("!a", "a"), ("!b", "a")})
+
+
 class TestRegistration(unittest.TestCase):
     def test_sqlite_registers_no_reads_and_says_why(self) -> None:
         registered: List[str] = []
@@ -623,9 +805,15 @@ class TestRegistration(unittest.TestCase):
 
 
 class TestEnsure(unittest.TestCase):
-    def run_create(self, kept_exists: bool) -> FakeTxn:
+    def run_create(self, kept_exists: bool, lists_exist: bool = True) -> FakeTxn:
         txn = FakeTxn(None)
-        txn.fetchone = lambda: ("t",) if kept_exists else (None,)  # type: ignore[method-assign]
+
+        def exists() -> tuple:
+            if "pangea_activity_course_list" in txn._last:
+                return ("t",) if lists_exist else (None,)
+            return ("t",) if kept_exists else (None,)
+
+        txn.fetchone = exists  # type: ignore[method-assign]
 
         class Db:
             async def runInteraction(self, _desc: str, func: Any) -> None:
@@ -642,3 +830,9 @@ class TestEnsure(unittest.TestCase):
         drop = "DELETE FROM pangea_activity_session_room_position"
         self.assertIn(drop, self.run_create(kept_exists=False).sql)
         self.assertNotIn(drop, self.run_create(kept_exists=True).sql)
+
+    def test_a_record_built_before_course_lists_were_read_is_built_again(
+        self,
+    ) -> None:
+        drop = "DELETE FROM pangea_activity_session_room_position"
+        self.assertIn(drop, self.run_create(kept_exists=True, lists_exist=False).sql)
