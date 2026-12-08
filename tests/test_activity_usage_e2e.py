@@ -20,6 +20,7 @@ USAGE = "/_synapse/client/pangea/v1/activity_usage/"
 PLAN = "pangea.activity_plan"
 ROLES = "pangea.activity_roles"
 SUMMARY = "pangea.activity_summary"
+COURSE_LIST = "pangea.course_missions"
 SYNAPSE_CONFIG = {
     "rc_joins": {"local": {"per_second": 9999, "burst_count": 9999}},
     "rc_message": {"per_second": 9999, "burst_count": 9999},
@@ -72,8 +73,19 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         return body
 
     def in_use(self, token: str, activity: str) -> int:
+        return self.uses(token, activity)["session_rooms"]
+
+    def course_lists(self, token: str, activity: str) -> int:
+        return self.uses(token, activity)["course_lists"]
+
+    def uses(self, token: str, activity: str) -> Dict[str, Any]:
         body = self.ok(self.call("in_use", token, {"activity_id": activity}))
-        return body["session_rooms"]
+        # Counts only, beside the id the caller sent.
+        self.assertEqual(
+            set(body), {"activity_id", "session_rooms", "course_lists"}, body
+        )
+        self.assertEqual(body["activity_id"], activity)
+        return body
 
     def full_read(self, token: str) -> Dict[str, Dict[str, Any]]:
         found: Dict[str, Dict[str, Any]] = {}
@@ -194,6 +206,24 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
             self.assertNotEqual(status.get("status"), "failed", status)
             time.sleep(0.1)
         self.fail(f"The purge never finished: {status}")
+
+    def course_space(self, token: str, content: Dict[str, Any]) -> str:
+        """A course space holding a Can-Do list, written by its creator."""
+        r = requests.post(
+            self.server_url + "/_matrix/client/v3/createRoom",
+            json={
+                "visibility": "private",
+                "preset": "private_chat",
+                "creation_content": {"type": "m.space"},
+                "initial_state": [
+                    {"type": COURSE_LIST, "state_key": "", "content": content}
+                ],
+            },
+            headers={"Authorization": "Bearer " + token},
+            timeout=30,
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["room_id"]
 
     def seats(self, token: str, room: str, *held: Dict[str, Any]) -> None:
         roles = {f"{s['id']}:{s['user_id']}": s for s in held}
@@ -447,12 +477,17 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         activity = f"race-{self.tag}"
         for _ in range(3):
             self.session(ana, activity, None)
+        self.course_space(
+            ana, course_list({"lo_id": "lo1", "activity_ids": [activity]})
+        )
         self.assertEqual(self.in_use(admin, activity), 3)  # makes the tables
         for _ in range(3):
             # A record never built: every reader starts the first build.
             with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
                 cur.execute("DELETE FROM pangea_activity_session_room")
                 cur.execute("DELETE FROM pangea_activity_session_room_position")
+                cur.execute("DELETE FROM pangea_activity_course_list")
+                cur.execute("DELETE FROM pangea_activity_course_list_position")
             with ThreadPoolExecutor(max_workers=6) as pool:
                 answers = list(
                     pool.map(
@@ -463,6 +498,7 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
             for r in answers:
                 self.assertEqual(r.status_code, 200, r.text)
                 self.assertEqual(r.json()["session_rooms"], 3)
+                self.assertEqual(r.json()["course_lists"], 1)
 
     async def test_a_plan_moved_to_another_activity_reports_both(self) -> None:
         await self.setup_server()
@@ -532,3 +568,306 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         self.assertEqual(bad.status_code, 400, bad.text)
         other = self.call("changes", admin, {"since": "elsewhere.org/5"})
         self.assertEqual(other.status_code, 409, other.text)
+
+    # -- course Can-Do lists --
+
+    async def test_a_course_list_counts_shown_hidden_and_removed_activities(
+        self,
+    ) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        shown, hidden, gone = (f"{k}-{self.tag}" for k in ("shown", "hidden", "gone"))
+        both = f"both-{self.tag}"
+        for activity in (shown, hidden, gone, both):
+            self.assertEqual(self.course_lists(admin, activity), 0)
+        self.course_space(
+            teacher,
+            course_list(
+                {"lo_id": "lo1", "activity_ids": [shown, both]},
+                {"lo_id": "lo2", "activity_ids": [], "removed_activity_ids": [hidden]},
+                removed=[
+                    {"lo_id": "lo3", "activity_ids": [gone, both], "shown_count": 1}
+                ],
+            ),
+        )
+        for activity in (shown, hidden, gone):
+            self.assertEqual(
+                self.uses(admin, activity),
+                {"activity_id": activity, "session_rooms": 0, "course_lists": 1},
+            )
+        # Named twice in one list, it is still one course list.
+        self.assertEqual(self.course_lists(admin, both), 1)
+        # A second course naming it counts too; a session is counted apart.
+        self.course_space(
+            teacher, course_list({"lo_id": "lo1", "activity_ids": [both]})
+        )
+        self.session(teacher, both, None)
+        self.assertEqual(
+            self.uses(admin, both),
+            {"activity_id": both, "session_rooms": 1, "course_lists": 2},
+        )
+
+    async def test_a_list_edit_that_drops_the_activity_stops_counting_it(
+        self,
+    ) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        activity, other = f"edit-{self.tag}", f"edit-other-{self.tag}"
+        space = self.course_space(
+            teacher, course_list({"lo_id": "lo1", "activity_ids": [activity, other]})
+        )
+        self.assertEqual(self.course_lists(admin, activity), 1)
+        self.put(
+            teacher,
+            space,
+            COURSE_LIST,
+            "",
+            course_list({"lo_id": "lo1", "activity_ids": [other]}, revision=2),
+        )
+        self.assertEqual(self.course_lists(admin, activity), 0)
+        self.assertEqual(self.course_lists(admin, other), 1)
+        # Hidden again, it counts again; an emptied list names nothing.
+        self.put(
+            teacher,
+            space,
+            COURSE_LIST,
+            "",
+            course_list(
+                {
+                    "lo_id": "lo1",
+                    "activity_ids": [],
+                    "removed_activity_ids": [activity],
+                },
+                revision=3,
+            ),
+        )
+        self.assertEqual(self.course_lists(admin, activity), 1)
+        self.assertEqual(self.course_lists(admin, other), 0)
+        self.put(teacher, space, COURSE_LIST, "", {})
+        self.assertEqual(self.course_lists(admin, activity), 0)
+
+    async def test_a_space_everyone_left_keeps_its_list_until_purged(self) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        activity = f"left-list-{self.tag}"
+        space = self.course_space(
+            teacher,
+            course_list(
+                {"lo_id": "lo1", "activity_ids": [], "removed_activity_ids": [activity]}
+            ),
+        )
+        self.assertEqual(self.course_lists(admin, activity), 1)
+        # The teacher was the last local member: Synapse drops the space's state.
+        self.leave(teacher, space)
+        self.assertEqual(self.course_lists(admin, activity), 1)
+        # A record built from nothing finds the left space in the change record.
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM pangea_activity_course_list WHERE room_id = %s", (space,)
+            )
+            cur.execute("DELETE FROM pangea_activity_course_list_position")
+        self.assertEqual(self.course_lists(admin, activity), 1)
+        # Once the change record no longer reaches the leave, a rebuild keeps
+        # the rows it already holds for the left space.
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM current_state_delta_stream WHERE stream_id < "
+                "(SELECT MAX(stream_id) FROM current_state_delta_stream)"
+            )
+            cur.execute("UPDATE pangea_activity_course_list_position SET position = 1")
+        self.assertEqual(self.course_lists(admin, activity), 1)
+        self.purge(admin, space)
+        self.assertEqual(self.course_lists(admin, activity), 0)
+        # A list edit elsewhere leaves its rows (they count for nothing); the
+        # next whole build deletes them.
+        self.course_space(teacher, course_list({"lo_id": "lo1", "activity_ids": []}))
+        self.course_lists(admin, activity)
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM pangea_activity_course_list WHERE room_id = %s",
+                (space,),
+            )
+            self.assertEqual(cur.fetchone()[0], 1)
+            cur.execute("DELETE FROM pangea_activity_course_list_position")
+        self.assertEqual(self.course_lists(admin, activity), 0)
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM pangea_activity_course_list WHERE room_id = %s",
+                (space,),
+            )
+            self.assertEqual(cur.fetchone()[0], 0)
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM pangea_activity_course_list WHERE room_id = %s",
+                (space,),
+            )
+            self.assertEqual(cur.fetchone()[0], 0)
+
+    async def test_the_course_list_record_rebuilds_whole(self) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        activity = f"rebuild-list-{self.tag}"
+        self.course_space(
+            teacher, course_list({"lo_id": "lo1", "activity_ids": [activity]})
+        )
+        self.assertEqual(self.course_lists(admin, activity), 1)
+        # A record never built (as when course lists are first read) is
+        # built whole from every list the server holds.
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM pangea_activity_course_list")
+            cur.execute("DELETE FROM pangea_activity_course_list_position")
+        self.assertEqual(self.course_lists(admin, activity), 1)
+
+    async def test_a_reader_of_older_code_never_skips_list_changes(self) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        activity = f"older-{self.tag}"
+        self.course_lists(admin, activity)  # makes the tables
+        space = self.course_space(
+            teacher, course_list({"lo_id": "lo1", "activity_ids": []})
+        )
+        self.put(
+            teacher,
+            space,
+            COURSE_LIST,
+            "",
+            course_list({"lo_id": "lo1", "activity_ids": [activity]}, revision=2),
+        )
+        # A worker on the module's older code catches up the session rooms
+        # only: it moves their position and not the course lists'.
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE pangea_activity_session_room_position SET position = "
+                "(SELECT MAX(stream_id) FROM current_state_delta_stream)"
+            )
+        self.assertEqual(self.course_lists(admin, activity), 1)
+
+    async def test_pins_count_and_only_cms_shaped_ids_are_read(self) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        pinned, loose = f"pinned-{self.tag}", f"loose-{self.tag}"
+        space = self.course_space(
+            teacher,
+            # A list the app would refuse (bad version, a duplicate Can-Do,
+            # an id that is not text) still counts the ids in its shape.
+            {
+                "version": 9,
+                "missions": [
+                    {"lo_id": "lo1", "activity_ids": [loose, 3, None, "", "a b"]},
+                    {"lo_id": "lo1", "activity_ids": "x"},
+                    "junk",
+                ],
+            },
+        )
+        self.assertEqual(self.course_lists(admin, loose), 1)
+        # An id no list could record is refused, never read as unused.
+        self.assertEqual(
+            self.call("in_use", admin, {"activity_id": "a b"}).status_code, 400
+        )
+        # Teacher-mode pins name activities too (the app shows them when a
+        # course has no valid list).
+        self.put(
+            teacher,
+            space,
+            "pangea.teacher_mode",
+            "",
+            {
+                "enabled": True,
+                "pinned_activities_by_objective": {"lo1": [pinned], "lo2": "y"},
+            },
+        )
+        self.assertEqual(self.course_lists(admin, pinned), 1)
+        # One space naming an id in both its list and its pins is one space.
+        self.put(
+            teacher,
+            space,
+            COURSE_LIST,
+            "",
+            course_list({"lo_id": "lo1", "activity_ids": [pinned]}),
+        )
+        self.assertEqual(self.course_lists(admin, pinned), 1)
+        self.assertEqual(self.course_lists(admin, loose), 0)
+        self.put(teacher, space, "pangea.teacher_mode", "", {"enabled": False})
+        self.assertEqual(self.course_lists(admin, pinned), 1)
+        self.put(teacher, space, COURSE_LIST, "", {})
+        self.assertEqual(self.course_lists(admin, pinned), 0)
+
+    async def test_escapes_postgres_refuses_are_rewritten_and_no_other(
+        self,
+    ) -> None:
+        from synapse_pangea_chat.activity_usage import activity_usage as module
+
+        await self.setup_server()
+        cases = [
+            (r'{"a":"x\u0000y"}', {"a": "x_y"}),
+            (r'{"a":"\u0000\u0000\u0000\u0000"}', {"a": "____"}),
+            (r'{"a":"\\u0000"}', {"a": "\\u0000"}),
+            (r'{"a":"\\\u0000"}', {"a": "\\_"}),
+            (r'{"a":"\\\\\u0000"}', {"a": "\\\\_"}),
+            (r'{"a":"\ud800"}', {"a": "_"}),
+            (r'{"a":"\uDC00x"}', {"a": "_x"}),
+            (r'{"a":"\ud83d\ude00"}', {"a": "__"}),
+            (r'{"\u0000k":1}', {"_k": 1}),
+            (r'{"a":"\u00e9\n"}', {"a": "\u00e9\n"}),
+        ]
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            for raw, expected in cases:
+                cur.execute(
+                    f"SELECT {module._jsonb('x.t')} FROM (SELECT %s::text AS t) x",
+                    (raw,),
+                )
+                self.assertEqual(cur.fetchone()[0], expected, raw)
+
+    async def test_an_event_with_a_nul_escape_still_counts(self) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        activity, plain = f"nul-{self.tag}", f"plain-{self.tag}"
+        mission = {
+            "lo_id": "lo1",
+            "activity_ids": [activity],
+            "note": "a\u0000b \U0001f600",
+        }
+        self.course_space(teacher, course_list(mission))
+        self.course_space(
+            teacher, course_list({"lo_id": "lo1", "activity_ids": [plain]})
+        )
+        # A session plan with the same escape counts too, and stops nothing.
+        room = self.session(teacher, activity, None)
+        self.put(teacher, room, PLAN, "", {"activity_id": activity, "mode": "a\u0000"})
+        self.assertEqual(
+            self.uses(admin, activity),
+            {"activity_id": activity, "session_rooms": 1, "course_lists": 1},
+        )
+        self.assertEqual(self.course_lists(admin, plain), 1)
+        self.assertIn(activity, self.full_read(admin))
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            # The list and the later plan are stored with the escape
+            # Postgres refuses in JSON.
+            cur.execute(
+                "SELECT COUNT(*) FROM event_json "
+                "WHERE strpos(json, %s) > 0 AND strpos(json, %s) > 0",
+                (activity, "\\u0000"),
+            )
+            self.assertEqual(cur.fetchone()[0], 2)
+
+
+def course_list(
+    *missions: Dict[str, Any],
+    removed: Optional[List[Dict[str, Any]]] = None,
+    revision: int = 1,
+) -> Dict[str, Any]:
+    content: Dict[str, Any] = {
+        "version": 1,
+        "revision": revision,
+        "missions": list(missions),
+    }
+    if removed is not None:
+        content["removed_missions"] = removed
+    return content

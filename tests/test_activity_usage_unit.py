@@ -354,13 +354,34 @@ def answer(made: ActivityUsageResource, req: Any) -> tuple:
 class TestResource(unittest.TestCase):
     def test_a_failed_live_read_answers_500_and_no_count(self) -> None:
         class Failing:
-            async def session_rooms(self, _activity: str) -> int:
+            async def in_use(self, _activity: str) -> int:
                 raise RuntimeError("database gone")
 
         with self.assertLogs(module.logger, "ERROR"):
             code, body = answer(resource(Failing(), "in_use"), request(activity_id="a"))
         self.assertEqual(code, 500)
         self.assertNotIn("session_rooms", body)
+        self.assertNotIn("course_lists", body)
+
+    def test_in_use_answers_both_counts(self) -> None:
+        class Counting:
+            async def in_use(self, _activity: str) -> tuple:
+                return 2, 3
+
+        code, body = answer(resource(Counting(), "in_use"), request(activity_id="a"))
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            body, {"activity_id": "a", "session_rooms": 2, "course_lists": 3}
+        )
+
+    def test_in_use_refuses_an_id_no_list_could_record(self) -> None:
+        class Never:
+            async def in_use(self, _activity: str) -> tuple:
+                raise AssertionError("not asked")
+
+        for bad in ("a b", "x" * 129, "@user:server"):
+            code, _ = answer(resource(Never(), "in_use"), request(activity_id=bad))
+            self.assertEqual(code, 400, bad)
 
     def test_a_cursor_whose_changes_were_lost_starts_over(self) -> None:
         class Lost:
@@ -416,6 +437,10 @@ class TestFullReadPages(unittest.TestCase):
             self.assertEqual(code, 400, token)
 
 
+# A list position that is caught up for every test's ``upto``.
+CURRENT = 10**6
+
+
 class FakeTxn:
     """Answers the catch-up's reads by a fragment of their SQL and records
     every statement."""
@@ -427,6 +452,8 @@ class FakeTxn:
         plan_changes: Optional[List[tuple]] = None,
         left_state: Optional[List[tuple]] = None,
         last_issued: int = 10**9,
+        list_position: Optional[int] = CURRENT,
+        list_changes: Optional[List[tuple]] = None,
     ) -> None:
         self.position = position
         self.last_issued = last_issued
@@ -436,6 +463,11 @@ class FakeTxn:
             plan_changes if plan_changes is not None else [("!a", 20, False)]
         )
         self.left_state = left_state or []
+        # Course lists (``pangea.course_missions`` only; pins never change
+        # here): the position and each change as (room, stream, the event
+        # holding the version it left, or None when that event is gone).
+        self.list_position = list_position
+        self.list_changes = list_changes or []
         self.sql: List[str] = []
         self.args: List[Any] = []
         self._last = ""
@@ -451,6 +483,8 @@ class FakeTxn:
         self._last = sql
 
     def fetchone(self) -> Any:
+        if "FROM pangea_activity_course_list_position" in self._last:
+            return None if self.list_position is None else (self.list_position,)
         if "FROM pangea_activity_session_room_position" in self._last:
             return None if self.position is None else (self.position,)
         if "events_stream_seq" in self._last:
@@ -462,6 +496,14 @@ class FakeTxn:
         raise AssertionError(self._last)
 
     def fetchall(self) -> Any:
+        kinds = set(module.LIST_TYPES) & {
+            a for a in self.args[-1] if isinstance(a, str)
+        }
+        if kinds:
+            if module.COURSE_LIST_TYPE not in kinds:
+                return []
+            if "FROM current_state_delta_stream" in self._last:
+                return self.list_changes
         if "INNER JOIN event_json ej ON ej.event_id = d.prev_event_id" in self._last:
             return self.left_state
         if "FROM current_state_delta_stream" in self._last:
@@ -472,6 +514,26 @@ class FakeTxn:
 
     def wrote(self) -> List[str]:
         return [q.split()[0] for q in self.sql if q.split()[0] in ("DELETE", "INSERT")]
+
+    def list_inserts(self, kind: str = module.COURSE_LIST_TYPE) -> List[tuple]:
+        """Each insert of list ids for ``kind``: (from current state or from
+        replaced events, the rooms or event ids it reads; empty for all)."""
+        out = []
+        for q, args in zip(self.sql, self.args):
+            if "INSERT INTO pangea_activity_course_list" not in q or args[0] != kind:
+                continue
+            source = "replaced" if "FROM event_json ej WHERE" in q else "current"
+            # ``= ANY(?)``: the rooms or event ids come as one list argument.
+            last = args[-1]
+            out.append((source, set(last) if isinstance(last, list) else set()))
+        return out
+
+    def list_deletes(self) -> List[set]:
+        return [
+            set(args[1])
+            for q, args in zip(self.sql, self.args)
+            if q.startswith("DELETE FROM pangea_activity_course_list WHERE kind")
+        ]
 
     def kept(self) -> List[Any]:
         return [
@@ -484,7 +546,7 @@ class FakeTxn:
 
 def catch_up(txn: FakeTxn, upto: int) -> None:
     store = fake_store(FakeDb({}))
-    store._catch_up_txn(txn, upto)
+    store._catch_up_txn(txn, upto, lists=True)
 
 
 class TestCatchUp(unittest.TestCase):
@@ -606,6 +668,120 @@ class TestCatchUp(unittest.TestCase):
         self.assertEqual(txn.kept(), [])
 
 
+class TestCourseListCatchUp(unittest.TestCase):
+    def test_lists_follow_their_own_position(self) -> None:
+        # Session rooms current, lists behind: only the lists catch up, and
+        # only their position moves.
+        txn = FakeTxn(150, list_position=10, list_changes=[("!c1", 20, "$v1")])
+        catch_up(txn, 100)
+        self.assertEqual(txn.list_inserts(), [("replaced", {"$v1"})])
+        moved = [q for q in txn.sql if q.startswith("INSERT INTO pangea_activity")]
+        self.assertTrue(all("course_list" in q for q in moved), moved)
+        self.assertIn(
+            "INSERT INTO pangea_activity_course_list_position", " ".join(moved)
+        )
+
+    def test_the_totals_reads_catch_up_no_list(self) -> None:
+        # Only ``in_use`` needs the lists: a list no read can parse must not
+        # hold back the totals.
+        txn = FakeTxn(10, list_position=None)
+        fake_store(FakeDb({}))._catch_up_txn(txn, 100, lists=False)
+        self.assertEqual(txn.list_inserts(), [])
+        self.assertFalse(any("course_list_position" in q for q in txn.sql))
+
+    def test_a_current_list_position_reads_no_list(self) -> None:
+        txn = FakeTxn(10, list_position=100)
+        catch_up(txn, 100)
+        self.assertEqual(txn.list_inserts(), [])
+        self.assertFalse(
+            any(
+                "pangea_activity_course_list" in q
+                for q in txn.sql
+                if q.startswith(("DELETE", "INSERT"))
+            )
+        )
+
+    def test_no_list_position_reads_every_list_and_pins(self) -> None:
+        txn = FakeTxn(100, list_position=None)
+        catch_up(txn, 100)
+        for kind in module.LIST_TYPES:
+            self.assertEqual(txn.list_inserts(kind), [("current", set())], kind)
+        # Only spaces holding the state now are cleared: one that lost it
+        # keeps its rows.
+        cleared = [q for q in txn.sql if "c.kind = ? AND EXISTS" in q]
+        self.assertEqual(len(cleared), 2)
+        # A whole build sweeps purged spaces' rows.
+        self.assertTrue(any(_SWEEP in q for q in txn.sql))
+
+    def test_a_whole_build_then_sets_recorded_changes_as_of_upto(self) -> None:
+        # The list was dropped after ``upto``, so current state misses it;
+        # its version as of ``upto`` is read from the record instead.
+        txn = FakeTxn(100, list_position=None, list_changes=[("!c1", 90, "$v")])
+        catch_up(txn, 100)
+        # Then current state, for every other space only.
+        self.assertEqual(
+            txn.list_inserts(), [("replaced", {"$v"}), ("current", {"!c1"})]
+        )
+        current = [q for q in txn.sql if "AND NOT (cse.room_id" in q]
+        self.assertEqual(len(current), 1)
+
+    def test_a_list_position_out_of_reach_or_impossible_rebuilds(self) -> None:
+        with self.assertLogs(module.logger, "WARNING"):
+            txn = FakeTxn(100, list_position=10, oldest_change=50)
+            catch_up(txn, 100)
+        self.assertEqual(txn.list_inserts()[0], ("current", set()))
+        with self.assertLogs(module.logger, "ERROR"):
+            txn = FakeTxn(100, list_position=500, last_issued=400)
+            catch_up(txn, 100)
+        self.assertEqual(txn.list_inserts()[0], ("current", set()))
+
+    def test_a_changed_list_is_read_from_its_version_and_others_left_alone(
+        self,
+    ) -> None:
+        txn = FakeTxn(100, list_position=10, list_changes=[("!c1", 20, "$v1")])
+        catch_up(txn, 100)
+        self.assertEqual(txn.list_deletes(), [{"!c1"}])
+        # Never from current state, which may be past ``upto``.
+        self.assertEqual(txn.list_inserts(), [("replaced", {"$v1"})])
+        # Purged spaces are swept only by a whole build: no full scan per edit.
+        self.assertFalse(any(_SWEEP in q for q in txn.sql))
+
+    def test_the_latest_change_in_range_wins(self) -> None:
+        # Edited, then dropped (the server left, or a state reset): the
+        # record gives the event the drop replaced, so its ids keep counting.
+        txn = FakeTxn(
+            100,
+            list_position=10,
+            list_changes=[("!gone", 20, "$edit"), ("!gone", 30, "$last")],
+        )
+        catch_up(txn, 100)
+        self.assertEqual(txn.list_deletes(), [{"!gone"}])
+        self.assertEqual(txn.list_inserts(), [("replaced", {"$last"})])
+
+    def test_a_version_whose_event_is_gone_keeps_its_rows(self) -> None:
+        txn = FakeTxn(100, list_position=10, list_changes=[("!gone", 30, None)])
+        with self.assertLogs(module.logger, "ERROR") as logged:
+            catch_up(txn, 100)
+        self.assertEqual(txn.list_deletes(), [])
+        self.assertEqual(txn.list_inserts(), [])
+        self.assertNotIn("!gone", "".join(logged.output))
+
+    def test_changed_spaces_past_one_batch_are_all_read(self) -> None:
+        txn = FakeTxn(
+            100,
+            list_position=10,
+            list_changes=[("!a", 20, "$a"), ("!b", 21, "$b")],
+        )
+        with mock.patch.object(module, "_KEEP_BATCH", 1):
+            catch_up(txn, 100)
+        self.assertEqual(
+            txn.list_inserts(), [("replaced", {"$a"}), ("replaced", {"$b"})]
+        )
+
+
+_SWEEP = "pangea_activity_course_list c WHERE NOT EXISTS (SELECT 1 FROM rooms"
+
+
 class TestRegistration(unittest.TestCase):
     def test_sqlite_registers_no_reads_and_says_why(self) -> None:
         registered: List[str] = []
@@ -642,3 +818,9 @@ class TestEnsure(unittest.TestCase):
         drop = "DELETE FROM pangea_activity_session_room_position"
         self.assertIn(drop, self.run_create(kept_exists=False).sql)
         self.assertNotIn(drop, self.run_create(kept_exists=True).sql)
+
+    def test_course_lists_get_their_own_position(self) -> None:
+        sql = self.run_create(kept_exists=True).sql
+        self.assertIn(module._CREATE_COURSE_LIST_POSITION_SQL, sql)
+        # The session rooms' record is not rebuilt for it.
+        self.assertNotIn("DELETE FROM pangea_activity_session_room_position", sql)
