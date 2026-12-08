@@ -1,13 +1,13 @@
 ---
 applyTo: "synapse_pangea_chat/activity_usage/**"
-description: "The three reads that tell the CMS how each activity is used: whether any session room names it, and its play and completion totals across every session on the server."
+description: "The three reads that tell the CMS how each activity is used: whether any session room or course Can-Do list names it, and its play and completion totals across every session on the server."
 ---
 
 # Activity usage (Synapse)
 
 ## Purpose
 
-Before deleting an activity, the CMS must know whether any session still names it. To rank activities on the CMS Review page, the team needs to know how often learners play and finish each one, and how they do. This module gives the CMS three reads over every session room on the server, with or without a course link. How the CMS uses them is the CMS [activity usage](https://github.com/pangeachat/cms/blob/main/.github/instructions/activity-usage.instructions.md) doc.
+Before deleting an activity, the CMS must know whether any session or any course's Can-Do list still names it. To rank activities on the CMS Review page, the team needs to know how often learners play and finish each one, and how they do. This module gives the CMS three reads over every session room on the server, with or without a course link. How the CMS uses them is the CMS [activity usage](https://github.com/pangeachat/cms/blob/main/.github/instructions/activity-usage.instructions.md) doc.
 
 ## Who may call
 
@@ -27,11 +27,16 @@ A session room is any room whose `pangea.activity_plan` names an `activity_id`. 
 
 ## Read by activity: is it in use?
 
-This read takes one activity id and returns how many session rooms name it, finished or not, with or without a learner. The CMS delete check calls it when deleting. It answers from the server's current state, so a session started a minute ago counts. A failed read says so, and the CMS then refuses the delete.
+This read takes one activity id and returns two counts. The CMS delete check calls it when deleting.
+
+- **Session rooms:** how many session rooms name it, finished or not, with or without a learner.
+- **Course lists:** how many course spaces have a Can-Do list (`pangea.course_missions`) that names it: shown in a Can-Do, hidden in a Can-Do, or in a Can-Do the teacher removed. An activity a teacher pinned in teacher mode (`pangea.teacher_mode`) counts the same way, since the app shows pins when a course has no usable list. A list counts whoever wrote it, even one the app would refuse to read, because the check should refuse a delete when in doubt. A list that leaves a room's state, as when everyone leaves the space, counts with its last version until the space is purged.
+
+It answers from the server's current state, so a session started or a list edited a minute ago counts. A failed read says so, and the CMS then refuses the delete.
 
 ## Finding an activity's rooms
 
-Synapse cannot find rooms by the activity their plan names, so the module keeps its own list. Before every read, it updates the list from Synapse's record of state changes. When that record no longer reaches back far enough, it rebuilds the list from every room's plan.
+Synapse cannot find rooms by the activity their plan or Can-Do list names, so the module keeps its own list. Before every read, it updates the list from Synapse's record of state changes. When that record no longer reaches back far enough, it rebuilds the list from every room's plan and every course's Can-Do list.
 
 ## Read of changes since a cursor: the totals
 
@@ -47,7 +52,7 @@ The CMS also runs it nightly and drops any activity it did not return. A purged 
 
 ## Not covered
 
-A redacted plan, roles or summary event does not appear as a change. These events are not redacted in normal use.
+A redacted plan, roles, summary or Can-Do list event does not appear as a change. These events are not redacted in normal use.
 
 ## Open questions
 

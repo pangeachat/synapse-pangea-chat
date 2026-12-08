@@ -1,10 +1,12 @@
 """Server-admin reads of how each activity is used, for the CMS: whether any
-session room names it (the delete check), and its play and completion totals.
+session room or course Can-Do list names it (the delete check), and its play
+and completion totals.
 
 Design: activity-usage.instructions.md.
 
 - ``GET /_synapse/client/pangea/v1/activity_usage/in_use?activity_id=``: how
-  many session rooms name one activity, read live.
+  many session rooms, and how many course Can-Do lists, name one activity,
+  read live.
 - ``GET /_synapse/client/pangea/v1/activity_usage/changes?since=``: the whole
   totals of every activity whose sessions changed after a cursor; or
   ``resync`` when there is no cursor or it no longer fits.
@@ -16,7 +18,8 @@ id, a room id, a room name or a message.
 
 A session room everyone has left keeps counting: when the server leaves it,
 the module keeps a copy of its last plan, seats and summaries, and forgets
-the copy only once the room is purged from Synapse's ``rooms`` table.
+the copy only once the room is purged from Synapse's ``rooms`` table. A course
+space keeps the activities of its last Can-Do list and pins the same way.
 
 PostgreSQL only: the reads use its JSON functions and advisory locks. On
 SQLite they are not registered, and registration logs an error.
@@ -85,6 +88,12 @@ PATH = "/_synapse/client/pangea/v1/activity_usage/"
 PLAN_TYPE = "pangea.activity_plan"
 ROLES_TYPE = "pangea.activity_roles"
 SUMMARY_TYPE = "pangea.activity_summary"
+# What a course space says about its own Can-Do list (client
+# ``CourseListRules``): its list (shape: email_invite/course_missions.py) and,
+# for a course with no valid list, the teacher-mode pins.
+COURSE_LIST_TYPE = "pangea.course_missions"
+TEACHER_MODE_TYPE = "pangea.teacher_mode"
+LIST_TYPES = (COURSE_LIST_TYPE, TEACHER_MODE_TYPE)
 # The state key of the room's shared use (client#9246).
 ROOM_SLOT = "analytics"
 # The state key prefix of one learner's own use (client#9710).
@@ -340,7 +349,31 @@ def activity_totals(activity_id: str, sessions: Iterable[Session]) -> Dict[str, 
 # --------------------------------------------------------------------------
 
 
-_ACTIVITY_ID_SQL = "json_extract_path_text(ej.json::json, 'content', 'activity_id')"
+# A NUL or surrogate escape in event JSON text, not one escaped itself: an
+# even run of backslashes before it, after the start or another character.
+# Both halves of a valid pair (any emoji, as Synapse stores JSON ASCII-only)
+# match too and become ``__``: harmless, as activity ids are ASCII. A NUL
+# inside an id becomes ``_``, so such an id counts as its rewritten form.
+_ODD_ESCAPE = r"(^|[^\\])((\\\\)*)\\u(0000|[dD][89a-fA-F][0-9a-fA-F][0-9a-fA-F])"
+
+
+def _jsonb(column: str) -> str:
+    """Event JSON text as ``jsonb``. Postgres refuses a NUL or a lone
+    surrogate escape in any JSON it reads, and Synapse stores what clients
+    send, so each such escape (paired surrogates too) becomes ``_`` first: one odd event must not
+    stop every read. Twice, since a match takes the character before it and
+    so skips an escape that directly follows another."""
+
+    def once(text: str) -> str:
+        return f"regexp_replace({text}, '{_ODD_ESCAPE}', '\\1\\2_', 'g')"
+
+    return (
+        f"(CASE WHEN {column} ~ '{_ODD_ESCAPE}' THEN {once(once(column))} "
+        f"ELSE {column} END)::jsonb"
+    )
+
+
+_ACTIVITY_ID_SQL = f"{_jsonb('ej.json')} -> 'content' ->> 'activity_id'"
 
 
 # The module's own record of which activity each session room's plan names,
@@ -385,6 +418,115 @@ _KEPT_SQL = (
 )
 # How many left rooms one statement copies.
 _KEEP_BATCH = 500
+# Which activities each course space's Can-Do list (or teacher-mode pins)
+# names, shown or removed: one row per space, state type and activity. Kept
+# current from the state-change record from its own position, apart from the
+# session rooms', so a reader running older module code, which moves only that
+# one, never leaves list changes unread. A list the space no longer holds (the
+# server left the space, or a state reset dropped it) keeps the rows of its
+# last version: the delete check must refuse when in doubt. The reads join
+# ``rooms``, so a purged space counts for nothing; a whole build deletes its
+# rows.
+_CREATE_COURSE_LISTS_SQL = """
+    CREATE TABLE IF NOT EXISTS pangea_activity_course_list (
+        room_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        activity_id TEXT NOT NULL,
+        PRIMARY KEY (room_id, kind, activity_id)
+    )
+"""
+_CREATE_COURSE_LISTS_INDEX_SQL = """
+    CREATE INDEX IF NOT EXISTS pangea_activity_course_list_activity
+    ON pangea_activity_course_list (activity_id)
+"""
+_CREATE_COURSE_LIST_POSITION_SQL = """
+    CREATE TABLE IF NOT EXISTS pangea_activity_course_list_position (
+        lock CHAR(1) NOT NULL DEFAULT 'X' UNIQUE CHECK (lock = 'X'),
+        position BIGINT NOT NULL
+    )
+"""
+SESSION_POSITION = "pangea_activity_session_room_position"
+LIST_POSITION = "pangea_activity_course_list_position"
+
+
+def _array(expr: str, key: str) -> str:
+    return (
+        f"CASE WHEN jsonb_typeof({expr} -> '{key}') = 'array' "
+        f"THEN {expr} -> '{key}' ELSE '[]'::jsonb END"
+    )
+
+
+def _ids_sql(kind: str) -> str:
+    """The activity ids one state type names, from ``c``, its content as
+    ``jsonb``. Read loosely, unlike the app's strict parse
+    (client ``CourseMissionsEvent.tryParse``): an id counts wherever it sits
+    in that shape, whoever sent the event and whatever else in it the app
+    would refuse, because the delete check refuses when in doubt and a list
+    the app refuses today is one an edit can make valid again."""
+    if kind == COURSE_LIST_TYPE:
+        # Each Can-Do's shown and hidden ids, and each removed Can-Do's ids.
+        return " UNION ALL ".join(
+            f"SELECT a.id FROM jsonb_array_elements({_array('c', outer)}) m, "
+            f"jsonb_array_elements({_array('m.value', inner)}) a(id)"
+            for outer, inner in (
+                ("missions", "activity_ids"),
+                ("missions", "removed_activity_ids"),
+                ("removed_missions", "activity_ids"),
+            )
+        )
+    # The ids pinned under each Can-Do.
+    pins = "c -> 'pinned_activities_by_objective'"
+    return (
+        f"SELECT a.id FROM jsonb_each(CASE WHEN jsonb_typeof({pins}) = 'object' "
+        f"THEN {pins} ELSE '{{}}'::jsonb END) p, "
+        "jsonb_array_elements(CASE WHEN jsonb_typeof(p.value) = 'array' "
+        "THEN p.value ELSE '[]'::jsonb END) a(id)"
+    )
+
+
+# Only ids shaped like CMS ids (``listable``): the CMS asks about no other,
+# and anything else (a long text) could not be indexed. A bounded repeat in a
+# Postgres pattern costs about as much as the rest of the read, so the length
+# is checked apart.
+_LISTABLE_SQL = "x.activity_id ~ '^[A-Za-z0-9_.-]+$' AND length(x.activity_id) <= 128"
+
+
+def _insert_list_ids_txn(
+    txn: Any, kind: str, source: str, args: Sequence[Any] = ()
+) -> None:
+    """Insert the ids each ``(room_id, event json text)`` row of ``source``
+    (with its ``args``) names, as ``kind``'s rows."""
+    ids = f"""
+        SELECT l.room_id, x.activity_id
+        FROM ({source}) l(room_id, j)
+        -- OFFSET 0 keeps each one-row subquery from being inlined, which
+        -- would cast the whole event again at every use of its result.
+        CROSS JOIN LATERAL (SELECT {_jsonb('l.j')} -> 'content' OFFSET 0) b(c)
+        CROSS JOIN LATERAL ({_ids_sql(kind)}) i(id)
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN jsonb_typeof(i.id) = 'string' THEN i.id #>> '{{}}' END
+            OFFSET 0
+        ) x(activity_id)
+        WHERE {_LISTABLE_SQL}
+    """
+    txn.execute(
+        f"""
+        INSERT INTO pangea_activity_course_list (room_id, kind, activity_id)
+        SELECT u.room_id, ?, u.activity_id FROM ({ids}) u
+        ON CONFLICT DO NOTHING
+        """,
+        (kind, *args),
+    )
+
+
+_CURRENT_LISTS_SQL = """
+    SELECT cse.room_id, ej.json
+    FROM current_state_events cse
+    INNER JOIN event_json ej ON ej.event_id = cse.event_id
+    WHERE cse.type = ? AND cse.state_key = ''
+"""
+
+
 # One row: the stream position the record is current up to.
 _CREATE_POSITION_SQL = """
     CREATE TABLE IF NOT EXISTS pangea_activity_session_room_position (
@@ -395,6 +537,8 @@ _CREATE_POSITION_SQL = """
 # Serialises the catch-up across Synapse's processes; distinct from the
 # module's other advisory keys (schema_lock.py).
 _CATCH_UP_LOCK_KEY = 741882941
+# ``_resume_txn``'s answer for a record already caught up.
+_CURRENT = object()
 
 _PLANS_SQL = f"""
     SELECT cse.room_id, {_ACTIVITY_ID_SQL}
@@ -442,6 +586,9 @@ class ActivityUsageStore:
             txn.execute(_CREATE_POSITION_SQL)
             txn.execute(_CREATE_KEPT_SQL)
             txn.execute(_CREATE_KEPT_INDEX_SQL)
+            txn.execute(_CREATE_COURSE_LISTS_SQL)
+            txn.execute(_CREATE_COURSE_LISTS_INDEX_SQL)
+            txn.execute(_CREATE_COURSE_LIST_POSITION_SQL)
             if kept_is_new:
                 # A record built before rooms were kept never copied the
                 # rooms left before it: the next catch-up builds it whole.
@@ -450,10 +597,12 @@ class ActivityUsageStore:
         await self._db.runInteraction("activity_usage_create", create)
         self._ready = True
 
-    async def catch_up(self) -> None:
-        """Bring the session room record up to everything Synapse has
-        written. Every read calls this first, so a session started a moment
-        ago counts."""
+    async def catch_up(self, lists: bool = False) -> None:
+        """Bring the session room record, and with ``lists`` the course list
+        record, up to everything Synapse has written. Every read calls this
+        first, so a session started or a list edited a moment ago counts. Only
+        ``in_use`` asks for lists, so a list event no read can parse fails
+        that check (closed) without holding back the totals reads."""
         await self._ensure()
         upto = self.written_up_to()
         # READ COMMITTED, so each statement after the lock sees what the
@@ -464,35 +613,63 @@ class ActivityUsageStore:
             "activity_usage_catch_up",
             self._catch_up_txn,
             upto,
+            lists,
             isolation_level=IsolationLevel.READ_COMMITTED,
         )
 
-    def _catch_up_txn(self, txn: Any, upto: int) -> None:
+    def _catch_up_txn(self, txn: Any, upto: int, lists: bool) -> None:
         txn.execute("SELECT pg_advisory_xact_lock(?)", (_CATCH_UP_LOCK_KEY,))
-        txn.execute("SELECT position FROM pangea_activity_session_room_position")
+        since = self._resume_txn(txn, SESSION_POSITION, upto, "session room")
+        if since is not _CURRENT:
+            self._sessions_txn(txn, since, upto)
+            self._set_position_txn(txn, SESSION_POSITION, upto)
+        if not lists:
+            return
+        since = self._resume_txn(txn, LIST_POSITION, upto, "course list")
+        if since is not _CURRENT:
+            self._course_lists_txn(txn, since, upto)
+            self._set_position_txn(txn, LIST_POSITION, upto)
+
+    def _resume_txn(self, txn: Any, table: str, upto: int, record: str) -> Any:
+        """Where one record resumes: ``_CURRENT`` when it is caught up, the
+        position to follow changes from, or None to build it whole."""
+        txn.execute(f"SELECT position FROM {table}")
         row = txn.fetchone()
+        if row is None:
+            return None
+        position = int(row[0])
         # A position past every stream id Synapse has handed out cannot come
         # from a reader: the module's tables were restored or edited apart
-        # from Synapse's. Its record may be missing rooms, and a missing room
+        # from Synapse's. The record may be missing rooms, and a missing room
         # would let the delete check pass, so it is rebuilt.
-        broken = row is not None and int(row[0]) > _last_issued_txn(txn)
+        if position > _last_issued_txn(txn):
+            logger.error(
+                "activity_usage: the %s record's position %s is past every "
+                "event Synapse has written; rebuilding it",
+                record,
+                position,
+            )
+            return None
         # Otherwise a record at or past ``upto`` was caught up by another
         # reader that read a later position first; it is current.
-        if row is not None and int(row[0]) >= upto and not broken:
-            return
-        if broken:
-            logger.error(
-                "activity_usage: the session room record's position %s is past "
-                "every event Synapse has written; rebuilding it",
-                row[0],
+        if position >= upto:
+            return _CURRENT
+        if state_lost_before_txn(txn, position):
+            logger.warning(
+                "activity_usage: the state-change record no longer reaches "
+                "position %s; rebuilding the %s record",
+                position,
+                record,
             )
-        if row is None or broken or state_lost_before_txn(txn, int(row[0])):
-            if row is not None and not broken:
-                logger.warning(
-                    "activity_usage: the state-change record no longer reaches "
-                    "position %s; rebuilding the session room record",
-                    row[0],
-                )
+            return None
+        return position
+
+    def _set_position_txn(self, txn: Any, table: str, upto: int) -> None:
+        txn.execute(f"DELETE FROM {table}")
+        txn.execute(f"INSERT INTO {table} (position) VALUES (?)", (upto,))
+
+    def _sessions_txn(self, txn: Any, since: Optional[int], upto: int) -> None:
+        if since is None:
             # Whole: every room's current plan. Later changes replay
             # harmlessly, since each one rereads the room's current plan.
             txn.execute("DELETE FROM pangea_activity_session_room")
@@ -503,14 +680,14 @@ class ActivityUsageStore:
                 (PLAN_TYPE,),
             )
             # Rooms left before now, as far back as the change record goes.
-            self._keep_txn(txn, self._plan_changes_txn(txn, None, upto)[1])
+            self._keep_txn(txn, self._changes_txn(txn, PLAN_TYPE, None, upto)[1])
             txn.execute(
                 "DELETE FROM pangea_activity_session_room_kept k WHERE EXISTS ("
                 "SELECT 1 FROM pangea_activity_session_room r "
                 "WHERE r.room_id = k.room_id)"
             )
         else:
-            rooms, left = self._plan_changes_txn(txn, int(row[0]), upto)
+            rooms, left = self._changes_txn(txn, PLAN_TYPE, since, upto)
             if rooms:
                 clause, args = self._in("room_id", rooms)
                 txn.execute(
@@ -540,18 +717,14 @@ class ActivityUsageStore:
             "DELETE FROM pangea_activity_session_room_kept k "
             "WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.room_id = k.room_id)"
         )
-        txn.execute("DELETE FROM pangea_activity_session_room_position")
-        txn.execute(
-            "INSERT INTO pangea_activity_session_room_position (position) VALUES (?)",
-            (upto,),
-        )
 
-    def _plan_changes_txn(
-        self, txn: Any, since: Optional[int], upto: int
+    def _changes_txn(
+        self, txn: Any, kind: str, since: Optional[int], upto: int
     ) -> Tuple[List[str], Dict[str, int]]:
-        """The rooms whose plan changed in the range; and, of those, each one
-        whose latest plan change there dropped the plan with no new event
-        (the server left the room), with that change's stream position."""
+        """The rooms whose ``kind`` state changed in the range; and, of those,
+        each one whose latest change there dropped it with no new event (the
+        server left the room, or a state reset), with that change's stream
+        position."""
         txn.execute(
             """
             SELECT room_id, stream_id, event_id IS NULL
@@ -559,7 +732,7 @@ class ActivityUsageStore:
             WHERE stream_id > ? AND stream_id <= ? AND type = ? AND state_key = ''
             ORDER BY stream_id
             """,
-            (-1 if since is None else since, upto, PLAN_TYPE),
+            (-1 if since is None else since, upto, kind),
         )
         latest: Dict[str, Tuple[int, bool]] = {}
         for room, stream, dropped in txn.fetchall():
@@ -633,6 +806,93 @@ class ActivityUsageStore:
                     fetch=False,
                 )
 
+    def _course_lists_txn(self, txn: Any, since: Optional[int], upto: int) -> None:
+        """Bring the course list rows up to ``upto``: whole when ``since`` is
+        None, else only for the spaces whose list or pins changed after it."""
+        for kind in LIST_TYPES:
+            if since is None:
+                # Every space holding this state now is read again. A space
+                # that no longer holds it keeps its rows: they are its last
+                # version's, and a missing row would let a delete through.
+                txn.execute(
+                    "DELETE FROM pangea_activity_course_list c "
+                    "WHERE c.kind = ? AND EXISTS (SELECT 1 FROM current_state_events "
+                    "cse WHERE cse.room_id = c.room_id AND cse.type = ? "
+                    "AND cse.state_key = '')",
+                    (kind, kind),
+                )
+            # Current state may already be past ``upto``, so each space the
+            # record shows changing is set from its version as of ``upto``.
+            read = self._list_versions_txn(txn, kind, since, upto)
+            if since is None:
+                # The rest are read from current state once: their last change
+                # is older than the record (so current state is that version),
+                # or its event could not be read.
+                source, args = _CURRENT_LISTS_SQL, [kind]
+                if read:
+                    clause, more = self._in("cse.room_id", sorted(read))
+                    source += f" AND NOT ({clause})"
+                    args += list(more)
+                _insert_list_ids_txn(txn, kind, source, args)
+        if since is None:
+            # The reads join ``rooms``, so a purged space's rows already count
+            # for nothing; they hold only activity ids. Sweeping the whole
+            # table at every catch-up would cost each list edit a scan of
+            # every course's rows, so they are cleared only on a whole build.
+            txn.execute(
+                "DELETE FROM pangea_activity_course_list c "
+                "WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.room_id = c.room_id)"
+            )
+
+    def _list_versions_txn(
+        self, txn: Any, kind: str, since: Optional[int], upto: int
+    ) -> Set[str]:
+        """Set each space whose ``kind`` state changed in the range to the
+        ids of its version as of ``upto``: the event its latest change there
+        wrote or, for a drop (the server left, or a state reset), the one the
+        drop replaced, so a dropped list keeps counting. When that event
+        cannot be read, the space keeps the rows it had and the gap is
+        reported. Returns the spaces whose version was read."""
+        txn.execute(
+            """
+            SELECT d.room_id, d.stream_id, ej.event_id
+            FROM current_state_delta_stream d
+            LEFT JOIN event_json ej
+                ON ej.event_id = COALESCE(d.event_id, d.prev_event_id)
+            WHERE d.stream_id > ? AND d.stream_id <= ? AND d.type = ?
+            AND d.state_key = ''
+            ORDER BY d.stream_id
+            """,
+            (-1 if since is None else since, upto, kind),
+        )
+        latest: Dict[str, Optional[str]] = {}
+        for room, _stream, event_id in txn.fetchall():
+            latest[room] = event_id
+        found = [(room, e) for room, e in latest.items() if e is not None]
+        missing = len(latest) - len(found)
+        for start in range(0, len(found), _KEEP_BATCH):
+            batch = found[start : start + _KEEP_BATCH]
+            clause, args = self._in("room_id", [room for room, _ in batch])
+            txn.execute(
+                f"DELETE FROM pangea_activity_course_list WHERE kind = ? AND {clause}",
+                (kind, *args),
+            )
+            clause, args = self._in("ej.event_id", [e for _, e in batch])
+            _insert_list_ids_txn(
+                txn,
+                kind,
+                f"SELECT ej.room_id, ej.json FROM event_json ej WHERE {clause}",
+                args,
+            )
+        if missing:
+            logger.error(
+                "activity_usage: %d %s event(s) could not be read; those "
+                "spaces keep the activities last recorded for them",
+                missing,
+                kind,
+            )
+        return {room for room, _ in found}
+
     def _join_txn(self, txn: Any, sessions: Dict[str, Session]) -> None:
         if not sessions:
             return
@@ -646,23 +906,30 @@ class ActivityUsageStore:
         )
         _set_joined(sessions, txn.fetchall())
 
-    async def session_rooms(self, activity_id: str) -> int:
-        """Session rooms naming the activity now, finished or not."""
-        await self.catch_up()
+    async def in_use(self, activity_id: str) -> Tuple[int, int]:
+        """The session rooms naming the activity now, finished or not; and
+        the course spaces whose Can-Do list or pins name it, shown or
+        removed."""
+        await self.catch_up(lists=True)
         rows = await self._db.execute(
             "activity_usage_in_use",
             f"""
-            SELECT COUNT(*) FROM (
-                SELECT room_id FROM pangea_activity_session_room
-                WHERE activity_id = ?
-                UNION
-                SELECT k.room_id FROM {_KEPT_SQL} WHERE k.activity_id = ?
-            ) u
+            SELECT
+                (SELECT COUNT(*) FROM (
+                    SELECT room_id FROM pangea_activity_session_room
+                    WHERE activity_id = ?
+                    UNION
+                    SELECT k.room_id FROM {_KEPT_SQL} WHERE k.activity_id = ?
+                ) u),
+                (SELECT COUNT(DISTINCT c.room_id) FROM pangea_activity_course_list c
+                 INNER JOIN rooms ON rooms.room_id = c.room_id
+                 WHERE c.activity_id = ?)
             """,
             activity_id,
             activity_id,
+            activity_id,
         )
-        return int(rows[0][0])
+        return int(rows[0][0]), int(rows[0][1])
 
     async def changes(
         self, since: int, upto: int, limit: int
@@ -1053,9 +1320,15 @@ class ActivityUsageResource(Resource):
         activity_id = _arg(request, "activity_id")
         if not activity_id:
             raise _BadRequest("activity_id is required")
+        # The course list record keeps only ids shaped like CMS ids, so any
+        # other would read as unused there: refused rather than counted 0.
+        if not _LISTABLE_ID.fullmatch(activity_id):
+            raise _BadRequest("activity_id is not an activity id")
+        session_rooms, course_lists = await self._store.in_use(activity_id)
         return {
             "activity_id": activity_id,
-            "session_rooms": await self._store.session_rooms(activity_id),
+            "session_rooms": session_rooms,
+            "course_lists": course_lists,
         }
 
     async def _changes(self, request: SynapseRequest) -> Dict[str, Any]:
