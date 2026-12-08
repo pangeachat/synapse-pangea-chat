@@ -56,7 +56,12 @@ SCHEMA = (
 #: on first use. ``delivery_email`` is where the caller last asked the invitation's mail
 #: to go; ``requested_email`` stays the address an account claims by without a link.
 #: The claimed email's destinations are stored in their request form, as JSON.
+#: ``claim_code`` is the code of the course's one claim link, kept while the
+#: invitation is prepared so an administrator can read the link again
+#: (create-course-space.instructions.md, "Managing an invitation"). It is read only
+#: by ``claim_code`` and ``keep_claim_code``: never selected into a row or a status.
 ADDED_COLUMNS = (
+    ("pangea_course_invitation", "claim_code", "TEXT"),
     ("pangea_course_invitation", "delivery_email", "TEXT"),
     ("pangea_course_invitation_claimed_email", "destination", "TEXT"),
     ("pangea_course_invitation_claimed_email", "secondary_destination", "TEXT"),
@@ -216,6 +221,10 @@ class CourseInvitationStore:
                     "INSERT INTO pangea_course_invitation_code VALUES (?, ?)",
                     (admin_code_digest(code), found),
                 )
+                txn.execute(
+                    "UPDATE pangea_course_invitation SET claim_code = ? WHERE invitation_id = ?",
+                    (code, found),
+                )
             return found, created
 
         return await self.db.runInteraction("pangea_invitation_prepare", insert)
@@ -242,6 +251,60 @@ class CourseInvitationStore:
 
         ident = await self.db.runInteraction("pangea_invitation_code", select)
         return await self.get(ident) if ident else None
+
+    async def claim_code(self, invitation_id):
+        """``(status, code)`` of the invitation's claim link, or None when there
+        is no such invitation. The code is None for an invitation prepared
+        before links were kept, until ``keep_claim_code`` gives it one."""
+        await self.ensure()
+
+        def select(txn):
+            txn.execute(
+                "SELECT status, claim_code FROM pangea_course_invitation WHERE invitation_id = ?",
+                (invitation_id,),
+            )
+            row = txn.fetchone()
+            return (row[0], row[1]) if row else None
+
+        return await self.db.runInteraction("pangea_invitation_claim_code", select)
+
+    async def keep_claim_code(self, invitation_id, code):
+        """Make ``code`` the prepared invitation's claim link unless it already
+        has one, and return the link's code either way: two first reads at once
+        settle on one link. Links already emailed keep claiming through their
+        fingerprints."""
+        await self.ensure()
+
+        def keep(txn):
+            # Serializes against a claim's reservation, a revoke and another keep.
+            txn.execute(
+                "UPDATE pangea_course_invitation SET claim_code = COALESCE(claim_code, ?)"
+                " WHERE invitation_id = ? AND status = 'prepared'",
+                (code, invitation_id),
+            )
+            if txn.rowcount != 1:
+                raise SynapseError(409, "Only a prepared invitation has a claim link")
+            txn.execute(
+                "SELECT claim_code FROM pangea_course_invitation WHERE invitation_id = ?",
+                (invitation_id,),
+            )
+            kept = txn.fetchone()[0]
+            if kept != code:
+                return kept
+            txn.execute(
+                "INSERT INTO pangea_course_invitation_code VALUES (?, ?) ON CONFLICT (digest) DO NOTHING",
+                (admin_code_digest(code), invitation_id),
+            )
+            txn.execute(
+                "SELECT invitation_id FROM pangea_course_invitation_code WHERE digest = ?",
+                (admin_code_digest(code),),
+            )
+            if txn.fetchone()[0] != invitation_id:
+                # Raising rolls the kept code back with it.
+                raise SynapseError(503, "Claim code collision; retry")
+            return kept
+
+        return await self.db.runInteraction("pangea_invitation_keep_code", keep)
 
     async def code_in_use(self, code):
         return await self.for_code(code) is not None
@@ -370,8 +433,8 @@ class CourseInvitationStore:
                 (room_id, email, "invitation:" + invitation_id, now, user, now, now),
             )
             txn.execute(
-                "UPDATE pangea_course_invitation SET requested_email = NULL, delivery_email = NULL"
-                " WHERE invitation_id = ?",
+                "UPDATE pangea_course_invitation SET requested_email = NULL, delivery_email = NULL,"
+                " claim_code = NULL WHERE invitation_id = ?",
                 (invitation_id,),
             )
 
@@ -388,7 +451,7 @@ class CourseInvitationStore:
             txn.execute(
                 """UPDATE pangea_course_invitation
                 SET status = 'completed', completed_at_ms = ?, requested_email = NULL,
-                    delivery_email = NULL
+                    delivery_email = NULL, claim_code = NULL
                 WHERE invitation_id = ? AND claimant = ? AND room_id = ? AND status = 'provisioning'""",
                 (now, invitation_id, user, room_id),
             )
@@ -671,7 +734,7 @@ class CourseInvitationStore:
 
         def update(txn):
             txn.execute(
-                "UPDATE pangea_course_invitation SET status = 'revoked' WHERE invitation_id = ?",
+                "UPDATE pangea_course_invitation SET status = 'revoked', claim_code = NULL WHERE invitation_id = ?",
                 (invitation_id,),
             )
             if txn.rowcount != 1:

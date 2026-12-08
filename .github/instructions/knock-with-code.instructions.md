@@ -26,7 +26,7 @@ Each account can try a limited number of codes per minute.
 
 Preparing a requested course and its emails are governed by [create-course-space](create-course-space.instructions.md). The course has no room until the educator claims it, and its claim codes live only in a private record, because every member can read join rules.
 
-1. The educator opens the claim link from the first email or any reminder. Opening or previewing a link reserves, creates and spends nothing.
+1. The educator opens the claim link from the first email, any reminder, or the team directly. Opening or previewing a link reserves, creates and spends nothing.
 2. The first signed-in account to use a valid link wins, whatever its email address, and no other account can then create the course or gain rights. An account holding the requesting address as a verified email claims at sign-in without the link ([create-course-space](create-course-space.instructions.md#the-experience)); only the link resumes a partial claim.
 3. The winner creates the course as its first admin, with the prepared settings and a class code. The bot joins separately and cannot hold up the claim.
 4. The claim completes once the educator's membership, admin rights and course settings are verified, and the app receives the course as already joined.
@@ -37,7 +37,7 @@ A retry after a crash or timeout recovers the room already created. A revocation
 
 ## Codes, share kit and existing courses
 
-Claim codes are stored only as fingerprints, and raw codes and access tokens are never logged. The class code grants only membership. The first email carries the claim button; the share kit follows once the educator owns the course.
+The course's current claim link is kept on its private invitation record until the claim or a revoke; links emailed earlier are kept only as fingerprints. Raw codes and access tokens are never logged. The class code grants only membership. The first email carries the claim button; the share kit follows once the educator owns the course.
 
 The share kit goes to the claiming account's own confirmed email address, because its links open for that account. When the account has no confirmed address, it goes to the address the course was requested from, or to the `send_to` address if a reminder set one. Where its words come from is in [create-course-space](create-course-space.instructions.md#who-writes-and-sends-each-email). It is sent once, though a mail timeout may duplicate it. The stored requesting address is cleared once it is delivered.
 
