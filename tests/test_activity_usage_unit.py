@@ -713,7 +713,8 @@ class TestCourseListCatchUp(unittest.TestCase):
         catch_up(txn, 100)
         self.assertEqual(txn.list_deletes(), [{"!c1"}])
         self.assertEqual(txn.list_inserts(), [("current", {"!c1"})])
-        self.assertTrue(
+        # Purged spaces are swept only by a whole build: no full scan per edit.
+        self.assertFalse(
             any(
                 "pangea_activity_course_list c WHERE NOT EXISTS (SELECT 1 FROM rooms"
                 in q

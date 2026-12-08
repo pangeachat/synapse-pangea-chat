@@ -681,9 +681,24 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         self.assertEqual(self.course_lists(admin, activity), 1)
         self.purge(admin, space)
         self.assertEqual(self.course_lists(admin, activity), 0)
-        # Its rows are deleted by the next catch-up that follows a new event.
+        # A list edit elsewhere leaves its rows (they count for nothing); the
+        # next whole build deletes them.
         self.course_space(teacher, course_list({"lo_id": "lo1", "activity_ids": []}))
         self.course_lists(admin, activity)
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM pangea_activity_course_list WHERE room_id = %s",
+                (space,),
+            )
+            self.assertEqual(cur.fetchone()[0], 1)
+            cur.execute("DELETE FROM pangea_activity_course_list_position")
+        self.assertEqual(self.course_lists(admin, activity), 0)
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM pangea_activity_course_list WHERE room_id = %s",
+                (space,),
+            )
+            self.assertEqual(cur.fetchone()[0], 0)
         with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT COUNT(*) FROM pangea_activity_course_list WHERE room_id = %s",

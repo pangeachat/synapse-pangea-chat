@@ -422,7 +422,8 @@ _KEEP_BATCH = 500
 # one, never leaves list changes unread. A list the space no longer holds (the
 # server left the space, or a state reset dropped it) keeps the rows of its
 # last version: the delete check must refuse when in doubt. The reads join
-# ``rooms``, and the catch-up deletes a purged space's rows.
+# ``rooms``, so a purged space counts for nothing; a whole build deletes its
+# rows.
 _CREATE_COURSE_LISTS_SQL = """
     CREATE TABLE IF NOT EXISTS pangea_activity_course_list (
         room_id TEXT NOT NULL,
@@ -829,10 +830,15 @@ class ActivityUsageStore:
                         txn, kind, f"{_CURRENT_LISTS_SQL} AND {clause}", (kind, *args)
                     )
             self._dropped_lists_txn(txn, kind, dropped)
-        txn.execute(
-            "DELETE FROM pangea_activity_course_list c "
-            "WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.room_id = c.room_id)"
-        )
+        if since is None:
+            # The reads join ``rooms``, so a purged space's rows already count
+            # for nothing; they hold only activity ids. Sweeping the whole
+            # table at every catch-up would cost each list edit a scan of
+            # every course's rows, so they are cleared only on a whole build.
+            txn.execute(
+                "DELETE FROM pangea_activity_course_list c "
+                "WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.room_id = c.room_id)"
+            )
 
     def _dropped_lists_txn(
         self, txn: Any, kind: str, dropped: Mapping[str, int]
