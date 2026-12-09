@@ -90,6 +90,7 @@ from synapse_pangea_chat.notice_delivery import (
     NoticeUnsubscribe,
     OpenSessionNotice,
     PrepareNotice,
+    ReconcileNotices,
     RefusalStore,
 )
 from synapse_pangea_chat.preview_with_code import (
@@ -790,6 +791,13 @@ class PangeaChat:
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/deliver_notice",
             resource=self.deliver_notice_resource,
+        )
+        # Server admins finish the records scheduled notices left unfinished.
+        self._api.register_web_resource(
+            path="/_synapse/client/pangea/v1/reconcile_notices",
+            resource=ReconcileNotices(
+                api, config, self.deliver_notice_resource.schedule
+            ),
         )
         # Existing callers use these routes until their next deployment.
         # Both names share the resource, including authentication and limits.
