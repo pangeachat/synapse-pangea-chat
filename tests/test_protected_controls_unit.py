@@ -209,9 +209,15 @@ class _Api:
         self.server_name = "hs"
         self._hs = SimpleNamespace(
             get_datastores=lambda: SimpleNamespace(main=self.main),
-            get_storage_controllers=lambda: None,
+            get_storage_controllers=lambda: SimpleNamespace(
+                state=SimpleNamespace(get_current_state_event=self.current_state)
+            ),
             get_clock=lambda: SimpleNamespace(time=lambda: 0.0),
         )
+
+    async def current_state(self, room_id: str, kind: str, key: str) -> Any:
+        """Synapse's cached current state: no room here has a create event."""
+        return None
 
     async def get_room_state(self, room_id: str, keys: Any) -> Dict[Any, Any]:
         self.state_reads += 1
@@ -409,14 +415,14 @@ class _RoomsApi(_Api):
     async def _membership(self, user_id: str, room_id: str) -> Any:
         return ("join" if room_id in self.rooms.get(user_id, []) else None), None
 
+    async def current_state(self, room_id: str, kind: str, key: str) -> Any:
+        creator = self.creators.get(room_id)
+        if kind != "m.room.create" or creator is None:
+            return None
+        return _Event(creator[0], {"type": creator[1]} if creator[1] else {})
+
     async def get_room_state(self, room_id: str, keys: Any) -> Dict[Any, Any]:
         kind = keys[0][0]
-        if kind == "m.room.create":
-            creator = self.creators.get(room_id)
-            if creator is None:
-                return {}
-            content = {"type": creator[1]} if creator[1] else {}
-            return {("m.room.create", ""): _Event(creator[0], content)}
         if kind == "m.room.member":
             return {
                 ("m.room.member", u): _Event(u, {"membership": "join"})
@@ -565,3 +571,32 @@ class AnalyticsRoomTest(unittest.IsolatedAsyncioTestCase):
                 _refusal("outside.other_courses"),
                 room,
             )
+
+    async def test_a_member_cannot_let_anyone_else_in(self) -> None:
+        # More than two members: the outsider is no party to a direct message,
+        # and the teacher inviting them is not managed.
+        self.api.main.joined = [S, TA, TO]
+        self.api.members[MINE] = [S, TA, TO]
+        c = self.controls
+        self.assertEqual(await c.user_may_invite(TO, X, MINE), _refusal("outside.dms"))
+        self.assertEqual(
+            await c.user_may_join_room(X, MINE, True), _refusal("outside.dms")
+        )
+        self.assertEqual(await c.user_may_invite(TO, TA, MINE), "NOT_SPAM")
+
+    async def test_no_one_chats_or_calls_there(self) -> None:
+        self.api.main.joined = [S, TO]
+        c = self.controls
+        for sender in (S, TO, TA):
+            self.assertEqual(
+                await c.check_event_for_spam(_send(sender, MINE, "m.room.message")),
+                _refusal("outside.dms"),
+                sender,
+            )
+            self.assertEqual(
+                await c.check_event_for_spam(_send(sender, MINE, "m.rtc.notification")),
+                _refusal("outside.calls"),
+                sender,
+            )
+        state = _send(S, MINE, "m.room.join_rules", state_key="")
+        self.assertEqual(await c.check_event_for_spam(state), "NOT_SPAM")
