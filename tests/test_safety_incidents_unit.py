@@ -94,6 +94,7 @@ from .moderation_doubles import (
     sqlite_engine,
     tier1_refusal_code,
 )
+from .sentry_doubles import capture_sentry
 from .test_moderation_unit import (
     MODERATE_TEXT,
     FakeEvent,
@@ -1031,6 +1032,7 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
         reader = MetricReader()
         reader.snapshot("pangea_safety_incident_courses_unresolved_total")
         world.error = RuntimeError("state unreadable")
+        sent = capture_sentry(self)
         tier1_refusal_code(
             await module.check_event_for_spam(_event(PHONE_TEXT, sender=STUDENT))
         )
@@ -1038,6 +1040,9 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 1, "the row was held back")
         self.assertEqual(rows[0][3], "[]")
         self.assertEqual(rows[0][6], PHONE_TEXT)
+        self.assertEqual(
+            [e["reason"] for e in sent], ["safety.incident.courses_unresolved"]
+        )
         self.assertEqual(
             reader.delta("pangea_safety_incident_courses_unresolved_total"), 1.0
         )
@@ -1047,8 +1052,9 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
         reader = MetricReader()
         reader.snapshot("pangea_safety_incident_lost_total", kind="block")
         db_pool.error = RuntimeError("database down")
+        sent = capture_sentry(self)
         with self.assertLogs(
-            "synapse.modules.synapse_pangea_chat.moderation", level="ERROR"
+            "synapse.modules.synapse_pangea_chat.moderation", level="WARNING"
         ) as logs:
             tier1_refusal_code(
                 await module.check_event_for_spam(_event(PHONE_TEXT, sender=STUDENT))
@@ -1063,6 +1069,12 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
             reader.delta("pangea_safety_incident_lost_total", kind="block"), 1.0
         )
         self.assertTrue(any("not written after every retry" in m for m in logs.output))
+        # One Sentry report with no id: the log line is a warning, so it is
+        # not a second, id-bearing event.
+        self.assertFalse(any(m.startswith("ERROR") for m in logs.output))
+        self.assertEqual([s["reason"] for s in sent], ["safety.incident.lost"])
+        self.assertEqual(sent[0]["context"], {"kind": "block"})
+        self.assertEqual(sent[0]["tags"]["error_type"], "RuntimeError")
         homeserver.clock.advance(64)
         self.assertEqual(len(db_pool.interactions) - attempts_before, 5)
 

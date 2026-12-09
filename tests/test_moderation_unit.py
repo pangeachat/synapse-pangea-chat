@@ -94,6 +94,7 @@ from .moderation_doubles import (
     tier1_refusal_code,
 )
 from .moderation_doubles import module_api as module_api_double
+from .sentry_doubles import capture_sentry
 
 
 class FakeEvent:
@@ -1712,12 +1713,16 @@ class TestAnUnusableVerdictIsNoVerdict(unittest.IsolatedAsyncioTestCase):
             "pangea_moderation_tier2_redaction_skipped_total",
             cause="unusable_verdict",
         )
+        sent = capture_sentry(self)
         api, mod = self._module()
         verdict = create_autospec(moderate_text)
         verdict.return_value = {"flagged": True, "categories": None}
         with patch(MODERATE_TEXT, verdict):
             await mod._check_and_redact(self._job())
         cast(AsyncMock, api.create_and_send_event_into_room).assert_not_awaited()
+        self.assertEqual(
+            [r["reason"] for r in sent], ["moderation.tier2.unusable_verdict"]
+        )
         self.assertEqual(
             reader.delta(
                 "pangea_moderation_tier2_redaction_skipped_total",
@@ -2754,9 +2759,13 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("database is unhappy")
 
         homeserver.store.db_pool.on_statement = _disposition_unreadable
+        sent = capture_sentry(self)
         with patch(self.MODERATE, self._verdict("harassment")):
             await mod._check_and_redact(self._job())
         cast(AsyncMock, api.create_and_send_event_into_room).assert_not_awaited()
+        self.assertIn(
+            "moderation.redaction.disposition_unknown", [e["reason"] for e in sent]
+        )
         self.assertEqual(
             reader.delta(
                 "pangea_moderation_tier2_redaction_skipped_total",
@@ -3081,9 +3090,14 @@ class TestExtractionFailureIsNotACleanNegative(unittest.IsolatedAsyncioTestCase)
         reader = MetricReader()
         reader.snapshot("pangea_moderation_tier1_failed_total")
         mod = _moderation(_config())
+        sent = capture_sentry(self)
         with patch.object(mod, "_extract_text", side_effect=RuntimeError("boom")):
             self.assertEqual(await mod.check_event_for_spam(_event("hello")), NOT_SPAM)
         self.assertEqual(reader.delta("pangea_moderation_tier1_failed_total"), 1.0)
+        self.assertEqual(
+            [(e["reason"], e["level"]) for e in sent],
+            [("moderation.tier1.failed", "warning")],
+        )
 
     async def test_an_unreadable_surface_still_reaches_tier_2(self) -> None:
         """Escalation is the other half. Tier 1 cannot ask anybody; Tier 2
@@ -3149,6 +3163,7 @@ class TestExtractionFailureIsNotACleanNegative(unittest.IsolatedAsyncioTestCase)
             _module_api(homeserver),
             _tier2_config(moderation_tier2_moderate_activity_rooms=False),
         )
+        sent = capture_sentry(self)
         with patch.object(
             mod, "_room_has_activity_plan", side_effect=RuntimeError("boom")
         ):
@@ -3158,6 +3173,9 @@ class TestExtractionFailureIsNotACleanNegative(unittest.IsolatedAsyncioTestCase)
                 "pangea_moderation_tier2_dropped_total", cause="dispatch_error"
             ),
             1.0,
+        )
+        self.assertEqual(
+            [e["reason"] for e in sent], ["moderation.tier2.dispatch_failed"]
         )
 
 

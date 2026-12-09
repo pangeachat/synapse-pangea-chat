@@ -44,6 +44,7 @@ from synapse_pangea_chat.moderation.incidents import (
 )
 
 from .moderation_doubles import DbPoolDouble, EventStoreDouble, HomeServerDouble
+from .sentry_doubles import capture_sentry
 
 SECRET = "s" * 40
 
@@ -1153,6 +1154,45 @@ class TestDrain(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delays[:7], [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0])
         self.assertEqual(delays[-1], MAX_BACKOFF_SECONDS)
 
+    def test_a_delivery_failure_is_reported_at_most_every_15_minutes(self) -> None:
+        sent = capture_sentry(self)
+        fwd = _forwarder(FakeStore([], 0), Ingest(), Clock())
+        for _ in range(10):
+            fwd._backoff(DeliveryError("http", "HTTP 503"))
+        self.assertEqual(
+            [(e["reason"], e["level"], e["tags"]) for e in sent],
+            [
+                (
+                    "safety.forward.delivery_failed",
+                    "error",
+                    {
+                        "cause": "http",
+                        "detail": "HTTP 503",
+                        "reason": "safety.forward.delivery_failed",
+                    },
+                )
+            ],
+        )
+
+    def test_a_step_failure_reports_its_type_and_site_never_a_traceback(
+        self,
+    ) -> None:
+        sent = capture_sentry(self)
+        fwd = _forwarder(FakeStore([], 0), Ingest(), Clock())
+        try:
+            raise RuntimeError("learner text")
+        except RuntimeError as exc:
+            with self.assertLogs(
+                "synapse.modules.synapse_pangea_chat.analytics_forward", "WARNING"
+            ) as logs:
+                fwd._backoff(exc)
+        self.assertFalse(any("Traceback" in line for line in logs.output))
+        self.assertFalse(any(line.startswith("ERROR") for line in logs.output))
+        (event,) = sent
+        self.assertEqual(event["reason"], "safety.forward.step_failed")
+        self.assertEqual(event["tags"]["error_type"], "RuntimeError")
+        self.assertNotIn("learner", repr(sent))
+
     async def test_catch_up_is_paced(self) -> None:
         store = FakeStore(_events(1, 2, 3, 4, 5), head=5)
         clock = Clock()
@@ -1977,6 +2017,22 @@ class TestSafetyPush(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ingest.bodies), 2)
         self.assertEqual(_sent_incidents(ingest.bodies[-1]), [])
 
+    async def test_a_mark_with_no_incident_row_is_cleared_and_reported(
+        self,
+    ) -> None:
+        store, ingest, _clock, fwd = await self._started()
+        await store.incidents.insert(_safety_incident())
+        store.safety_pool.connection.execute(
+            "DELETE FROM pangea_safety_incidents WHERE incident_id = ?",
+            ("mod:$dm",),
+        )
+        store.safety_pool.connection.commit()
+        sent = capture_sentry(self)
+        await fwd.step()
+        self.assertEqual(_sent_incidents(ingest.bodies[-1]), [])
+        self.assertEqual([e["reason"] for e in sent], ["safety.forward.orphan_mark"])
+        self.assertNotIn("$dm", repr(sent))
+
     async def test_a_failed_delivery_keeps_the_mark(self) -> None:
         store, ingest, _clock, fwd = await self._started()
         await store.incidents.insert(_safety_incident())
@@ -2032,10 +2088,17 @@ class TestSafetyPush(unittest.IsolatedAsyncioTestCase):
         await store.incidents.insert(_safety_incident("mod:$ok", updated_ms=6_000))
         await store.incidents.insert(_safety_incident("mod:$bad", updated_ms=9_000))
         ingest.reject_safety = {"mod:$bad"}
+        sent = capture_sentry(self)
         await fwd.step()
         self.assertEqual(
             sorted(_sent_incidents(ingest.bodies[-1])), ["mod:$bad", "mod:$ok"]
         )
+        # Reported with a count, never the incident's id.
+        self.assertEqual(
+            [(e["reason"], e["context"]) for e in sent],
+            [("safety.forward.incident_refused", {"refused": 1})],
+        )
+        self.assertNotIn("mod:", repr(sent))
         self.assertEqual(store.outbox_row("mod:$ok"), (1, False, False))
         self.assertEqual(store.outbox_row("mod:$bad"), (1, False, True))
         # The watermark counts only what was stored.
@@ -2209,10 +2272,14 @@ class TestSafetyPush(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_reconciliation_never_holds_the_stream(self) -> None:
         store = FakeStore(_events(2), head=2)
         store.reconcile_error = RuntimeError("database hiccup")
+        sent = capture_sentry(self)
         with self.assertLogs(
-            "synapse.modules.synapse_pangea_chat.analytics_forward", "ERROR"
+            "synapse.modules.synapse_pangea_chat.analytics_forward", "WARNING"
         ):
             store, ingest, clock, fwd = await self._started(store)
+        self.assertEqual(
+            [e["reason"] for e in sent], ["safety.forward.reconcile_failed"]
+        )
         await store.incidents.insert(_safety_incident())
         await fwd.step()
         body = ingest.bodies[-1]

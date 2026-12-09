@@ -291,6 +291,15 @@ class BreakerTestCase(unittest.TestCase):
         self.assertEqual(self.breaker.state, BREAKER_OPEN)
         self.assertEqual(self._refusal(), "breaker_open")
 
+    def test_opening_is_reported_once_per_open(self) -> None:
+        from .sentry_doubles import capture_sentry
+
+        sent = capture_sentry(self)
+        for _ in range(4):
+            self._fail()
+        self.assertEqual(self.breaker.state, BREAKER_OPEN)
+        self.assertEqual([e["reason"] for e in sent], ["moderation.tier2.breaker_open"])
+
     def test_cooldown_admits_exactly_one_probe(self) -> None:
         for _ in range(3):
             self._fail()

@@ -736,6 +736,22 @@ class TestBackfill(StartupCase):
         self.assertEqual(await startup.backfill(), 0, "the backfill ran twice")
         self.assertIsNone(await self.store.get("mod:$later"))
 
+    async def test_a_decision_whose_event_is_gone_is_stored_and_reported(
+        self,
+    ) -> None:
+        """No event row means no course can be named: the row is kept, on no
+        course page, and Sentry hears of it without the event id."""
+        from .sentry_doubles import capture_sentry
+
+        sent = capture_sentry(self)
+        self._decision("$gone", "redacted", "hate")
+        self.assertEqual(await self._startup().backfill(), 1)
+        row = await self.store.get("mod:$gone")
+        assert row is not None
+        self.assertEqual(row.course_ids, ())
+        self.assertEqual([e["reason"] for e in sent], ["safety.backfill.no_courses"])
+        self.assertNotIn("$gone", repr(sent))
+
     async def test_a_row_that_fails_leaves_the_backfill_to_run_again(self) -> None:
         self._event("$ok", ROOM, 5, content={"msgtype": "m.text", "body": "x"})
         self._decision("$ok", "redacted", "hate")

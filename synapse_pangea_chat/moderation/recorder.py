@@ -12,8 +12,8 @@ row - not the moderation job - is what is retried: the text, the sender, the
 verdict and the outcome were captured when it happened, and a retry must not
 re-read any of them. The retry is in memory, so a restart before it lands
 loses that one row; five failures lose it too. Both are counted
-(`pangea_safety_incident_lost_total`) and logged at ERROR, with the incident
-id and never the text.
+(`pangea_safety_incident_lost_total`), logged with the incident id, and
+reported to Sentry without it; never with the text.
 
 **Courses resolve before the row is written, at the incident's position.**
 The lookup is anchored to the stream position captured when the incident
@@ -55,7 +55,11 @@ from synapse_pangea_chat.moderation.incidents import (
     IncidentStore,
     unique,
 )
-from synapse_pangea_chat.moderation.log_safety import error_site, scrubbing_logger
+from synapse_pangea_chat.moderation.log_safety import (
+    error_site,
+    report_failure,
+    scrubbing_logger,
+)
 from synapse_pangea_chat.moderation.room_names import RoomNames
 
 logger = scrubbing_logger("synapse.modules.synapse_pangea_chat.moderation.recorder")
@@ -148,6 +152,12 @@ class IncidentRecorder:
                 error_site(exc),
                 type(exc).__name__,
             )
+            report_failure(
+                "safety.incident.courses_unresolved",
+                "a safety incident's course lookup failed; it is on no course's "
+                "Safety page",
+                exc,
+            )
             return ()
 
     async def _managing_or_empty(self, incident: Incident) -> Tuple[str, ...]:
@@ -218,7 +228,7 @@ class IncidentRecorder:
         except Exception as exc:
             reraise_if_cancelled(exc)
             # silent-ok in that nothing else can be done from here; NOT
-            # silent - the row is counted lost and logged at ERROR.
+            # silent - the row is counted lost and reported to Sentry.
             _lost("block", incident.incident_id, exc)
 
     # ------------------------------------------------------------------
@@ -280,7 +290,7 @@ class IncidentRecorder:
         except Exception as exc:
             reraise_if_cancelled(exc)
             # silent-ok in that nothing else can be done from here; NOT
-            # silent - the row is counted lost and logged at ERROR.
+            # silent - the row is counted lost and reported to Sentry.
             _lost("verdict", incident.incident_id, exc)
 
     def _upsert_resolved(self, incident: Incident) -> Callable[[], Awaitable[None]]:
@@ -320,7 +330,7 @@ class IncidentRecorder:
         except Exception as exc:
             reraise_if_cancelled(exc)
             # silent-ok in that nothing else can be done from here; NOT
-            # silent - the row is counted lost and logged at ERROR.
+            # silent - the row is counted lost and reported to Sentry.
             _lost(kind, incident_id, exc)
 
     async def _retry_loop(
@@ -385,10 +395,20 @@ def _log_failure(incident_id: str, exc: BaseException) -> None:
 
 def _lost(kind: str, incident_id: str, exc: Optional[BaseException]) -> None:
     metrics.record_incident_lost(kind)
-    logger.error(
+    # A warning, not an error: an error line is itself a Sentry event, and
+    # this one names the incident. The report below carries no id.
+    logger.warning(
         "safety incident %s (%s) was not written after every retry (%s); the "
         "Safety page will not show it",
         incident_id,
         kind,
         type(exc).__name__ if exc is not None else "no clock",
+    )
+    report_failure(
+        "safety.incident.lost",
+        "a safety incident was not written after every retry; the Safety page "
+        "will not show it",
+        exc,
+        every_seconds=300.0,
+        counts={"kind": kind},
     )

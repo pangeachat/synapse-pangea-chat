@@ -39,6 +39,7 @@ from synapse_pangea_chat.analytics_forward.wire import (
     is_forwarded,
     profile_record,
 )
+from synapse_pangea_chat.moderation.log_safety import error_site, report_failure
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat.analytics_forward")
 
@@ -195,8 +196,22 @@ class Forwarder:
         self._last_reconcile_try_ms = self._clock_ms()
         try:
             await self._store.reconcile_incidents()
-        except Exception:  # silent-ok: logged; retried each poll, batches say backlog
-            logger.exception("analytics forwarder: safety reconciliation failed")
+        except (
+            Exception
+        ) as exc:  # silent-ok: reported; retried each poll, batches say backlog
+            # Type and site, not a traceback: Sentry would ship each frame's
+            # locals, and this path holds incident rows.
+            logger.warning(
+                "analytics forwarder: safety reconciliation failed at %s (%s)",
+                error_site(exc),
+                type(exc).__name__,
+            )
+            report_failure(
+                "safety.forward.reconcile_failed",
+                "safety incident reconciliation failed; the Safety page reads "
+                "Couldn't refresh until it succeeds",
+                exc,
+            )
             self._reconcile_due = True
             return
         self._reconcile_due = False
@@ -284,10 +299,32 @@ class Forwarder:
                 "check analytics_forward.secret on both sides"
             )
             return MAX_BACKOFF_SECONDS
+        # While delivery is stalled the dashboard falls behind and every Safety
+        # page reads "Couldn't refresh": reported at most every 15 minutes.
         if isinstance(exc, DeliveryError):
+            # The detail is fixed text: an exception type, an HTTP status or
+            # the acknowledgement check that failed.
             logger.warning("analytics forwarder: delivery failed: %s", exc)
+            report_failure(
+                "safety.forward.delivery_failed",
+                "analytics forwarder delivery failed; the dashboard and every "
+                "Safety page fall behind",
+                tags={"cause": reason, "detail": str(exc)},
+            )
         else:
-            logger.exception("analytics forwarder: step failed")
+            # Type and site, not a traceback: Sentry would ship each frame's
+            # locals, and a step holds learner text and Matrix ids.
+            logger.warning(
+                "analytics forwarder: step failed at %s (%s)",
+                error_site(exc),
+                type(exc).__name__,
+            )
+            report_failure(
+                "safety.forward.step_failed",
+                "analytics forwarder step failed; the dashboard and every "
+                "Safety page fall behind",
+                exc,
+            )
         # The exponent is capped before it is used: a long outage counts
         # thousands of failures, and 2.0 ** 1024 overflows.
         doublings = min(self._failures - 1, 6)
@@ -391,6 +428,12 @@ class Forwarder:
         clean_before = oldest_change - PROFILE_CLOCK_GRACE_MS
         # A mark whose incident row is gone carries nothing and is cleared.
         incidents = [m for m in marks if m.incident is not None]
+        if len(incidents) < len(marks):
+            report_failure(
+                "safety.forward.orphan_mark",
+                "safety outbox marks with no incident row were cleared",
+                counts={"orphans": len(marks) - len(incidents)},
+            )
         sent_ids = {m.incident_id for m in incidents}
         order_ms = max(read_ms, self._last_order_ms + 1)
         self._last_order_ms = order_ms
@@ -461,6 +504,12 @@ class Forwarder:
                 "parked until the next reconciliation: %s",
                 len(safety_rejected),
                 ", ".join(sorted(safety_rejected)),
+            )
+            report_failure(
+                "safety.forward.incident_refused",
+                "the dashboard refused safety incidents; they are missing from "
+                "the Safety page until the next reconciliation",
+                counts={"refused": len(safety_rejected)},
             )
         metrics.LAG.set(max(0, head - self._cursor))
         return full or len(dirty) >= self._batch_max or safety_more
