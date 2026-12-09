@@ -14,6 +14,15 @@ a call event needs ``calls`` in any room, both ways in a
 direct message and in a course room of two. The admins of every managing course and the configured
 always-reachable accounts can always be messaged and called. A state that
 cannot be read raises, and the request fails: never allowed by default.
+
+A managed student's own analytics room (create type ``p.analytics``, made by
+the student) is not a chat, though the app links it into every course they
+are in and it can look like a direct message: it has its own rule
+(``_analytics``), checked before both. The student may always act there;
+the admins of every managing course and the always-reachable accounts may
+always be invited and join; teachers of the student's other courses follow
+``OTHER_COURSE_TEACHERS_SEE_ANALYTICS``; anyone else is refused, so the room
+is never a way around the controls (pangeachat/synapse-pangea-chat#438).
 """
 
 from __future__ import annotations
@@ -36,10 +45,12 @@ from typing import (
     cast,
 )
 
+from synapse.api.constants import EventTypes
 from synapse.api.errors import Codes
 from synapse.module_api import NOT_SPAM
 from synapse.util.caches.descriptors import CachedFunction, cached
 
+from synapse_pangea_chat.analytics_push_suppression import ANALYTICS_ROOM_TYPE
 from synapse_pangea_chat.blocked_join_gate import set_membership
 from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.protected_refusal import (
@@ -96,6 +107,17 @@ STREAM_INVALIDATION_PARAMS = ("txn", "cache_name", "keys")
 SYNAPSE_VERIFIED = "1.159.0"
 # The reason on the removal after a member declines management.
 DECLINED_REASON = "Declined to have the account managed by this Protected course"
+# Whether the teachers of a managed student's other courses (ones they were
+# already in, which keep them on the roster) may be added to the student's
+# analytics room. managed-accounts both keeps "their progress" with those
+# teachers and lets "nobody outside the course" invite the student; the owner
+# decision is pangeachat/.github#1039. Flip this one value to follow it.
+OTHER_COURSE_TEACHERS_SEE_ANALYTICS = True
+# The refusal for anyone else in a managed student's analytics room: they are
+# outside the student's courses, and the room would be a direct message.
+ANALYTICS_OUTSIDER = f"{OUTSIDE}.{DMS}"
+# The refusal for another course's teacher while they may not see analytics.
+ANALYTICS_OTHER_TEACHER = f"{OUTSIDE}.{OTHER_COURSES}"
 
 Answer = Union[Literal["NOT_SPAM"], Tuple[Codes, dict]]
 
@@ -433,6 +455,50 @@ class Controls:
                 return True
         return False
 
+    async def _analytics_owner(self, room_id: str) -> Optional[str]:
+        """The student whose own analytics room ``room_id`` is (its creator),
+        or None for any other room."""
+        state = await self._api.get_room_state(room_id, [(EventTypes.Create, "")])
+        create = state.get((EventTypes.Create, ""))
+        if create is None or create.content.get("type") != ANALYTICS_ROOM_TYPE:
+            return None
+        return str(create.sender)
+
+    async def _analytics(self, room_id: str) -> Optional[Tuple[str, List[Managing]]]:
+        """The room's owner and their managing courses when it is a managed
+        student's own analytics room; None otherwise, and the usual rules
+        decide."""
+        owner = await self._analytics_owner(room_id)
+        if owner is None:
+            return None
+        courses = (await self.managing([owner])).get(owner)
+        return (owner, courses) if courses else None
+
+    async def _teaches(self, student: str, other: str) -> bool:
+        """``other`` is an admin of a course ``student`` is joined to."""
+        shared = set(await self._main.get_rooms_for_user(student)) & set(
+            await self._main.get_rooms_for_user(other)
+        )
+        for room_id in sorted(shared):
+            if await self._admins.is_course_admin(room_id, other):
+                return True
+        return False
+
+    async def _analytics_member(
+        self, owner: str, courses: Sequence[Managing], other: str
+    ) -> Optional[str]:
+        """Whether ``other`` may be invited to, join or act in the managed
+        ``owner``'s analytics room: the refusing control, or None."""
+        if other == owner or all(course.is_admin for course in courses):
+            return None
+        if await self._always_reachable(courses, other):
+            return None
+        if await self._teaches(owner, other):
+            if OTHER_COURSE_TEACHERS_SEE_ANALYTICS:
+                return None
+            return ANALYTICS_OTHER_TEACHER
+        return ANALYTICS_OUTSIDER
+
     async def _with(
         self, courses: Sequence[Managing], other: str, names: Sequence[str]
     ) -> Optional[str]:
@@ -551,6 +617,17 @@ class Controls:
 
     async def _send(self, event: Any) -> Answer:
         sender, room_id = event.sender, event.room_id
+        analytics = await self._analytics(room_id)
+        if analytics is not None:
+            owner, mine = analytics
+            # Leaving never opens a channel; refusing it would trap a member.
+            if (
+                event.type == "m.room.member"
+                and event.state_key == sender
+                and event.content.get("membership") == "leave"
+            ):
+                return NOT_SPAM
+            return refused_for(await self._analytics_member(owner, mine, sender), owner)
         other = await self._dm_other(room_id, sender)
         managed = await self.managing([sender] + ([other] if other else []))
         if not managed:
@@ -578,6 +655,12 @@ class Controls:
         )
 
     async def _join(self, user_id: str, room_id: str) -> Answer:
+        analytics = await self._analytics(room_id)
+        if analytics is not None:
+            owner, mine = analytics
+            return refused_for(
+                await self._analytics_member(owner, mine, user_id), owner
+            )
         other = await self._dm_other(room_id, user_id)
         managed = await self.managing([user_id] + ([other] if other else []))
         if not managed:
@@ -590,6 +673,13 @@ class Controls:
         return answer(await self._both_ways(managed, (user_id, other), (DMS,)))
 
     async def _invite(self, inviter: str, invitee: str, room_id: str) -> Answer:
+        analytics = await self._analytics(room_id)
+        if analytics is not None:
+            # Who may be in the room decides, whoever invites them.
+            owner, mine = analytics
+            return refused_for(
+                await self._analytics_member(owner, mine, invitee), owner
+            )
         managed = await self.managing([inviter, invitee])
         if not managed:
             return NOT_SPAM
@@ -604,6 +694,11 @@ class Controls:
 
     async def _invite_email(self, inviter: str, room_id: str) -> Answer:
         """An email invitation no account answers yet: someone outside."""
+        analytics = await self._analytics(room_id)
+        if analytics is not None:
+            owner, mine = analytics
+            outsider = None if all(c.is_admin for c in mine) else ANALYTICS_OUTSIDER
+            return refused_for(outsider, owner)
         managed = await self.managing([inviter])
         if not managed:
             return NOT_SPAM
@@ -621,6 +716,16 @@ class Controls:
         if not managed:
             return NOT_SPAM
         creation = config.get("creation_content") or {}
+        if user_id in managed and creation.get("type") == ANALYTICS_ROOM_TYPE:
+            # The student's own new analytics room: its rule, not a DM's.
+            mine = managed[user_id]
+            for invitee in invites:
+                refusal = await self._analytics_member(user_id, mine, invitee)
+                if refusal is not None:
+                    return refused_for(refusal, user_id)
+            if emails and not all(c.is_admin for c in mine):
+                return refused_for(ANALYTICS_OUTSIDER, user_id)
+            return NOT_SPAM
         if user_id in managed and creation.get("type") == SPACE:
             refusal = outside(managed[user_id], OTHER_COURSES)
             if refusal is not None:

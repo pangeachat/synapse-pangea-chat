@@ -1195,6 +1195,67 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         for user in (teacher, coteacher):
             self.stays(early_analytics, user, e_token, "join")
 
+    async def test_an_analytics_room_linked_to_another_course(self) -> None:
+        """The app links a student's analytics room into every course they
+        are in. Once a Protected course manages them, that room is still
+        theirs (synapse-pangea-chat#438): the managing admin is added, their
+        uploads are kept, and nobody outside their courses gets in."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        other_teacher, o_token = await self.new_user("other_teacher")
+        student, s_token = await self.new_user("student")
+        outsider, _ = await self.new_user("outsider")
+        server = teacher.split(":", 1)[1]
+
+        # Already in an ordinary course, which the analytics room is linked to.
+        other = self.course(o_token, {"uuid": "o", "l2": "es"})
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(other)}", s_token, body={})
+        analytics = self.analytics_room(student, s_token)
+        self.ok(
+            "PUT",
+            self.state(analytics, "m.space.parent", other),
+            s_token,
+            body={"via": [server]},
+        )
+        self.ok(
+            "PUT",
+            self.state(other, "m.space.child", analytics),
+            o_token,
+            body={"via": [server]},
+        )
+
+        course = self.course(t_token, {"uuid": "p", "l2": "es"})
+        self.set_controls(course, t_token, protected=True)
+        self.invite_and_join(course, t_token, student, s_token)
+
+        # The share at management start adds the managing admin.
+        self.membership_becomes(analytics, teacher, s_token, "join")
+        upload = self.send(analytics, s_token, "pangea.construct")
+        self.assertEqual(upload.status_code, 200, upload.text)
+        # The other course's teacher: allowed while pangeachat/.github#1039
+        # is open (OTHER_COURSE_TEACHERS_SEE_ANALYTICS).
+        invited = self.call(
+            "POST",
+            f"/_matrix/client/v3/rooms/{quote(analytics)}/invite",
+            s_token,
+            {"user_id": other_teacher},
+        )
+        self.assertEqual(invited.status_code, 200, invited.text)
+        # Anyone else is refused: the room is no back channel.
+        self.refused(
+            self.call(
+                "POST",
+                f"/_matrix/client/v3/rooms/{quote(analytics)}/invite",
+                s_token,
+                {"user_id": outsider},
+            ),
+            "outside.dms",
+        )
+        # The other course's own chats stay refused, as before.
+        self.refused(self.send(other, s_token), "outside.other_courses")
+
 
 class TestProtectedModerationE2E(ProtectedE2E):
     """A managed student's flags reach the Protected course from any chat;
