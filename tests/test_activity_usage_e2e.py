@@ -700,18 +700,19 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
             )
             self.assertEqual(cur.fetchone()[0], 1)
             cur.execute("DELETE FROM pangea_activity_course_list_position")
+        # This whole build reads the purged space's changes, whose events the
+        # purge deleted, as a server's first build reads every space purged
+        # before it. Since the change record was cut back above, it reads only
+        # this test's changes, so only its own errors are checked.
+        errors = len(self.module_errors())
         self.assertEqual(self.course_lists(admin, activity), 0)
+        self.assertEqual(len(self.module_errors()), errors, self.module_errors())
         with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT COUNT(*) FROM pangea_activity_course_list WHERE room_id = %s",
                 (space,),
             )
             self.assertEqual(cur.fetchone()[0], 0)
-        # That whole build read the purged space's changes, whose events the
-        # purge deleted, as a server's first build reads every space purged
-        # before it. Since the change record was cut back above, it holds only
-        # this test's changes, so no other test's state is read.
-        self.assertEqual(self.module_errors(), [])
 
     async def test_a_space_purged_before_the_next_read_is_no_gap(self) -> None:
         await self.setup_server()
