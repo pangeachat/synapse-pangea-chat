@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import unittest
+from typing import Any, Dict, List
 
 from synapse_pangea_chat import sentry_capture
 from synapse_pangea_chat.moderation.log_safety import report_failure
@@ -54,3 +56,59 @@ class ReportFailureTest(unittest.TestCase):
         report_failure("x.z", "gave up", level="warning")
         self.assertEqual(sent[0]["tags"], {"reason": "x.z"})
         self.assertEqual(sent[0]["level"], "warning")
+
+
+class RealSdkBreadcrumbTest(unittest.TestCase):
+    maxDiff = 200
+
+    """Against the real SDK, where it is installed (a Synapse extra): the log
+    lines before a throttled report name ids, and the logging integration
+    would attach them to the event as breadcrumbs."""
+
+    def setUp(self) -> None:
+        try:
+            import sentry_sdk  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("sentry-sdk is not installed")
+        self.sentry_sdk = sentry_sdk
+        self.events: List[Dict[str, Any]] = []
+
+        def keep(event: Dict[str, Any], _hint: Any) -> None:
+            self.events.append(event)
+            return None
+
+        sentry_sdk.init(
+            dsn="https://key@o0.ingest.sentry.io/0",
+            before_send=keep,
+            default_integrations=True,
+        )
+        self.addCleanup(lambda: sentry_sdk.init(dsn=None))
+        sentry_capture.reset_throttle()
+        self.addCleanup(sentry_capture.reset_throttle)
+
+    def _breadcrumbs(self, event: Dict[str, Any]) -> List[Any]:
+        crumbs = event.get("breadcrumbs") or {}
+        return list(crumbs.get("values", []) if isinstance(crumbs, dict) else crumbs)
+
+    def test_a_throttled_report_carries_no_breadcrumbs(self) -> None:
+        log = logging.getLogger("synapse.modules.synapse_pangea_chat.test")
+        log.warning("safety incident mod:$secret lost")
+        # The same line as the logging integration would record it, whatever
+        # this SDK version's integration does with a test logger.
+        self.sentry_sdk.add_breadcrumb(
+            category="log", level="warning", message="safety incident mod:$secret lost"
+        )
+        sentry_capture.capture_throttled(
+            "safety.incident.lost", "lost", level="error", every_seconds=60
+        )
+        (event,) = self.events
+        self.assertEqual(self._breadcrumbs(event), [])
+        # No attached stack either: its frames carry the callers' values.
+        self.assertFalse(event.get("threads", {}).get("values"), "a stack was sent")
+        self.assertNotIn("stacktrace", event)
+        self.assertNotIn("$secret", repr(event), "the id reached the event")
+        self.assertEqual(event["tags"]["reason"], "safety.incident.lost")
+        self.assertEqual(event["level"], "error")
+        # The scope outside the report keeps its breadcrumbs.
+        sentry_capture.capture_message("other", level="error")
+        self.assertIn("$secret", repr(self._breadcrumbs(self.events[-1])))

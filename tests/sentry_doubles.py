@@ -15,7 +15,14 @@ def capture_sentry(test: unittest.TestCase) -> List[Dict[str, Any]]:
     empty, so an earlier test's report cannot hide this one's."""
     sent: List[Dict[str, Any]] = []
 
-    def record(message: str, *, level: str, tags=None, context=None) -> None:
+    def record(
+        message: str,
+        *,
+        level: str,
+        tags=None,
+        context=None,
+        without_breadcrumbs: bool = False,
+    ) -> None:
         tags = dict(tags or {})
         sent.append(
             {
@@ -24,6 +31,7 @@ def capture_sentry(test: unittest.TestCase) -> List[Dict[str, Any]]:
                 "tags": tags,
                 "context": dict(context or {}),
                 "reason": tags.get("reason"),
+                "without_breadcrumbs": without_breadcrumbs,
             }
         )
 
