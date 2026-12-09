@@ -426,7 +426,8 @@ class _RoomsApi(_Api):
     async def get_room_state(self, room_id: str, keys: Any) -> Dict[Any, Any]:
         kind = keys[0][0]
         if kind == "pangea.course_plan":
-            return {(kind, ""): _State({})} if room_id in self.courses else {}
+            plan = {"uuid": "plan"} if room_id in self.courses else {}
+            return {(kind, ""): _State(plan)}
         if kind == "m.room.member":
             return {
                 ("m.room.member", u): _Event(u, {"membership": "join"})

@@ -55,7 +55,7 @@ from synapse.util.caches.descriptors import CachedFunction, cached
 
 from synapse_pangea_chat.analytics_push_suppression import ANALYTICS_ROOM_TYPE
 from synapse_pangea_chat.blocked_join_gate import set_membership
-from synapse_pangea_chat.moderation.courses import ChatCourses
+from synapse_pangea_chat.moderation.courses import ChatCourses, is_course
 from synapse_pangea_chat.protected_refusal import (
     CONTROL_BY_FIELD,
     CONTROL_FIELD,
@@ -562,7 +562,7 @@ class Controls:
             if not await self._admins.is_course_admin(room_id, other):
                 continue
             plan = await self._api.get_room_state(room_id, [(COURSE_PLAN, "")])
-            if (COURSE_PLAN, "") in plan:
+            if is_course(plan):
                 return True
         return False
 
