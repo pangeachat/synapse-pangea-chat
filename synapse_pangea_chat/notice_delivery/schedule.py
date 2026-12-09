@@ -4,6 +4,7 @@ One schedule per decision (``NoticeRequest.schedule_key``). When due, the notice
 revalidated and its eligibility conditions rechecked before the shared delivery
 service runs. An admin may cancel until the worker claims it; cancelling is
 idempotent, and a claimed or uncertain delivery is not reported as cancelled.
+A claim left ``pending_reconciliation`` is closed only by ``reconcile.py``.
 """
 
 from __future__ import annotations
@@ -13,7 +14,17 @@ import json
 import logging
 import uuid
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, Iterable, Optional, cast
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+    cast,
+)
 
 from synapse.metrics.background_process_metrics import run_as_background_process
 from synapse.storage.engines import PostgresEngine
@@ -23,6 +34,7 @@ from synapse_pangea_chat.moderation.compat import (
     looping_call_interval,
 )
 from synapse_pangea_chat.notice_delivery.delivery_log import DeliveryConflict
+from synapse_pangea_chat.notice_delivery.push_rule import BOT_NOTICE_EVENT_TYPE
 from synapse_pangea_chat.notice_delivery.request import NoticeRequest
 from synapse_pangea_chat.push_rules_writer import writes_push_rules
 
@@ -230,6 +242,80 @@ class NoticeSchedule:
             (row[0],),
         )
         return row if txn.rowcount == 1 else None
+
+    async def unfinished(
+        self, after: Optional[Tuple[int, str]] = None
+    ) -> List[Tuple[str, str, int, Optional[Dict[str, Any]]]]:
+        """Every schedule left ``pending_reconciliation``, oldest first, past
+        ``after`` (a due time and schedule id): its id, decision key, due time
+        and result. The payload stays unread; reconciling never needs it."""
+        await self._ensure_table()
+        due, schedule_id = after if after is not None else (-1, "")
+
+        def read(txn):
+            txn.execute(
+                f"SELECT schedule_id, decision_key, scheduled_at_ms, result FROM {TABLE} "
+                "WHERE status = 'pending_reconciliation' AND (scheduled_at_ms > ? "
+                "OR (scheduled_at_ms = ? AND schedule_id > ?)) "
+                "ORDER BY scheduled_at_ms, schedule_id",
+                (due, due, schedule_id),
+            )
+            return txn.fetchall()
+
+        rows = await self._db.runInteraction("notice_schedule_unfinished", read)
+        return [
+            (row[0], row[1], row[2], json.loads(row[3]) if row[3] else None)
+            for row in rows
+        ]
+
+    async def notice_posted(self, schedule_id: str) -> Optional[bool]:
+        """Whether this schedule's bot notice was posted. A scheduled notice the
+        module records itself is posted, carrying its schedule id, before any
+        email or push goes, so False proves nothing was sent. None when this
+        cannot be told: the payload is gone, or a notice in the room was
+        redacted, which may have pruned the schedule id from its content."""
+
+        def read(txn):
+            txn.execute(
+                f"SELECT payload FROM {TABLE} WHERE schedule_id = ?", (schedule_id,)
+            )
+            row = txn.fetchone()
+            try:
+                room_id = json.loads(row[0])["notice_room_id"] if row else None
+            except (TypeError, ValueError, KeyError):
+                room_id = None
+            if not isinstance(room_id, str) or not room_id:
+                return None
+            txn.execute(
+                "SELECT j.json, r.redacts FROM events e "
+                "JOIN event_json j ON j.event_id = e.event_id "
+                "LEFT JOIN redactions r ON r.redacts = e.event_id "
+                "WHERE e.room_id = ? AND e.type = ?",
+                (room_id, BOT_NOTICE_EVENT_TYPE),
+            )
+            uncertain = False
+            for raw, redacted in txn.fetchall():
+                content = json.loads(raw).get("content") or {}
+                if content.get("pangea.schedule_id") == schedule_id:
+                    return True
+                uncertain = uncertain or redacted is not None
+            return None if uncertain else False
+
+        return await self._db.runInteraction("notice_schedule_posted", read)
+
+    async def settle(self, schedule_id: str, result: Dict[str, Any]) -> bool:
+        """Close a schedule left ``pending_reconciliation`` with the result its
+        record now holds. False when it was no longer waiting."""
+
+        def close(txn):
+            txn.execute(
+                f"UPDATE {TABLE} SET status = 'complete', result = ?, payload = NULL "
+                "WHERE schedule_id = ? AND status = 'pending_reconciliation'",
+                (json.dumps(result), schedule_id),
+            )
+            return txn.rowcount == 1
+
+        return await self._db.runInteraction("notice_schedule_settle", close)
 
     async def _finish(
         self, schedule_id: str, status: str, result: Dict[str, Any]
