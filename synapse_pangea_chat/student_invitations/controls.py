@@ -413,14 +413,13 @@ class Controls:
         ) or await self._enters_managed_analytics(room_id, (inviter, invitee))
 
     async def _sending(self, event: Any) -> bool:
-        """A chat or call event in a managed student's analytics room is
-        theirs however many members it has; other events there come only
-        from members its rule let in."""
+        """Any event in a managed student's analytics room, of any type and
+        however many members it has, is judged by the room's rule: a member
+        let in before the student was managed must not keep writing there,
+        whether analytics, encrypted events or chat."""
         if await self._in_small_room(event.sender, event.room_id):
             return True
-        return analytics_chat(event.type) is not None and (
-            await self._enters_managed_analytics(event.room_id, (event.sender,))
-        )
+        return await self._enters_managed_analytics(event.room_id, (event.sender,))
 
     async def _inviting_email(self, inviter: str, room_id: str) -> bool:
         return await self._involves([inviter]) or await self._enters_managed_analytics(

@@ -620,3 +620,20 @@ class AnalyticsRoomTest(unittest.IsolatedAsyncioTestCase):
             await c.user_may_send_3pid_invite(TO, "email", "x", MINE),
             _refusal("outside.dms"),
         )
+
+    async def test_a_member_let_in_earlier_writes_nothing_in_a_large_room(self) -> None:
+        # An outsider already joined (before management, or through a large
+        # room) is refused every event type, not only chat; a teacher is not.
+        self.api.main.joined = [S, TA, X]
+        c = self.controls
+        for event_type in ("pangea.construct", "m.room.encrypted"):
+            self.assertEqual(
+                await c.check_event_for_spam(_send(X, MINE, event_type)),
+                _refusal("outside.dms"),
+                event_type,
+            )
+            self.assertEqual(
+                await c.check_event_for_spam(_send(TA, MINE, event_type)),
+                "NOT_SPAM",
+                event_type,
+            )
