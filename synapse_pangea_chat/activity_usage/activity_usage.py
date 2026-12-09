@@ -850,13 +850,17 @@ class ActivityUsageStore:
         """Set each space whose ``kind`` state changed in the range to the
         ids of its version as of ``upto``: the event its latest change there
         wrote or, for a drop (the server left, or a state reset), the one the
-        drop replaced, so a dropped list keeps counting. When that event
-        cannot be read, the space keeps the rows it had and the gap is
-        reported. Returns the spaces whose version was read."""
+        drop replaced, so a dropped list keeps counting. A purged space is
+        skipped: Synapse's purge deletes its events and its ``rooms`` row but
+        keeps its state changes, and the reads count it for nothing. When the
+        event of a space that still exists cannot be read, the space keeps the
+        rows it had and the gap is reported. Returns the spaces whose version
+        was read."""
         txn.execute(
             """
             SELECT d.room_id, d.stream_id, ej.event_id
             FROM current_state_delta_stream d
+            INNER JOIN rooms ON rooms.room_id = d.room_id
             LEFT JOIN event_json ej
                 ON ej.event_id = COALESCE(d.event_id, d.prev_event_id)
             WHERE d.stream_id > ? AND d.stream_id <= ? AND d.type = ?

@@ -706,6 +706,35 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
             )
             self.assertEqual(cur.fetchone()[0], 0)
 
+    async def test_a_space_purged_before_the_next_read_is_no_gap(self) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        activity = f"purged-list-{self.tag}"
+        self.course_lists(admin, activity)  # the list record is current
+        space = self.course_space(
+            teacher, course_list({"lo_id": "lo1", "activity_ids": [activity]})
+        )
+        self.put(
+            teacher,
+            space,
+            "pangea.teacher_mode",
+            "",
+            {"enabled": True, "pinned_activities_by_objective": {"lo1": [activity]}},
+        )
+        # Deleted and purged with no read between: Synapse keeps the space's
+        # state changes but not the events they name, as for every space
+        # purged before a server's first read.
+        self.purge(admin, space)
+        self.assertEqual(self.course_lists(admin, activity), 0)
+        # A purged space counts for nothing, so its lost events are no gap.
+        errors = [
+            line
+            for line in self.server_log()
+            if "synapse_pangea_chat.activity_usage" in line and " - ERROR - " in line
+        ]
+        self.assertEqual(errors, [])
+
     async def test_the_course_list_record_rebuilds_whole(self) -> None:
         await self.setup_server()
         _, admin = await self.new_user("admin", admin=True)
