@@ -405,6 +405,8 @@ class _RoomsApi(_Api):
         }
         self.members: Dict[str, List[str]] = {}
         self.rooms: Dict[str, List[str]] = {S: [A, OTHER], TA: [A], TO: [OTHER]}
+        # Spaces with a course plan; any other space is a community.
+        self.courses = {A, B, OTHER}
         main = self.main
         main.get_rooms_for_user = self._rooms_for
         main.get_local_current_membership_for_user_in_room = self._membership
@@ -423,6 +425,8 @@ class _RoomsApi(_Api):
 
     async def get_room_state(self, room_id: str, keys: Any) -> Dict[Any, Any]:
         kind = keys[0][0]
+        if kind == "pangea.course_plan":
+            return {(kind, ""): _State({})} if room_id in self.courses else {}
         if kind == "m.room.member":
             return {
                 ("m.room.member", u): _Event(u, {"membership": "join"})
@@ -619,6 +623,15 @@ class AnalyticsRoomTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await c.user_may_send_3pid_invite(TO, "email", "x", MINE),
             _refusal("outside.dms"),
+        )
+
+    async def test_a_community_admin_is_not_a_teacher(self) -> None:
+        # TO admins a space the student shares that has no course plan.
+        self.api.courses.discard(OTHER)
+        c = self.controls
+        self.assertEqual(await c.user_may_invite(S, TO, MINE), _refusal("outside.dms"))
+        self.assertEqual(
+            await c.user_may_join_room(TO, MINE, True), _refusal("outside.dms")
         )
 
     async def test_a_member_let_in_earlier_writes_nothing_in_a_large_room(self) -> None:

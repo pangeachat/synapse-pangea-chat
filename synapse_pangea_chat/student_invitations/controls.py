@@ -83,6 +83,10 @@ OUTSIDE, IN_COURSE = DEFAULTS
 UNAVAILABLE = "unavailable"
 # Who is managed, per user, kept on each process until a write changes it.
 MANAGED_CACHE_ENTRIES = 100_000
+# Rooms whose analytics owner (or that they have none) is kept.
+ANALYTICS_OWNER_CACHE_ENTRIES = 100_000
+# A space is a course when it carries a course plan.
+COURSE_PLAN = "pangea.course_plan"
 # Every event of a call, by namespace: the VoIP and group-call events the
 # Matrix SDK sends, and MatrixRTC's, which the app's ring and decline are
 # (MSC4075 notification, MSC4310 decline, MSC4143 membership, each under its
@@ -508,8 +512,16 @@ class Controls:
     async def _analytics_owner(self, room_id: str) -> Optional[str]:
         """The student whose own analytics room ``room_id`` is (its creator),
         or None for any other room."""
-        # Synapse's cached current state, as ``is_analytics_room`` reads it:
-        # asked for every join and invitation, managed party or not.
+        # cast: mypy reads Synapse's @cached descriptor as the unbound function.
+        lookup = cast(CachedFunction[Any], self.analytics_owner_lookup)
+        owner: Optional[str] = await lookup(room_id)
+        return owner
+
+    # Asked for every event, join and invitation, managed party or not, and
+    # the filtered state read below is not cached by Synapse. A room's create
+    # event never changes, so the answer is kept with no invalidation.
+    @cached(max_entries=ANALYTICS_OWNER_CACHE_ENTRIES)
+    async def analytics_owner_lookup(self, room_id: str) -> Optional[str]:
         create = (
             await self._api._hs.get_storage_controllers().state.get_current_state_event(
                 room_id, EventTypes.Create, ""
@@ -540,12 +552,17 @@ class Controls:
         return owner is not None and owner not in users and await self.is_managed(owner)
 
     async def _teaches(self, student: str, other: str) -> bool:
-        """``other`` is an admin of a course ``student`` is joined to."""
+        """``other`` is an admin of a course ``student`` is joined to. A
+        space without a course plan (a community) is not a course, and its
+        admins do not see the student's analytics."""
         shared = set(await self._main.get_rooms_for_user(student)) & set(
             await self._main.get_rooms_for_user(other)
         )
         for room_id in sorted(shared):
-            if await self._admins.is_course_admin(room_id, other):
+            if not await self._admins.is_course_admin(room_id, other):
+                continue
+            plan = await self._api.get_room_state(room_id, [(COURSE_PLAN, "")])
+            if (COURSE_PLAN, "") in plan:
                 return True
         return False
 
