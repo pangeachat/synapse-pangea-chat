@@ -21,6 +21,11 @@ EXPECTED_AUTH_SCHEME = "service-users API-Key "
 class _MockCmsHandler(BaseHTTPRequestHandler):
     """Request handler backed by the server's in-memory state."""
 
+    # Keep-alive, as the real CMS: a server that closes each connection after
+    # one answer races the module's pooled reuse of it.
+    protocol_version = "HTTP/1.1"
+    timeout = 1
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass  # suppress request logging in test output
 
@@ -63,6 +68,10 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
             self._handle_get_quest(parsed.path.split("/")[-1])
         elif parsed.path == "/api/engagement-copy":
             self._handle_get_engagement_copy(parsed.query)
+        elif parsed.path == "/api/notification-log":
+            self._handle_find_notification_log(parsed.query)
+        elif parsed.path.startswith("/api/notification-log/"):
+            self._handle_get_notification_log(unquote(parsed.path.split("/")[-1]))
         else:
             self._send_json(404, {"error": "Not found"})
 
@@ -85,8 +94,56 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/user-exports/"):
             self._handle_update_export(parsed.path)
+        elif parsed.path.startswith("/api/notification-log/"):
+            self._handle_update_notification_log(unquote(parsed.path.split("/")[-1]))
         else:
             self._send_json(404, {"error": "Not found"})
+
+    # --- notification-log: rows looked up and finished by the notice module ---
+
+    def _handle_get_notification_log(self, record_id: str) -> None:
+        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
+        with state._lock:
+            row = state.notification_log.get(record_id)
+            found = json.loads(json.dumps(row)) if row is not None else None
+        if found is None:
+            self._send_json(404, {"errors": [{"message": "Not Found"}]})
+            return
+        self._send_json(200, found)
+
+    def _handle_find_notification_log(self, query_string: str) -> None:
+        wanted = parse_qs(query_string).get("where[decision_key][equals]", [None])[0]
+        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
+        with state._lock:
+            docs = [
+                json.loads(json.dumps(row))
+                for row in state.notification_log.values()
+                if row.get("decision_key") == wanted
+            ]
+        self._send_json(200, {"docs": docs[:1]})
+
+    def _handle_update_notification_log(self, record_id: str) -> None:
+        body = self._read_json_body()
+        state: "_MockCmsState" = self.server._state  # type: ignore[attr-defined]
+        # As the CMS's refuseAddressInDelivery does: no address in a delivery.
+        if "@" in json.dumps((body.get("decision") or {}).get("delivery")):
+            self._send_json(
+                400,
+                {"errors": [{"message": "A delivery record cannot hold an address."}]},
+            )
+            return
+        with state._lock:
+            row = state.notification_log.get(record_id)
+            if row is None:
+                found = None
+            else:
+                row["decision"] = {**row.get("decision", {}), **body["decision"]}
+                state.notification_log_patches.append((record_id, body))
+                found = json.loads(json.dumps(row))
+        if found is None:
+            self._send_json(404, {"errors": [{"message": "Not Found"}]})
+            return
+        self._send_json(200, {"doc": found})
 
     def _handle_get_matrix_users(self, query_string: str) -> None:
         qs = parse_qs(query_string)
@@ -281,6 +338,8 @@ class _MockCmsState:
         self.engagement_copy_status = 200
         self._activity_versions: Dict[str, List[str]] = {}
         self._media_by_id: Dict[str, Tuple[Dict[str, Any], float]] = {}
+        self.notification_log: Dict[str, Dict[str, Any]] = {}
+        self.notification_log_patches: List[Tuple[str, Dict[str, Any]]] = []
 
     def seed_activity_versions(self, activity_id: str, versions: List[str]) -> None:
         with self._lock:
@@ -476,6 +535,20 @@ class MockCmsServer:
 
     def seed_quest(self, quest: Dict[str, Any]) -> None:
         self._state.seed_quest(quest)
+
+    def seed_notification_log_row(self, row: Dict[str, Any]) -> None:
+        """A Notification_Log row, by its ``id``, with its ``decision_key``."""
+        with self._state._lock:
+            self._state.notification_log[row["id"]] = json.loads(json.dumps(row))
+
+    def notification_log_row(self, record_id: str) -> Optional[Dict[str, Any]]:
+        with self._state._lock:
+            row = self._state.notification_log.get(record_id)
+            return json.loads(json.dumps(row)) if row is not None else None
+
+    def notification_log_patches(self) -> List[Tuple[str, Dict[str, Any]]]:
+        with self._state._lock:
+            return list(self._state.notification_log_patches)
 
     def seed_engagement_copy(self, key: str, email: Optional[Dict[str, Any]]) -> None:
         """Publish a notice's email copy, or with None unpublish it."""
