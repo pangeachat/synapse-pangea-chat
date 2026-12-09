@@ -600,3 +600,23 @@ class AnalyticsRoomTest(unittest.IsolatedAsyncioTestCase):
             )
         state = _send(S, MINE, "m.room.join_rules", state_key="")
         self.assertEqual(await c.check_event_for_spam(state), "NOT_SPAM")
+
+    async def test_a_large_room_is_still_no_chat_and_no_email_way_in(self) -> None:
+        # More than two members: unmanaged senders are judged by the rule too.
+        self.api.main.joined = [S, TA, TO]
+        c = self.controls
+        for sender in (TA, TO):
+            self.assertEqual(
+                await c.check_event_for_spam(_send(sender, MINE, "m.room.message")),
+                _refusal("outside.dms"),
+                sender,
+            )
+            self.assertEqual(
+                await c.check_event_for_spam(_send(sender, MINE, "m.call.invite")),
+                _refusal("outside.calls"),
+                sender,
+            )
+        self.assertEqual(
+            await c.user_may_send_3pid_invite(TO, "email", "x", MINE),
+            _refusal("outside.dms"),
+        )

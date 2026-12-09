@@ -412,6 +412,21 @@ class Controls:
             [inviter, invitee]
         ) or await self._enters_managed_analytics(room_id, (inviter, invitee))
 
+    async def _sending(self, event: Any) -> bool:
+        """A chat or call event in a managed student's analytics room is
+        theirs however many members it has; other events there come only
+        from members its rule let in."""
+        if await self._in_small_room(event.sender, event.room_id):
+            return True
+        return analytics_chat(event.type) is not None and (
+            await self._enters_managed_analytics(event.room_id, (event.sender,))
+        )
+
+    async def _inviting_email(self, inviter: str, room_id: str) -> bool:
+        return await self._involves([inviter]) or await self._enters_managed_analytics(
+            room_id, (inviter,)
+        )
+
     async def _guard(self, what: str, involved: Any, decide: Any) -> Answer:
         """``decide()`` only for an action a managed user is party to: before
         that is known a failure allows, after it refuses."""
@@ -631,7 +646,7 @@ class Controls:
     # --- spam-checker callbacks ---
 
     async def check_event_for_spam(self, event: Any) -> Answer:
-        involved = self._in_small_room(event.sender, event.room_id)
+        involved = self._sending(event)
         return await self._guard("send", involved, lambda: self._send(event))
 
     async def user_may_join_room(
@@ -652,7 +667,7 @@ class Controls:
     ) -> Answer:
         return await self._guard(
             "email invite",
-            self._involves([inviter]),
+            self._inviting_email(inviter, room_id),
             lambda: self._invite_email(inviter, room_id),
         )
 
