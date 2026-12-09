@@ -272,8 +272,10 @@ class NoticeSchedule:
         """Whether this schedule's bot notice was posted. A scheduled notice the
         module records itself is posted, carrying its schedule id, before any
         email or push goes, so False proves nothing was sent. None when this
-        cannot be told: the payload is gone, or a notice in the room was
-        redacted, which may have pruned the schedule id from its content."""
+        cannot be told: the payload is gone, the room or its creation event
+        is gone (a deleted or purged room keeps no notices to find), or a
+        notice in the room was redacted, which may have pruned the schedule id
+        from its content."""
 
         def read(txn):
             txn.execute(
@@ -285,6 +287,13 @@ class NoticeSchedule:
             except (TypeError, ValueError, KeyError):
                 room_id = None
             if not isinstance(room_id, str) or not room_id:
+                return None
+            txn.execute(
+                "SELECT 1 FROM rooms r JOIN events e ON e.room_id = r.room_id "
+                "WHERE r.room_id = ? AND e.type = 'm.room.create'",
+                (room_id,),
+            )
+            if txn.fetchone() is None:
                 return None
             txn.execute(
                 "SELECT j.json, r.redacts FROM events e "

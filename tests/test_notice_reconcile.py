@@ -128,13 +128,23 @@ class ReconcileCase(unittest.IsolatedAsyncioTestCase):
             "CREATE TABLE events (event_id TEXT, room_id TEXT, type TEXT);"
             "CREATE TABLE event_json (event_id TEXT, json TEXT);"
             "CREATE TABLE redactions (event_id TEXT, redacts TEXT);"
+            "CREATE TABLE rooms (room_id TEXT);"
         )
+        self.room("!dm:test")
         self.cms = FakeCMS()
         self.log = DeliveryLog(self.api, _config())
         self.log._request = self.cms.request
         self.reconciler = NoticeReconciler(
             self.schedule, self.log, self.api._hs.get_clock.return_value
         )
+
+    def room(self, room_id):
+        with self.pool.db:
+            self.pool.db.execute("INSERT INTO rooms VALUES (?)", (room_id,))
+            self.pool.db.execute(
+                "INSERT INTO events VALUES (?, ?, 'm.room.create')",
+                (f"$create{room_id}", room_id),
+            )
 
     def notice(self, room_id, schedule_id=None, redacted=False):
         """A bot notice in ``room_id``, carrying ``schedule_id`` when given."""
@@ -379,6 +389,7 @@ class TestSettleNeverSent(ReconcileCase):
             self.cms.reserve(f"row-{index}", f"run-{index}")
             self.unfinished(f"s{index}", f"run-{index}", CUTOFF_MS - 10 + index)
         self.notice("!dm:test", "s0")
+        self.room("!other:test")
         self.notice("!other:test", "s1")
         with self.pool.db:
             self.pool.db.execute(
@@ -393,6 +404,24 @@ class TestSettleNeverSent(ReconcileCase):
         self.assertEqual(answer["left"], {"notice_posted": 1, "send_uncertain": 1})
         self.assertEqual(self.stored("s0")[0], "pending_reconciliation")
         self.assertEqual(self.stored("s2")[0], "pending_reconciliation")
+
+    async def test_a_deleted_or_purged_room_makes_it_unknowable(self):
+        for index, room_id in enumerate(("!gone:test", "!purged:test")):
+            self.cms.reserve(f"row-{index}", f"run-{index}")
+            self.unfinished(
+                f"s{index}",
+                f"run-{index}",
+                CUTOFF_MS - 10 + index,
+                payload=json.dumps({"notice_room_id": room_id}),
+            )
+        with self.pool.db:
+            # Purged history: the room row is left but its events are gone.
+            self.pool.db.execute("INSERT INTO rooms VALUES ('!purged:test')")
+        answer = await self.run_reconcile(
+            never_sent_before_ms=CUTOFF_MS, reason="Claimed before the fix"
+        )
+        self.assertEqual(answer["left"], {"send_uncertain": 2})
+        self.assertEqual(self.cms.patches(), [])
 
     async def test_a_redacted_notice_in_the_room_makes_it_unknowable(self):
         self.cms.reserve("row-1", "run-1")

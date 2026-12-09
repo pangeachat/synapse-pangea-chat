@@ -128,8 +128,8 @@ class NoticeReconciler:
         self._schedule = schedule
         self._log = log
         self._clock = clock
-        # One run at a time. The resource is registered on the main process
-        # only, so this guard covers every caller.
+        # One run at a time in this process. Overlapping runs on two workers
+        # stay safe: each write is guarded by the row's or schedule's status.
         self._running = False
 
     async def run(

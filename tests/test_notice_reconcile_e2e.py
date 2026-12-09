@@ -70,7 +70,9 @@ class TestReconcileNoticesE2E(BaseSynapseE2ETest):
         )
         return record_id
 
-    def _unfinished(self, schedule_id, run_id, user_id, due_ms, result=None):
+    def _unfinished(
+        self, schedule_id, run_id, user_id, due_ms, result=None, room_id="!dm:test"
+    ):
         with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO pangea_notice_schedule VALUES "
@@ -79,7 +81,7 @@ class TestReconcileNoticesE2E(BaseSynapseE2ETest):
                     schedule_id,
                     json.dumps([run_id, user_id], separators=(",", ":")),
                     due_ms,
-                    None if result else json.dumps({"notice_room_id": "!dm:test"}),
+                    None if result else json.dumps({"notice_room_id": room_id}),
                     json.dumps(result) if result else None,
                 ),
             )
@@ -125,10 +127,18 @@ class TestReconcileNoticesE2E(BaseSynapseE2ETest):
                 "log_status": "pending_reconciliation",
             },
         )
+        room_id = await self.create_private_room(user)
         hung = self._row(f"run-b-{tag}", user_id)
-        self._unfinished(f"b-{tag}", f"run-b-{tag}", user_id, old_ms + 1)
+        self._unfinished(
+            f"b-{tag}", f"run-b-{tag}", user_id, old_ms + 1, room_id=room_id
+        )
+        # A claim whose room is gone cannot be shown unsent.
+        gone = self._row(f"run-c-{tag}", user_id)
+        self._unfinished(
+            f"c-{tag}", f"run-c-{tag}", user_id, old_ms + 2, room_id="!gone:test"
+        )
         cutoff = time.strftime(
-            "%Y-%m-%dT%H:%M:%SZ", time.gmtime((old_ms + 2) / 1000 + 1)
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime((old_ms + 3) / 1000 + 1)
         )
         options = {
             "never_sent_before": cutoff,
@@ -151,6 +161,12 @@ class TestReconcileNoticesE2E(BaseSynapseE2ETest):
         self.assertEqual(settled["no_send_reason"], "settled_failed_by_operator")
         self.assertEqual(self._status(f"a-{tag}"), ("complete", None))
         self.assertEqual(self._status(f"b-{tag}"), ("complete", None))
+        self.assertEqual(done["left"], {"send_uncertain": 1})
+        self.assertEqual(
+            self.cms.notification_log_row(gone)["decision"]["delivery"]["status"],
+            "pending",
+        )
+        self.assertEqual(self._status(f"c-{tag}")[0], "pending_reconciliation")
 
         again = self._post(admin, {**options, "dry_run": False})
-        self.assertEqual(again["checked"], 0)
+        self.assertEqual((again["checked"], again["left"]), (1, {"send_uncertain": 1}))
