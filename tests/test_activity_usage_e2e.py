@@ -125,6 +125,14 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
                 return {"cursor": cursor, "seen": seen}
         self.fail(f"Changes never reached {wanted}; saw {seen}")
 
+    def module_errors(self) -> List[str]:
+        """The ERROR lines this module logged during this test."""
+        return [
+            line
+            for line in self.server_log()
+            if "synapse_pangea_chat.activity_usage" in line and " - ERROR - " in line
+        ]
+
     # -- rooms --
 
     def session(
@@ -699,12 +707,11 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
                 (space,),
             )
             self.assertEqual(cur.fetchone()[0], 0)
-        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT COUNT(*) FROM pangea_activity_course_list WHERE room_id = %s",
-                (space,),
-            )
-            self.assertEqual(cur.fetchone()[0], 0)
+        # That whole build read the purged space's changes, whose events the
+        # purge deleted, as a server's first build reads every space purged
+        # before it. Since the change record was cut back above, it holds only
+        # this test's changes, so no other test's state is read.
+        self.assertEqual(self.module_errors(), [])
 
     async def test_a_space_purged_before_the_next_read_is_no_gap(self) -> None:
         await self.setup_server()
@@ -728,12 +735,7 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         self.purge(admin, space)
         self.assertEqual(self.course_lists(admin, activity), 0)
         # A purged space counts for nothing, so its lost events are no gap.
-        errors = [
-            line
-            for line in self.server_log()
-            if "synapse_pangea_chat.activity_usage" in line and " - ERROR - " in line
-        ]
-        self.assertEqual(errors, [])
+        self.assertEqual(self.module_errors(), [])
 
     async def test_the_course_list_record_rebuilds_whole(self) -> None:
         await self.setup_server()
