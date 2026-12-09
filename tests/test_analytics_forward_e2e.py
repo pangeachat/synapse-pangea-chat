@@ -8,8 +8,8 @@ What these prove end to end, on Synapse's own tables:
 * a profile is cleared only for the revision that was sent;
 * after a restart every profile is re-sent before the heartbeat reports
   profiles clean, and an invite left pending is accepted at startup;
-* a consented analytics invite is accepted, and the join's position fences the
-  batch that carries the invite; a co-teacher's invite is not;
+* a consented analytics invite is accepted, and the ingest holds the join's
+  position before the invite is released; a co-teacher's invite is not;
 * the head and snapshot endpoints answer only with the shared secret;
 * a safety incident, a DM's included, is pushed whole and its outbox mark
   cleared; a refused one is parked; a restart re-sends what code without the
@@ -29,7 +29,7 @@ import psycopg2
 import requests
 
 from .base_e2e import BaseSynapseE2ETest
-from .mock_analytics_ingest import MockIngest
+from .mock_analytics_ingest import MockIngest, held_by_the_ingest
 
 SECRET = "analytics-forward-test-secret-0123456789"
 PROFILE_FIELD = "pangea.analytics_profile"
@@ -631,8 +631,7 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
             (analytics, teacher),
         )[0][0]
         # Every POST that carried the invite either names it as owed or, if
-        # the join was already made, carries the join's position; and a later
-        # acknowledged batch carries the fence with the invite no longer owed.
+        # the join was already made, carries the join's position.
         owed = {"room_id": analytics, "user_id": teacher}
         await self._until(
             lambda: self._acked_with(invite_event), "the batch carrying the invite"
@@ -642,14 +641,37 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
                 owed in body["pending_accepts"]
                 or (body["accept_join_pos"] or 0) >= join_pos
             )
-        await self._until(
-            lambda: any(
-                (b["accept_join_pos"] or 0) >= join_pos
-                and owed not in b["pending_accepts"]
-                for b in self.ingest.acknowledged()
-            ),
-            "the fence after the join",
+
+        # The fence and the release can arrive in different batches. The
+        # analytics room's create goes out with the room's current state,
+        # which can already hold the invite; the next read brings the invite
+        # again, after the join, and it is answered again. That answer can
+        # land while the batch carrying the fence, and naming the invite, is
+        # in flight, so the release goes out later with no fence. The ingest
+        # keeps the highest fence it was sent, so the check is on what it
+        # holds, from the batch that brought the invite on: the invite is
+        # owed or the join's position is held, and in the end the position
+        # is held and the invite released.
+        first = next(
+            i
+            for i, body in enumerate(self.ingest.acknowledged())
+            if any(e["event_id"] == invite_event for e in body["events"])
         )
+
+        def held() -> List[Tuple[int, List[dict]]]:
+            return held_by_the_ingest(self.ingest.acknowledged()[first:])
+
+        def released_behind_the_fence() -> bool:
+            fence, owed_set = held()[-1]
+            return fence >= join_pos and owed not in owed_set
+
+        await self._until(
+            released_behind_the_fence, "the ingest to hold the fence, invite released"
+        )
+        for fence, owed_set in held():
+            self.assertTrue(
+                owed in owed_set or fence >= join_pos, "released before the fence"
+            )
         self.assertGreater(join_pos, self._pos(invite_event))
 
         # Fact 3: a teacher the student approved inviting a colleague is not

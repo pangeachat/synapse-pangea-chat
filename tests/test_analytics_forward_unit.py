@@ -43,6 +43,7 @@ from synapse_pangea_chat.moderation.incidents import (
     settle_outbox,
 )
 
+from .mock_analytics_ingest import held_by_the_ingest
 from .moderation_doubles import DbPoolDouble, EventStoreDouble, HomeServerDouble
 from .sentry_doubles import capture_sentry
 
@@ -961,6 +962,65 @@ class TestConsentFence(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 2)
         await fwd.step()
         self.assertEqual(ingest.bodies[-1]["accept_join_pos"], 9)
+
+    async def test_invite_answered_again_in_flight_is_fenced_before_release(
+        self,
+    ) -> None:
+        """The room's create goes out with the room's current state, which
+        can already hold an invite the head read stopped short of. The next
+        read brings the invite again, after its join, and it is owed again.
+        Its second answer can land while the batch carrying the fence, and
+        naming the invite, is in flight; that batch's acknowledgement clears
+        the fence, so the release goes out without it. The ingest keeps the
+        highest fence it was sent, so it holds the join's position before the
+        release and after."""
+        create = FakeEvent(2, "m.room.create", "", {"type": "p.analytics"}, "!a:hs")
+        invite = self._invite(4)
+        store = FakeStore([create, invite], head=2)
+        store.state["!a:hs"] = [create, invite]
+        consent = FakeConsent()
+        consent.position = 9
+        clock = Clock()
+        launched: List[Any] = []
+        acked: List[dict] = []
+
+        async def post(body: dict) -> Any:
+            sent = json.loads(json.dumps(body))
+            while launched:  # each answer launched so far lands in flight
+                await launched.pop(0)()
+            acked.append(sent)
+            return {"delivered_through": body["delivered_through"], "rejected": 0}
+
+        fwd = Forwarder(
+            store=store,
+            post=post,
+            consent=consent,
+            clock_ms=clock.now,
+            sleep=clock.sleep,
+            run_in_background=lambda f: (
+                None if f == fwd.drain else launched.append(f)
+            ),
+            batch_max=10,
+            poll_seconds=5,
+            start_position=0,
+        )
+        await fwd.start()
+        await fwd.step()  # the create, and the invite from its state
+        self.assertEqual(store.cursor, 2)  # below the invite
+        store.events.append(
+            FakeEvent(
+                9, "m.room.member", "@teacher:hs", {"membership": "join"}, "!a:hs"
+            )
+        )
+        store.head_pos = 9
+        await fwd.step()  # the invite again: owed again, answered in flight
+        clock.ms += 5_000
+        await fwd.step()  # the heartbeat carries the release
+
+        self.assertEqual(consent.calls, [self.INVITE, self.INVITE])
+        self.assertEqual(
+            held_by_the_ingest(acked), [(0, self.OWED), (9, self.OWED), (9, [])]
+        )
 
     async def test_failing_join_retried_once_per_poll(self) -> None:
         store = FakeStore([self._invite()], head=4)
