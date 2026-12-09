@@ -53,7 +53,11 @@ from synapse_pangea_chat.moderation.incidents import (
     mod_incident_id,
     started_by_this_process,
 )
-from synapse_pangea_chat.moderation.log_safety import error_site, scrubbing_logger
+from synapse_pangea_chat.moderation.log_safety import (
+    error_site,
+    report_failure,
+    scrubbing_logger,
+)
 from synapse_pangea_chat.moderation.room_names import RoomNames
 
 logger = scrubbing_logger(
@@ -260,6 +264,14 @@ class SafetyIncidentsStartup:
             # The room's name as it was at the incident event, too.
             room_name = await self._room_names.label(
                 room_id, sender, int(stream_ordering)
+            )
+        if row is None:
+            # The event is gone, so no course can be named: the incident is
+            # stored on no course page.
+            report_failure(
+                "safety.backfill.no_courses",
+                "legacy safety incident's event is gone; stored with no course",
+                every_seconds=3600.0,
             )
         redacted = await self._is_redacted(event_id)
         preserved = disposition == ACTION_PRESERVED

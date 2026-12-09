@@ -80,6 +80,7 @@ from synapse_pangea_chat.moderation import ChatModeration, tier1_prefilter
 from synapse_pangea_chat.moderation import exempt as moderation_exempt
 from synapse_pangea_chat.moderation import refusal as moderation_refusal
 from synapse_pangea_chat.moderation import severity as moderation_severity
+from synapse_pangea_chat.moderation.log_safety import report_failure
 from synapse_pangea_chat.notice_delivery import (
     MISSED_MESSAGE_UNSUBSCRIBE_PATH,
     DeliverNotice,
@@ -615,6 +616,15 @@ class PangeaChat:
                 "analytics_forward is not configured; the dashboard's Matrix "
                 "inputs are not forwarded"
             )
+            if config.moderation_tier1_enabled or config.moderation_tier2_enabled:
+                # Incidents are recorded but nothing carries them to the
+                # Safety page, which reads only the dashboard's copy.
+                report_failure(
+                    "safety.forward.unconfigured",
+                    "moderation is on but analytics_forward is not configured; "
+                    "no incident reaches the Safety page",
+                    level="warning",
+                )
 
         # --- Member Analytics Profiles ---
         self.member_analytics_profiles_resource = MemberAnalyticsProfiles(api, config)
