@@ -40,7 +40,9 @@ class TestNameCheckE2E(BaseSynapseE2ETest):
                     "choreo_access_token": "syt_mock_service_token",
                 },
                 "name_checks": {"enabled": True},
-            }
+            },
+            # As production: the module refuses to start without it.
+            synapse_config_overrides={"allow_per_room_profiles": False},
         )
 
     def _url(self, user_id: str) -> str:
@@ -92,3 +94,24 @@ class TestNameCheckE2E(BaseSynapseE2ETest):
 
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self._name(user_id), "Bob")
+
+    async def test_per_room_name_becomes_the_profile_name(self) -> None:
+        await self._checked_homeserver()
+        user_id, token = await self.new_user("perroom")
+        self.assertEqual(self._set_name(user_id, token, "Ana").status_code, 200)
+        room_id = await self.create_private_room(token)
+        member_url = (
+            f"{self.server_url}/_matrix/client/v3/rooms/{quote(room_id)}"
+            f"/state/m.room.member/{quote(user_id)}"
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        response = requests.put(
+            member_url,
+            json={"membership": "join", "displayname": f"{FLAG_MARKER} Bob"},
+            headers=headers,
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        stored = requests.get(member_url, headers=headers).json()
+        self.assertEqual(stored.get("displayname"), "Ana")

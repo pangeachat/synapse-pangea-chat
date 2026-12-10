@@ -37,9 +37,9 @@ DEFAULT_SCORE_LIMITS: Dict[str, float] = {
     "hate": 0.4,
     "harassment": 0.5,
     "violence": 0.5,
-    # Every other category, self-harm included. Whether a name that reads as
-    # self-harm is refused, or saved and recorded as chat does with a
-    # message, is an open question in the design doc.
+    # Every other category, self-harm included: the design doc refuses a
+    # name that reads as self-harm. Recording it for the student's teachers
+    # is synapse-pangea-chat#455.
     UNKNOWN_CATEGORY: 0.1,
 }
 

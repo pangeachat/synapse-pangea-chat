@@ -282,12 +282,40 @@ class TestDispatchWrapper(unittest.IsolatedAsyncioTestCase):
         reset_name_check_patch_for_tests()
         ProfileHandler.dispatch_set_profile_field = self._real  # type: ignore[method-assign]
 
+    enable_set_displayname = True
+    stored_display_name: Optional[str] = "Old"
+
     def _handler(self) -> ProfileHandler:
         handler = ProfileHandler.__new__(ProfileHandler)
         handler.hs = SimpleNamespace(  # type: ignore[assignment]
-            is_mine=lambda user: user.domain == "test"
+            is_mine=lambda user: user.domain == "test",
+            config=SimpleNamespace(
+                registration=SimpleNamespace(
+                    enable_set_displayname=self.enable_set_displayname
+                )
+            ),
+        )
+        stored = self.stored_display_name
+
+        async def get_profileinfo(user: UserID) -> Any:
+            return SimpleNamespace(display_name=stored)
+
+        handler.store = SimpleNamespace(  # type: ignore[assignment]
+            get_profileinfo=get_profileinfo
         )
         return handler
+
+    async def test_renaming_disabled_skips_the_check(self) -> None:
+        # enable_set_displayname: false refuses a non-admin rename itself;
+        # a first name is still allowed, so that one is checked.
+        self.enable_set_displayname = False
+        checker = _checker(_scores(sexual=0.9))
+        install_name_check_patch(checker)
+        await self._dispatch(DISPLAYNAME_FIELD, "Ana", by_admin=False)
+        self.assertEqual(checker._moderate.calls, [])  # type: ignore[attr-defined]
+        self.stored_display_name = None
+        with self.assertRaises(NameRefusedError):
+            await self._dispatch(DISPLAYNAME_FIELD, "Ana", by_admin=False)
 
     async def _dispatch(
         self,
@@ -412,13 +440,29 @@ class TestNameCheckConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "audited for Synapse 1.159.0"):
             configure_name_checks(config, api=None)
 
+    @staticmethod
+    def _api(*, allow_per_room_profiles: bool = False) -> Any:
+        return SimpleNamespace(
+            http_client=SimpleNamespace(agent=object()),
+            _hs=SimpleNamespace(
+                get_clock=lambda: object(),
+                config=SimpleNamespace(
+                    server=SimpleNamespace(
+                        allow_per_room_profiles=allow_per_room_profiles
+                    )
+                ),
+            ),
+        )
+
+    def test_refuses_while_per_room_profiles_are_allowed(self) -> None:
+        config = PangeaChat.parse_config(_base_config(enabled=True))
+        with self.assertRaisesRegex(ValueError, "allow_per_room_profiles"):
+            configure_name_checks(config, self._api(allow_per_room_profiles=True))
+        self.assertFalse(hasattr(ProfileHandler, "_pangea_name_checker"))
+
     def test_installs_when_enabled(self) -> None:
         config = PangeaChat.parse_config(_base_config(enabled=True))
-        api = SimpleNamespace(
-            http_client=SimpleNamespace(agent=object()),
-            _hs=SimpleNamespace(get_clock=lambda: object()),
-        )
-        configure_name_checks(config, api)
+        configure_name_checks(config, self._api())
         self.assertIsInstance(
             ProfileHandler._pangea_name_checker, NameChecker  # type: ignore[attr-defined]
         )
@@ -477,21 +521,38 @@ class TestPinnedRegistrationPaths(unittest.TestCase):
     route that passes one in Synapse 1.159; a new one fails here, so its
     name gets checked or the gap gets recorded."""
 
-    def test_registration_name_callers(self) -> None:
+    @staticmethod
+    def _files_matching(pattern: str) -> Set[str]:
         root = pathlib.Path(synapse.__file__).parent
-        callers: Set[str] = set()
-        for path in root.rglob("*.py"):
-            text = path.read_text(encoding="utf-8")
-            if re.search(r"default_display_name=(?!default_display_name\b)", text):
-                callers.add(str(path.relative_to(root)))
+        return {
+            str(path.relative_to(root))
+            for path in root.rglob("*.py")
+            if re.search(pattern, path.read_text(encoding="utf-8"))
+        }
+
+    def test_register_user_callers(self) -> None:
+        # Every route that creates an account, whether or not it passes a
+        # name today: a new one fails here.
         self.assertEqual(
-            callers,
+            self._files_matching(r"\.register_user\("),
             {
+                "handlers/register.py",
                 "handlers/sso.py",
                 "module_api/__init__.py",
                 "rest/admin/users.py",
+                "rest/client/login.py",
                 "rest/client/register.py",
                 "rest/synapse/mas/users.py",
+            },
+        )
+
+    def test_profile_created_with_a_name(self) -> None:
+        # Where the stored first name is written, below register_user.
+        self.assertEqual(
+            self._files_matching(r"create_profile_with_displayname=\w"),
+            {
+                "handlers/register.py",
+                "replication/http/register.py",
             },
         )
 

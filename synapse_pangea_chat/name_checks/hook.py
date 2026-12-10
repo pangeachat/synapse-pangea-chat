@@ -17,8 +17,9 @@ worker before the request leaves it.
 
 **What it does not cover.** A display name written at registration is stored
 with the new account, not through this method: SSO sign-up, admin-API and
-module-API user creation, password providers and MAS all pass
-`default_display_name` to `register_user`. That check is separate, and
+module-API user creation, password providers, JWT login and MAS all pass
+`default_display_name` to `register_user`, and email sign-up stores the
+username as the first name. That check is separate, and
 `test_name_check_unit` pins the list of those callers. Per-chat names
 (`allow_per_room_profiles`) never reach the profile at all; the homeserver
 config turns them off.
@@ -222,6 +223,14 @@ def configure_name_checks(config: NameChecksConfigProtocol, api: Any) -> None:
         required_version=config.name_checks_require_synapse_version,
         audited_version=AUDITED_SYNAPSE_VERSION,
     )
+    # A per-room name (in an m.room.member event) never reaches the profile,
+    # so it would skip this check entirely. Refuse to start until the
+    # homeserver config turns per-room profiles off.
+    if api._hs.config.server.allow_per_room_profiles:
+        raise ValueError(
+            "name_checks needs allow_per_room_profiles: false in the "
+            "homeserver config; a per-room display name would skip the check"
+        )
     # Config parsing refuses name_checks without these; repeated here so a
     # config built some other way cannot install a checker that calls nowhere.
     if (
@@ -289,7 +298,7 @@ async def _checked_dispatch_set_profile_field(self: Any, **kwargs: Any) -> None:
         kwargs.get("field_name") == DISPLAYNAME_FIELD
         and isinstance(new_value, str)
         and new_value.strip()
-        and _synapse_would_accept(self, kwargs, new_value)
+        and await _synapse_would_accept(self, kwargs, new_value)
     ):
         checker: NameChecker = getattr(type(self), _CHECKER_ATTR)
         await checker.require_allowed(new_value.strip())
@@ -297,7 +306,9 @@ async def _checked_dispatch_set_profile_field(self: Any, **kwargs: Any) -> None:
     await original(self, **kwargs)
 
 
-def _synapse_would_accept(handler: Any, kwargs: Mapping[str, Any], name: str) -> bool:
+async def _synapse_would_accept(
+    handler: Any, kwargs: Mapping[str, Any], name: str
+) -> bool:
     """Synapse's own preconditions in `set_displayname` (1.159), checked first
     so a request it would refuse anyway never reaches moderation."""
     # Both are required keywords upstream, so a missing one is a TypeError
@@ -306,6 +317,14 @@ def _synapse_would_accept(handler: Any, kwargs: Mapping[str, Any], name: str) ->
     requester = kwargs["requester"]
     if not handler.hs.is_mine(target_user):
         return False
-    if not kwargs.get("by_admin", False) and target_user != requester.user:
+    by_admin = kwargs.get("by_admin", False)
+    if not by_admin and target_user != requester.user:
         return False
-    return len(name) <= MAX_DISPLAYNAME_LEN
+    if len(name) > MAX_DISPLAYNAME_LEN:
+        return False
+    if not by_admin and not handler.hs.config.registration.enable_set_displayname:
+        # Synapse refuses a change, but still allows a first name.
+        profile = await handler.store.get_profileinfo(target_user)
+        if profile.display_name:
+            return False
+    return True
