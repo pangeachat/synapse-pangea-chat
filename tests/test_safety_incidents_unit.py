@@ -566,6 +566,21 @@ class TestIncidentStore(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after.top_score, 0.95)
         self.assertGreater(after.updated_ms, before.updated_ms)
 
+    async def test_a_later_self_harm_verdict_adds_its_courses(self) -> None:
+        """synapse#444: a DM's first verdict reached no course; the one that
+        finds self-harm brings the sender's courses, on the row and the page."""
+        store, _hs = _store()
+        await store.upsert_verdict(_incident(course_ids=()))
+        await store.upsert_verdict(
+            _incident(course_ids=(COURSE_A,), categories=("self_harm",), self_harm=True)
+        )
+        row = await store.get("mod:$e1")
+        assert row is not None
+        self.assertEqual(row.course_ids, (COURSE_A,))
+        self.assertEqual(
+            [i.incident_id for i in await store.for_course(COURSE_A)], ["mod:$e1"]
+        )
+
     async def test_upsert_returns_the_outcome_it_replaced(self) -> None:
         store, _hs = _store()
         self.assertIsNone(await store.upsert_verdict(_incident(outcome=OUTCOME_FAILED)))

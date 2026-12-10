@@ -25,6 +25,7 @@ PLAIN = "!plain:hs"
 PROTECTED_CHAT = "!protected-chat:hs"
 PLAIN_CHAT = "!plain-chat:hs"
 DM = "!dm:hs"
+BROKEN = "!unreadable:hs"
 
 OWNERS: Dict[str, Tuple[str, ...]] = {
     PROTECTED_CHAT: (PROTECTED,),
@@ -42,6 +43,8 @@ class _Courses:
         return 7
 
     async def for_room(self, room_id: str, position: int) -> Tuple[str, ...]:
+        if room_id == BROKEN:
+            raise RuntimeError("state unreadable")
         return OWNERS[room_id]
 
     async def for_user(self, user_id: str) -> Tuple[str, ...]:
@@ -117,6 +120,8 @@ class ManagedFlagsRouteTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_anyone_else_keeps_own_chat_routing(self) -> None:
         self.assertEqual(await self.courses(DM, sender=OTHER), ())
+        # A chat whose courses cannot be read is not a chat no course owns.
+        self.assertEqual(await self.courses(BROKEN, sender=OTHER, self_harm=True), ())
         self.assertEqual(await self.courses(PLAIN_CHAT, sender=OTHER), (PLAIN,))
 
     async def test_a_managed_students_block_reaches_the_protected_course(
@@ -141,6 +146,8 @@ class ManagedFlagsRouteTest(unittest.IsolatedAsyncioTestCase):
             (PROTECTED,),
         )
         self.assertEqual(await self.courses(DM, sender=OTHER), ())
+        # A chat whose courses cannot be read is not a chat no course owns.
+        self.assertEqual(await self.courses(BROKEN, sender=OTHER, self_harm=True), ())
 
     async def test_with_protected_courses_off_nothing_changes(self) -> None:
         self.assertEqual(await self.courses(DM, managing=None), ())

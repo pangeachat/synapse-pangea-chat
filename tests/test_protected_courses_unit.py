@@ -821,6 +821,16 @@ class TestCourseManagementRoute(_Base):
             "management_declined",
         )
 
+    async def test_a_student_managed_again_before_the_removal_stays(self):
+        h = self.handlers(True)
+        await h.set(TEACHER, {"room_id": ROOM, "protected": True})
+        await h.answer(STUDENT, {"room_id": ROOM, "accept": False})
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=LATER
+        )
+        await self.fake.background()
+        self.assertEqual(self.controls.removed, [])
+
     async def test_answer_members_and_team_routes(self):
         h = self.handlers(True)
         await h.set(TEACHER, {"room_id": ROOM, "protected": True})

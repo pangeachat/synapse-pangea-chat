@@ -312,6 +312,11 @@ class ProtectedCourseHandlers:
         (``remove_from_course`` and ``record_removal`` are both safe to
         repeat)."""
         try:
+            # Read now, in the background: managed again since (the team, a
+            # move) is not to be removed.
+            record = await self._store.managed_record(user_id, room_id)
+            if record is None or record["status"] != DECLINED:
+                return
             await self._controls.remove_from_course(user_id, room_id)
             await self._store.record_removal(room_id, user_id, now_ms())
         except Exception as error:

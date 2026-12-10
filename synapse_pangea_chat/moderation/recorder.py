@@ -124,8 +124,10 @@ class IncidentRecorder:
         position = incident.as_of
         if position is None:
             position = self.courses.position_now()
-        courses = await self._courses_or_empty(incident, position)
-        if not courses and incident.self_harm:
+        owners = await self._courses_or_none(incident, position)
+        courses = owners or ()
+        if owners == () and incident.self_harm:
+            # Only a chat no course owns, never a lookup that failed.
             courses = await self._senders_courses_or_empty(incident)
         courses = unique(courses + await self._managing_or_empty(incident))
         # Read with the courses and carried with them, so a retry does not
@@ -139,12 +141,12 @@ class IncidentRecorder:
             incident, course_ids=courses, as_of=position, room_name=room_name
         )
 
-    async def _courses_or_empty(
+    async def _courses_or_none(
         self, incident: Incident, position: int
-    ) -> Tuple[str, ...]:
-        """The incident's courses, or none when the lookup fails - the row is
-        written either way, because an incident with no course is still an
-        incident."""
+    ) -> Optional[Tuple[str, ...]]:
+        """The incident's courses, or None when the lookup fails - the row is
+        written either way, with no courses, because an incident with no
+        course is still an incident."""
         try:
             return await self.courses.for_room(incident.room_id, position)
         except Exception as exc:
@@ -165,7 +167,7 @@ class IncidentRecorder:
                 "Safety page",
                 exc,
             )
-            return ()
+            return None
 
     async def _senders_courses_or_empty(self, incident: Incident) -> Tuple[str, ...]:
         """Every course the incident's sender is in, for a possible self-harm
