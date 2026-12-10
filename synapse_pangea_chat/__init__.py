@@ -81,6 +81,7 @@ from synapse_pangea_chat.moderation import exempt as moderation_exempt
 from synapse_pangea_chat.moderation import refusal as moderation_refusal
 from synapse_pangea_chat.moderation import severity as moderation_severity
 from synapse_pangea_chat.moderation.log_safety import report_failure
+from synapse_pangea_chat.moderation.support_alert import SelfHarmSupportAlert
 from synapse_pangea_chat.notice_delivery import (
     MISSED_MESSAGE_UNSUBSCRIBE_PATH,
     DeliverNotice,
@@ -849,6 +850,17 @@ class PangeaChat:
             self.chat_moderation.route_to_managing_courses(
                 self.student_invitations.controls.protected_courses
             )
+            # A possible self-harm message in a DM reaches Pangea's team.
+            self.chat_moderation.alert_team_on_dm_self_harm(
+                SelfHarmSupportAlert(
+                    api,
+                    self.ensure_direct_message_resource.ensure_room,
+                    sender=config.self_harm_alert_sender_user_id
+                    or f"@bot:{api.server_name}",
+                    team=config.self_harm_alert_user_id
+                    or f"@support:{api.server_name}",
+                ).notify
+            )
 
         # --- Limit User Directory ---
         if config.limit_user_directory_public_attribute_search_path is not None:
@@ -958,6 +970,15 @@ class PangeaChat:
             raise ValueError(
                 "central_course_admin_user_ids must be a list of full Matrix user IDs"
             )
+
+        self_harm_alert = {}
+        for key in ("self_harm_alert_user_id", "self_harm_alert_sender_user_id"):
+            value = config.get(key)
+            if value is not None and not (
+                isinstance(value, str) and value.startswith("@") and ":" in value
+            ):
+                raise ValueError(f"{key} must be a full Matrix user ID")
+            self_harm_alert[key] = value
 
         public_courses_cms_cache_ttl_seconds = config.get(
             "public_courses_cms_cache_ttl_seconds", 5
@@ -1793,6 +1814,10 @@ class PangeaChat:
             public_courses_cms_cache_ttl_seconds=public_courses_cms_cache_ttl_seconds,
             public_courses_backfill_l2=public_courses_backfill_l2,
             central_course_admin_user_ids=central_course_admin_user_ids,
+            self_harm_alert_user_id=self_harm_alert["self_harm_alert_user_id"],
+            self_harm_alert_sender_user_id=self_harm_alert[
+                "self_harm_alert_sender_user_id"
+            ],
             room_preview_state_event_types=all_event_types,
             room_preview_burst_duration_seconds=room_preview_burst_duration_seconds,
             room_preview_requests_per_burst=room_preview_requests_per_burst,

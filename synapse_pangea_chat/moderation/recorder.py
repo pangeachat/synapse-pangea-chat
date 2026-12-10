@@ -36,8 +36,9 @@ logged at ERROR and the row keeps the chat's courses.
 
 **A possible self-harm message in a chat no course owns reaches every course
 the sender is in** (synapse#444), for any student, as the sender's courses
-stand when the row is resolved. Pangea's team is not told here: no channel to
-the team exists yet. In a chat a course owns it stays with that course.
+stand when the row is resolved, and Pangea's team is told too, through
+`dm_self_harm` (`support_alert`). In a chat a course owns it stays with that
+course.
 """
 
 from typing import Any, Awaitable, Callable, Optional, Tuple
@@ -100,6 +101,9 @@ class IncidentRecorder:
         self._attempts = attempts
         self._first_delay = first_delay_seconds
         self.managing_courses: Optional[ManagingCourses] = None
+        #: Told of each possible self-harm message in a chat no course owns
+        #: (`support_alert.SelfHarmSupportAlert.notify`); returns at once.
+        self.dm_self_harm: Optional[Callable[[Incident], None]] = None
 
     def position_now(self) -> Optional[int]:
         """The position to anchor an incident happening now, or None when it
@@ -129,6 +133,9 @@ class IncidentRecorder:
         if owners == () and incident.self_harm:
             # Only a chat no course owns, never a lookup that failed.
             courses = await self._senders_courses_or_empty(incident)
+            if self.dm_self_harm is not None and incident.source == SOURCE_MODERATION:
+                # Pangea's team too (`support_alert`); after the verdict.
+                self.dm_self_harm(incident)
         courses = unique(courses + await self._managing_or_empty(incident))
         # Read with the courses and carried with them, so a retry does not
         # read it again. Best effort: None when it cannot be read.

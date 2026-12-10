@@ -48,6 +48,14 @@ class PangeaChatConfig:
     # trusts. Empty means `@support:<server name>`.
     central_course_admin_user_ids: List[str] = attr.Factory(list)
 
+    # --- self-harm alert to Pangea's team (synapse#444) ---
+    # A possible self-harm message in a chat no course owns is posted by the
+    # sender into its direct message with the team account
+    # (moderation/support_alert.py). None means `@support:<server name>` and
+    # `@bot:<server name>`.
+    self_harm_alert_user_id: Optional[str] = None
+    self_harm_alert_sender_user_id: Optional[str] = None
+
     # --- room_preview config ---
     room_preview_state_event_types: List[str] = attr.Factory(list)
     room_preview_burst_duration_seconds: int = 60

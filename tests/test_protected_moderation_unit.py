@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import unittest
-from typing import Any, Dict, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from synapse_pangea_chat.moderation.incidents import (
     ACTION_BLOCKED,
@@ -149,7 +149,23 @@ class ManagedFlagsRouteTest(unittest.IsolatedAsyncioTestCase):
         # A chat whose courses cannot be read is not a chat no course owns.
         self.assertEqual(await self.courses(BROKEN, sender=OTHER, self_harm=True), ())
 
-    async def test_with_protected_courses_off_nothing_changes(self) -> None:
+    async def test_self_harm_in_a_dm_alerts_support_and_nothing_else_does(
+        self,
+    ) -> None:
+        # synapse#444: Pangea's team hears of a DM disclosure, the only case
+        # no course's own admins see on their own.
+        alerted: List[str] = []
+        recorder = self.recorder()
+        recorder.dm_self_harm = lambda incident: alerted.append(incident.room_id)
+        for room, self_harm in (
+            (DM, True),
+            (DM, False),
+            (PROTECTED_CHAT, True),
+            (BROKEN, True),
+        ):
+            await recorder.resolve(_incident(room, OTHER, ACTION_REDACTED, self_harm))
+        self.assertEqual(alerted, [DM])
+
         self.assertEqual(await self.courses(DM, managing=None), ())
         self.assertEqual(await self.courses(PLAIN_CHAT, managing=None), (PLAIN,))
 

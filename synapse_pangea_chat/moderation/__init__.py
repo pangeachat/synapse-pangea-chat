@@ -749,6 +749,11 @@ class ChatModeration:
         sender (`recorder`); called only while Protected courses are on."""
         self._recorder.managing_courses = managing
 
+    def alert_team_on_dm_self_harm(self, notify: Callable[[Incident], None]) -> None:
+        """Tell Pangea's team of each possible self-harm message in a chat no
+        course owns (`support_alert`)."""
+        self._recorder.dm_self_harm = notify
+
     def _start_tier2(self) -> None:
         """Build the Tier-2 machinery, on the one instance that should run it.
 

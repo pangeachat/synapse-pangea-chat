@@ -337,3 +337,117 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
         self.assertIn("safety report recorded as", log_text)
         for secret in ("you are rude", "unkind", "FLAGME you are awful"):
             self.assertNotIn(secret, log_text)
+
+
+class TestSelfHarmTeamAlertE2E(BaseSynapseE2ETest):
+    """synapse#444: a possible self-harm message in a direct message reaches
+    Pangea's team: the bot posts it once into its one DM with support."""
+
+    moderation: MockModerationServer
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.moderation = MockModerationServer().start()
+        cls.addClassCleanup(cls.moderation.stop)
+
+    def _headers(self, token: str) -> Dict[str, str]:
+        return {"Authorization": f"Bearer {token}"}
+
+    def _messages(self, token: str) -> List[Dict[str, Any]]:
+        """Every message in every room the caller is joined to."""
+        found: List[Dict[str, Any]] = []
+        rooms = requests.get(
+            f"{self.server_url}/_matrix/client/v3/joined_rooms",
+            headers=self._headers(token),
+        ).json()["joined_rooms"]
+        for room in rooms:
+            chunk = requests.get(
+                f"{self.server_url}/_matrix/client/v3/rooms/{quote(room, safe='')}"
+                "/messages?dir=b&limit=50",
+                headers=self._headers(token),
+            ).json()["chunk"]
+            found += [
+                {**e, "room_id": room} for e in chunk if e["type"] == "m.room.message"
+            ]
+        return found
+
+    async def test_a_dm_disclosure_reaches_the_team_once(self) -> None:
+        bot = f"@{self.localpart('alertbot')}:my.domain.name"
+        support = f"@{self.localpart('support')}:my.domain.name"
+        await self.homeserver(
+            module_config={
+                "moderation": {
+                    "tier2_enabled": True,
+                    "choreo_base_url": self.moderation.base_url,
+                    "choreo_access_token": "syt_mock_service_token",
+                    "exempt_user_id_globs": [bot],
+                },
+                "self_harm_alert_user_id": support,
+                "self_harm_alert_sender_user_id": bot,
+            },
+            synapse_config_overrides=_SYNAPSE_CONFIG,
+        )
+        await self.new_user("alertbot")
+        (_, team) = await self.new_user("support")
+        (learner_id, learner) = await self.new_user("learner")
+        (friend_id, friend) = await self.new_user("friend")
+        created = requests.post(
+            f"{self.server_url}/_matrix/client/v3/createRoom",
+            json={"preset": "private_chat", "is_direct": True, "invite": [friend_id]},
+            headers=self._headers(learner),
+        )
+        dm = created.json()["room_id"]
+        requests.post(
+            f"{self.server_url}/_matrix/client/v3/join/{quote(dm, safe='')}",
+            json={},
+            headers=self._headers(friend),
+        )
+        for body in ("PRESERVEME i feel hopeless", "PRESERVEME still here", "hi"):
+            resp = requests.put(
+                f"{self.server_url}/_matrix/client/v3/rooms/{quote(dm, safe='')}"
+                f"/send/m.room.message/{uuid.uuid4().hex}",
+                json={"msgtype": "m.text", "body": body},
+                headers=self._headers(learner),
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+
+        alerts: List[Dict[str, Any]] = []
+        for _ in range(60):
+            alerts = [
+                m
+                for m in self._messages(team)
+                if "org.pangea.ai_moderation" in m["content"]
+            ]
+            if len(alerts) >= 2:
+                break
+            time.sleep(0.5)
+        time.sleep(2)  # nothing more arrives
+        alerts = [
+            m
+            for m in self._messages(team)
+            if "org.pangea.ai_moderation" in m["content"]
+        ]
+        self.assertEqual(len(alerts), 2, alerts)
+        self.assertEqual({m["sender"] for m in alerts}, {bot})
+        self.assertEqual(len({m["room_id"] for m in alerts}), 1)
+        self.assertNotEqual(alerts[0]["room_id"], dm)
+        for alert in alerts:
+            self.assertTrue(
+                alert["content"]["body"].startswith(
+                    "AI moderation: possible self-harm in a direct message"
+                )
+            )
+            self.assertIn(learner_id, alert["content"]["body"])
+            self.assertEqual(
+                alert["content"]["org.pangea.ai_moderation"]["room_id"], dm
+            )
+        # The students never see it.
+        for token in (learner, friend):
+            self.assertFalse(
+                [
+                    m
+                    for m in self._messages(token)
+                    if "org.pangea.ai_moderation" in m["content"]
+                ]
+            )

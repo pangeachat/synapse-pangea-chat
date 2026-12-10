@@ -164,6 +164,14 @@ class EnsureDirectMessage(Resource):
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
 
+    async def ensure_room(self, first: str, second: str) -> str:
+        """The direct message between two local users, found, repaired or
+        made as the endpoint does, with ``first`` acting; its room id."""
+        result = await self._ensure_direct_message_room(
+            create_requester(UserID.from_string(first)), [first, second]
+        )
+        return str(result["room_id"])
+
     async def _ensure_direct_message_room(
         self,
         requester: Requester,
