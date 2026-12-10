@@ -72,6 +72,7 @@ from synapse_pangea_chat.student_invitations.protected import (
     management,
 )
 from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.store import DECLINED
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.student_invitations.controls"
@@ -866,8 +867,8 @@ class Controls:
         their courses, is theirs and is left alone. A chat with no joined
         admin to remove them (one every admin has left) they leave as
         themselves (SYNAPSE-DV); the space itself needs an admin.
-        Returns the rooms they were removed from; raises on a failure, so a
-        retried decline finishes it."""
+        Stops once they are no longer declined. Returns the rooms they were
+        removed from; raises on a failure, so a retried decline finishes it."""
         rooms = sorted(await self._main.get_rooms_for_user(user_id))
         removed = 0
         for room_id in sorted(rooms, key=lambda room: room == course_id):
@@ -875,6 +876,11 @@ class Controls:
                 continue
             if await self._analytics_owner(room_id) == user_id:
                 continue
+            # Read before each removal: managed again meanwhile (the team, a
+            # move) stops it.
+            record = await self._store.managed_record(user_id, course_id)
+            if record is None or record["status"] != DECLINED:
+                break
             remover = await get_inviter_user(self._api, room_id)
             if remover is None and room_id == course_id:
                 raise RuntimeError(f"no admin can remove a member from {room_id}")
