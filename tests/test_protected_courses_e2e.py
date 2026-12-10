@@ -339,6 +339,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             lambda: self.ledger(room, t_token),
             [
                 (None, "control_changed", None),  # made Protected
+                (None, "control_changed", None),  # so media off
                 (early, "management_asked", "unknown"),
                 (coder, "management_started", "code"),
                 (asker, "management_started", "request"),
@@ -425,13 +426,17 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         )
 
     def send(
-        self, room: str, token: str, kind: str = "m.room.message"
+        self,
+        room: str,
+        token: str,
+        kind: str = "m.room.message",
+        body: Optional[Dict[str, Any]] = None,
     ) -> requests.Response:
         return self.call(
             "PUT",
             f"/_matrix/client/v3/rooms/{quote(room)}/send/{kind}/t{time.monotonic_ns()}",
             token,
-            body={"msgtype": "m.text", "body": "hi"},
+            body=body if body is not None else {"msgtype": "m.text", "body": "hi"},
         )
 
     def becomes(self, read: Callable[[], Any], want: Any, what: str) -> None:
@@ -597,6 +602,16 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "POST", f"/_matrix/client/v3/join/{quote(mate_dm_id)}", s_token, body={}
         )
         self.assertEqual(self.send(mate_dm_id, m_token).status_code, 200)
+        # Made Protected now, so images and videos start off: refused to each
+        # managed student, but never with the course admin, who sends freely.
+        image = {"msgtype": "m.image", "body": "a.png", "url": "mxc://x/y"}
+        self.assertFalse(mine["controls"]["media"])
+        self.refused(self.send(mate_dm_id, s_token, body=image), "media")
+        self.refused(self.send(mate_dm_id, m_token, body=image), "media")
+        self.assertEqual(self.send(admin_dm_id, s_token, body=image).status_code, 200)
+        self.assertEqual(self.send(admin_dm_id, t_token, body=image).status_code, 200)
+        self.set_controls(course, t_token, media=True)
+        self.assertEqual(self.send(mate_dm_id, s_token, body=image).status_code, 200)
         # A MatrixRTC ring is a call, refused both ways while calls are off;
         # a message beside it is not.
         ring = "org.matrix.msc4075.rtc.notification"

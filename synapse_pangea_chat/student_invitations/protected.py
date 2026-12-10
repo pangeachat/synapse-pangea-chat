@@ -40,6 +40,11 @@ COURSE_MANAGEMENT = "pangea.course_management"
 CONTROLS = ("other_courses", "dms", "calls")
 # Outside the course: off until turned on. Inside it: on until turned off.
 DEFAULTS = {"outside": False, "in_course": True}
+# Whether a managed student may send images and videos, anywhere: one
+# course-wide switch beside ``protected`` (pangeachat/admin-dash#524). A course
+# without the key allows them, so one Protected before the switch keeps them
+# on; making a course Protected writes it off (``protected_api._set``).
+MEDIA = "media"
 KNOCK = "knock"
 # A Protected course always shares its students' analytics with its admins:
 # joining it is the agreement, as with the course toggle, and a managed student
@@ -57,7 +62,10 @@ def management(content: Any) -> Dict[str, Any]:
     """The event's content as the module reads it: each control a boolean,
     its default where missing or malformed."""
     content = content if isinstance(content, Mapping) else {}
-    view: Dict[str, Any] = {"protected": content.get("protected") is True}
+    view: Dict[str, Any] = {
+        "protected": content.get("protected") is True,
+        MEDIA: content.get(MEDIA) is not False,
+    }
     for group, default in DEFAULTS.items():
         given = content.get(group)
         given = given if isinstance(given, Mapping) else {}

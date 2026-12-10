@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 from unittest.mock import patch
 
 from synapse.api.errors import Codes
@@ -175,11 +175,14 @@ class OutsideAndEffectiveTest(unittest.TestCase):
             {
                 "outside": {OTHER_COURSES: False, DMS: True, CALLS: False},
                 "in_course": {OTHER_COURSES: True, DMS: True, CALLS: False},
+                "media": True,
             },
         )
 
     def test_nothing_is_restricted_without_a_managing_course(self) -> None:
-        self.assertTrue(all(all(g.values()) for g in effective([]).values()))
+        controls = effective([])
+        self.assertIs(controls.pop("media"), True)
+        self.assertTrue(all(all(g.values()) for g in controls.values()))
 
 
 if __name__ == "__main__":
@@ -651,3 +654,120 @@ class AnalyticsRoomTest(unittest.IsolatedAsyncioTestCase):
                 "NOT_SPAM",
                 event_type,
             )
+
+
+# --- sending images and videos (pangeachat/admin-dash#524) ---
+
+
+class MediaTest(unittest.IsolatedAsyncioTestCase):
+    """Student S is managed by Protected A; the media control is the
+    strictest across their managing courses, for the sender alone."""
+
+    async def asyncSetUp(self) -> None:
+        self.api = _RoomsApi()
+        self.store = _Store()
+        self.store.ROWS = {S: [A]}
+        self.owners = _Owners()
+        self.owners.owners = {ROOM: (A,)}
+        self.reachable = "@bot:hs"
+        with patch(CHAT_COURSES) as courses:
+            courses.from_homeserver.return_value = self.owners
+            self.controls = Controls(
+                self.api, self.store, _RoomsAdmins(), (self.reachable,)
+            )
+        self.api.creators[ROOM] = (TA, None)
+        self.api.main.joined = [S, TA, TO, X]
+
+    def media_off(self) -> None:
+        self.api._contents[A] = {"protected": True, "media": False}
+
+    async def send(
+        self, sender: str, room: str, content: Dict[str, Any], kind: str
+    ) -> Any:
+        return await self.controls.check_event_for_spam(
+            _send(sender, room, kind, content=content)
+        )
+
+    MEDIA: List[Tuple[str, Dict[str, Any]]] = [
+        ("m.room.message", {"msgtype": "m.image", "body": "a.png"}),
+        ("m.room.message", {"msgtype": "m.video", "body": "a.mp4"}),
+        (
+            "m.room.message",
+            {"msgtype": "m.file", "info": {"mimetype": "image/png"}},
+        ),
+        (
+            "m.room.message",
+            {"msgtype": "m.file", "info": {"mimetype": "video/mp4"}},
+        ),
+        (
+            "m.room.message",
+            {"msgtype": "m.text", "m.new_content": {"msgtype": "m.image"}},
+        ),
+        ("m.sticker", {"body": "sticker", "url": "mxc://hs/x"}),
+    ]
+    NOT_MEDIA: List[Tuple[str, Dict[str, Any]]] = [
+        ("m.room.message", {"msgtype": "m.text", "body": "hi"}),
+        ("m.room.message", {"msgtype": "m.audio", "body": "a.ogg"}),
+        (
+            "m.room.message",
+            {"msgtype": "m.file", "info": {"mimetype": "application/pdf"}},
+        ),
+        ("m.room.message", {"msgtype": "m.file"}),
+    ]
+
+    async def test_an_existing_course_without_the_key_allows_media(self) -> None:
+        for kind, content in self.MEDIA:
+            self.assertEqual(
+                await self.send(S, ROOM, content, kind), "NOT_SPAM", content
+            )
+
+    async def test_media_off_refuses_a_managed_student_in_a_course_room(self) -> None:
+        self.media_off()
+        for kind, content in self.MEDIA:
+            self.assertEqual(
+                await self.send(S, ROOM, content, kind), _refusal("media"), content
+            )
+        for kind, content in self.NOT_MEDIA:
+            self.assertEqual(
+                await self.send(S, ROOM, content, kind), "NOT_SPAM", content
+            )
+
+    async def test_media_off_never_restricts_anyone_else(self) -> None:
+        # The course admin and an unmanaged member send images freely.
+        self.media_off()
+        image = {"msgtype": "m.image"}
+        self.assertEqual(await self.send(TA, ROOM, image, "m.room.message"), "NOT_SPAM")
+        self.assertEqual(await self.send(X, ROOM, image, "m.room.message"), "NOT_SPAM")
+
+    async def test_a_direct_message_with_the_bot_or_an_admin_is_exempt(self) -> None:
+        self.api._contents[A] = {
+            "protected": True,
+            "media": False,
+            "outside": {"dms": True},
+        }
+        image = {"msgtype": "m.image"}
+        for other in (self.reachable, TA, X):
+            dm = f"!dm-{other}:hs"
+            self.api.creators[dm] = (S, None)
+            self.api.members[dm] = [S, other]
+            self.api.main.joined = [S, other]
+            expected = "NOT_SPAM" if other != X else _refusal("media")
+            self.assertEqual(
+                await self.send(S, dm, image, "m.room.message"), expected, other
+            )
+
+    async def test_the_strictest_managing_course_wins(self) -> None:
+        # OTHER allows media but A does not: refused.
+        self.store.ROWS = {S: [A, OTHER]}
+        self.api._contents[OTHER] = {"protected": True}
+        self.owners.owners[ROOM] = (A,)
+        self.media_off()
+        image = {"msgtype": "m.image"}
+        self.assertEqual(
+            await self.send(S, ROOM, image, "m.room.message"), _refusal("media")
+        )
+        managing = (await self.controls.managing([S]))[S]
+        self.assertEqual(effective(managing)["media"], False)
+        self.assertEqual(
+            effective([c for c in managing if c.room_id == OTHER])["media"], True
+        )

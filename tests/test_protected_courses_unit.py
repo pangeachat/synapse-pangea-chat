@@ -125,12 +125,19 @@ class TestManagementContent(unittest.TestCase):
             management({"protected": "yes", "outside": {"dms": 1, "calls": True}}),
             {
                 "protected": False,
+                "media": True,
                 "outside": {"other_courses": False, "dms": False, "calls": True},
                 "in_course": {"other_courses": True, "dms": True, "calls": True},
             },
         )
         self.assertTrue(management(PROTECTED)["protected"])
         self.assertFalse(management(None)["protected"])
+
+    def test_media_is_on_unless_the_event_turns_it_off(self):
+        # A course Protected before the media control has no key: on.
+        self.assertIs(management(PROTECTED)["media"], True)
+        self.assertIs(management({"protected": True, "media": "no"})["media"], True)
+        self.assertIs(management({"protected": True, "media": False})["media"], False)
 
 
 class TestRules(_Base):
@@ -769,6 +776,7 @@ class TestCourseManagementRoute(_Base):
             await self.ledger(),
             [
                 (None, TEACHER, "control_changed", None, "protected=on"),
+                (None, TEACHER, "control_changed", None, "media=off"),
                 (None, TEACHER, "control_changed", None, "outside.dms=on"),
                 (STUDENT, TEACHER, "management_asked", "unknown", None),
             ],
@@ -789,6 +797,44 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual((status, body["errcode"]), (409, "ORG.PANGEA.PROTECTED_STAYS"))
         status, _ = await h.set(TEACHER, {"room_id": ROOM, "outside": {"dms": "on"}})
         self.assertEqual(status, 400)
+
+    async def test_a_course_made_protected_starts_with_media_off(self):
+        h = self.handlers(True)
+        status, body = await h.set(TEACHER, {"room_id": ROOM, "protected": True})
+        self.assertEqual(status, 200, body)
+        self.assertIs(body["management"]["media"], False)
+        self.assertIs(self.fake.sent[-1][0]["content"]["media"], False)
+        self.assertEqual(
+            [r[4] for r in await self.ledger() if r[2] == "control_changed"],
+            ["protected=on", "media=off"],
+        )
+        # Teachers turn it on and off anytime; a malformed value is refused.
+        status, body = await h.set(TEACHER, {"room_id": ROOM, "media": True})
+        self.assertEqual((status, body["management"]["media"]), (200, True))
+        self.assertEqual((await self.ledger())[-1][4], "media=on")
+        status, _ = await h.set(TEACHER, {"room_id": ROOM, "media": "on"})
+        self.assertEqual(status, 400)
+
+    async def test_media_asked_for_with_protection_is_kept(self):
+        status, body = await self.handlers(True).set(
+            TEACHER, {"room_id": ROOM, "protected": True, "media": True}
+        )
+        self.assertEqual((status, body["management"]["media"]), (200, True))
+
+    async def test_an_already_protected_course_keeps_media_on(self):
+        # Protected before the control existed: no key, so on, and another
+        # control's change leaves it on.
+        self.fake.room_state[(COURSE_MANAGEMENT, "")] = event(
+            COURSE_MANAGEMENT, {"protected": True}
+        )
+        self.fake.room_state[("pangea.course_settings", "")] = event(
+            "pangea.course_settings", {"require_analytics_access": True}
+        )
+        status, body = await self.handlers(True).set(
+            TEACHER, {"room_id": ROOM, "outside": {"dms": True}}
+        )
+        self.assertEqual((status, body["management"]["media"]), (200, True))
+        self.assertNotIn("media=off", [r[4] for r in await self.ledger()])
 
     async def test_members_are_asked_after_the_flag_so_no_join_is_missed(self):
         self.fake.joins_before_flag = True
