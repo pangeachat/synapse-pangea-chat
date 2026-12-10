@@ -37,9 +37,16 @@ logger = logging.getLogger(
 )
 
 COURSE_MANAGEMENT = "pangea.course_management"
-CONTROLS = ("other_courses", "dms", "calls")
+MEDIA = "media"
+CONTROLS = ("other_courses", "dms", "calls", MEDIA)
 # Outside the course: off until turned on. Inside it: on until turned off.
 DEFAULTS = {"outside": False, "in_course": True}
+# Images and videos (pangeachat/admin-dash#524) are on in both groups when the
+# key is missing, so a course Protected before the switches keeps them on.
+ON_WHEN_MISSING = frozenset({MEDIA})
+# What a course made Protected from now on starts with, where the request
+# does not say (``protected_api._wanted``).
+PROTECTED_START = {("outside", MEDIA): False, ("in_course", MEDIA): True}
 KNOCK = "knock"
 # A Protected course always shares its students' analytics with its admins:
 # joining it is the agreement, as with the course toggle, and a managed student
@@ -62,7 +69,11 @@ def management(content: Any) -> Dict[str, Any]:
         given = content.get(group)
         given = given if isinstance(given, Mapping) else {}
         view[group] = {
-            name: given[name] if isinstance(given.get(name), bool) else default
+            name: (
+                given[name]
+                if isinstance(given.get(name), bool)
+                else name in ON_WHEN_MISSING or default
+            )
             for name in CONTROLS
         }
     return view
