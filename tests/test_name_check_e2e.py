@@ -115,3 +115,45 @@ class TestNameCheckE2E(BaseSynapseE2ETest):
         self.assertEqual(response.status_code, 200, response.text)
         stored = requests.get(member_url, headers=headers).json()
         self.assertEqual(stored.get("displayname"), "Ana")
+
+    async def test_sign_up_endpoint_refuses_a_username_before_any_email(
+        self,
+    ) -> None:
+        await self._checked_homeserver()
+
+        response = requests.post(
+            f"{self.server_url}/_synapse/client/pangea/v1/register/email/requestToken",
+            json={
+                "username": self.localpart(f"{FLAG_MARKER.lower()}_bob"),
+                "client_secret": "s3cr3t",
+                "email": "user@example.com",
+                "send_attempt": 1,
+            },
+        )
+
+        self.assertEqual(response.status_code, 403, response.text)
+        body = response.json()
+        self.assertEqual(body["errcode"], "M_FORBIDDEN")
+        self.assertEqual(body[REASON_FIELD], NAME_REFUSED_RULE)
+        self.assertIn("username", body["error"])
+
+    async def test_other_sign_up_routes_refuse_the_username(self) -> None:
+        await self._checked_homeserver()
+        # Shared-secret registration, through Synapse's own register_user.
+        with self.assertRaisesRegex(AssertionError, "failed"):
+            await self.new_user(f"{FLAG_MARKER.lower()}_carl")
+
+    async def test_refused_first_name_becomes_the_username(self) -> None:
+        await self._checked_homeserver()
+        admin_id, admin_token = await self.new_user("admin", admin=True)
+        localpart = self.localpart("dana")
+        user_id = f"@{localpart}:{admin_id.split(':', 1)[1]}"
+
+        response = requests.put(
+            f"{self.server_url}/_synapse/admin/v2/users/{quote(user_id)}",
+            json={"password": "pw", "displayname": f"{FLAG_MARKER} Dana"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(self._name(user_id), localpart)

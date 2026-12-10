@@ -75,7 +75,8 @@ class _MockModerationHandler(BaseHTTPRequestHandler):
         if server.delay_seconds:
             time.sleep(server.delay_seconds)
         preserve = PRESERVE_MARKER in text
-        flagged = preserve or FLAG_MARKER in text
+        # Case-blind, so a username (always lower case) can carry it.
+        flagged = preserve or FLAG_MARKER in text.upper()
         if preserve:
             categories = ["self-harm/intent"]
         elif flagged:

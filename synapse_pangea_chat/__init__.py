@@ -91,6 +91,7 @@ from synapse_pangea_chat.name_checks.hook import (
 from synapse_pangea_chat.name_checks.rule import (
     validate_score_limits as validate_name_score_limits,
 )
+from synapse_pangea_chat.name_checks.signup import SignupNameChecks
 from synapse_pangea_chat.notice_delivery import (
     MISSED_MESSAGE_UNSUBSCRIBE_PATH,
     DeliverNotice,
@@ -390,7 +391,9 @@ class PangeaChat:
         configure_delayed_push(config)
 
         # --- Name checks ---
-        configure_name_checks(config, api)
+        self.name_checker = configure_name_checks(config, api)
+        if self.name_checker is not None:
+            SignupNameChecks(api, self.name_checker).register()
 
         # --- Public Courses ---
         self.public_courses = PublicCourses(api, config)
@@ -716,7 +719,9 @@ class PangeaChat:
         )
 
         # --- Register Email ---
-        self.register_email_resource = RegisterEmailRequestToken(api, config)
+        self.register_email_resource = RegisterEmailRequestToken(
+            api, config, name_checker=self.name_checker
+        )
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/register/email/requestToken",
             resource=self.register_email_resource,

@@ -73,6 +73,10 @@ NAME_REFUSED_MESSAGE = (
     "Please choose another name. If you think this is a mistake, tell your "
     "teacher."
 )
+USERNAME_REFUSED_MESSAGE = (
+    "An automatic filter does not allow this username. Please choose another "
+    "username. If you think this is a mistake, tell your teacher."
+)
 
 #: How long a name save waits for moderation before it saves on the word
 #: lists alone. Shorter than chat's background timeout: a person is waiting.
@@ -125,10 +129,10 @@ class NameRefusedError(SynapseError):
     with the sentence and the same machine-readable fields chat's refusal
     carries, so a client can show it in the person's own language."""
 
-    def __init__(self) -> None:
+    def __init__(self, message: str = NAME_REFUSED_MESSAGE) -> None:
         super().__init__(
             403,
-            NAME_REFUSED_MESSAGE,
+            message,
             Codes.FORBIDDEN,
             additional_fields={REASON_FIELD: NAME_REFUSED_RULE, AUTOMATED_FIELD: True},
         )
@@ -163,9 +167,9 @@ class NameChecker:
             return NameVerdict.ALLOWED_UNVERIFIED
         return score_verdict(result, self._score_limits)
 
-    async def require_allowed(self, name: str) -> None:
-        """Raise `NameRefusedError` for a refused name. Logs the verdict code
-        only, never the name or the account."""
+    async def reported_verdict(self, name: str, *, kind: str) -> NameVerdict:
+        """`verdict`, with the outage path reported and a refusal logged by
+        its code. Never logs or reports the name or the account."""
         verdict = await self.verdict(name)
         if verdict is NameVerdict.ALLOWED_UNVERIFIED:
             report_failure(
@@ -175,7 +179,12 @@ class NameChecker:
                 level="warning",
             )
         if verdict.refused:
-            logger.info("name check refused a display name: %s", verdict.value)
+            logger.info("name check refused a %s: %s", kind, verdict.value)
+        return verdict
+
+    async def require_allowed(self, name: str) -> None:
+        """Raise `NameRefusedError` for a refused display name."""
+        if (await self.reported_verdict(name, kind="display name")).refused:
             raise NameRefusedError()
 
 
@@ -214,10 +223,13 @@ def choreo_moderate(
     return moderate
 
 
-def configure_name_checks(config: NameChecksConfigProtocol, api: Any) -> None:
-    """Install the wrapper when enabled."""
+def configure_name_checks(
+    config: NameChecksConfigProtocol, api: Any
+) -> Optional[NameChecker]:
+    """Install the wrapper when enabled, and return the checker the sign-up
+    checks share; None when name checks are off."""
     if not config.name_checks_enabled:
-        return
+        return None
     require_audited_synapse_version(
         "name_checks",
         required_version=config.name_checks_require_synapse_version,
@@ -254,6 +266,7 @@ def configure_name_checks(config: NameChecksConfigProtocol, api: Any) -> None:
         phone_regions=config.moderation_tier1_phone_regions,
     )
     install_name_check_patch(checker)
+    return checker
 
 
 def install_name_check_patch(checker: NameChecker) -> None:
