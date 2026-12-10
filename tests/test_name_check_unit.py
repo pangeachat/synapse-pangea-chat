@@ -441,7 +441,7 @@ class TestNameCheckConfig(unittest.TestCase):
             configure_name_checks(config, api=None)
 
     @staticmethod
-    def _api(*, allow_per_room_profiles: bool = False) -> Any:
+    def _api(*, allow_per_room_profiles: bool = False, oidc_providers: Any = ()) -> Any:
         return SimpleNamespace(
             http_client=SimpleNamespace(agent=object()),
             _hs=SimpleNamespace(
@@ -449,10 +449,41 @@ class TestNameCheckConfig(unittest.TestCase):
                 config=SimpleNamespace(
                     server=SimpleNamespace(
                         allow_per_room_profiles=allow_per_room_profiles
-                    )
+                    ),
+                    oidc=SimpleNamespace(oidc_providers=tuple(oidc_providers)),
+                    saml2=SimpleNamespace(saml2_enabled=False),
+                    cas=SimpleNamespace(cas_enabled=False),
                 ),
             ),
         )
+
+    @staticmethod
+    def _provider(idp_id: str, *, template: bool, confirm: bool) -> Any:
+        return SimpleNamespace(
+            idp_id=idp_id,
+            # The two fields of Synapse's JinjaOidcMappingConfig the guard reads.
+            user_mapping_provider_config=SimpleNamespace(
+                localpart_template="{{ user.given_name }}" if template else None,
+                confirm_localpart=confirm,
+            ),
+        )
+
+    def test_refuses_a_provider_that_skips_the_username_page(self) -> None:
+        config = PangeaChat.parse_config(_base_config(enabled=True))
+        providers = [
+            self._provider("oidc-google", template=True, confirm=False),
+            self._provider("oidc-apple", template=True, confirm=True),
+            self._provider("oidc-picker", template=False, confirm=False),
+        ]
+        with self.assertRaisesRegex(ValueError, r"Providers: oidc-google$"):
+            configure_name_checks(config, self._api(oidc_providers=providers))
+        self.assertFalse(hasattr(ProfileHandler, "_pangea_name_checker"))
+
+    def test_refuses_a_provider_it_cannot_read(self) -> None:
+        config = PangeaChat.parse_config(_base_config(enabled=True))
+        custom = SimpleNamespace(idp_id="oidc-custom", user_mapping_provider_config={})
+        with self.assertRaisesRegex(ValueError, "oidc-custom"):
+            configure_name_checks(config, self._api(oidc_providers=[custom]))
 
     def test_refuses_while_per_room_profiles_are_allowed(self) -> None:
         config = PangeaChat.parse_config(_base_config(enabled=True))
@@ -513,6 +544,24 @@ class TestPinnedSynapse(unittest.TestCase):
         self.assertEqual(
             callers["set_field"],
             {"handlers/profile.py", "replication/http/profile.py"},
+        )
+
+
+class TestPinnedSignInMapping(unittest.TestCase):
+    """The sign-in guard reads two fields of Synapse's default OIDC mapping
+    config and relies on when Synapse shows the username page. Read as
+    source: importing `synapse.handlers.oidc` needs authlib."""
+
+    def test_mapping_fields_and_page_rule(self) -> None:
+        root = pathlib.Path(synapse.__file__).parent
+        oidc = (root / "handlers/oidc.py").read_text(encoding="utf-8")
+        self.assertIn("    localpart_template: Template | None\n", oidc)
+        self.assertIn("    confirm_localpart: bool = False\n", oidc)
+        sso = (root / "handlers/sso.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "and (attributes.localpart is None or attributes.confirm_localpart "
+            "is True)",
+            sso,
         )
 
 

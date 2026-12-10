@@ -33,7 +33,16 @@ fallback here first.
 from __future__ import annotations
 
 import logging
-from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Protocol
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Protocol,
+)
 
 from synapse.api.errors import Codes, SynapseError
 from synapse.handlers.profile import MAX_DISPLAYNAME_LEN, ProfileHandler
@@ -243,6 +252,14 @@ def configure_name_checks(
             "name_checks needs allow_per_room_profiles: false in the "
             "homeserver config; a per-room display name would skip the check"
         )
+    unconfirmed = sign_in_providers_without_username_page(api._hs.config)
+    if unconfirmed:
+        raise ValueError(
+            "name_checks needs every sign-in provider to show the username "
+            "page (confirm_localpart: true); without it a refused username "
+            "is a dead end the person can never get past. Providers: "
+            + ", ".join(unconfirmed)
+        )
     # Config parsing refuses name_checks without these; repeated here so a
     # config built some other way cannot install a checker that calls nowhere.
     if (
@@ -267,6 +284,35 @@ def configure_name_checks(
     )
     install_name_check_patch(checker)
     return checker
+
+
+def sign_in_providers_without_username_page(hs_config: Any) -> List[str]:
+    """The sign-in providers whose new users never see Synapse's username
+    page, so a refused username can only fail and fail again.
+
+    In 1.159 the page is skipped only when the mapping fills in a username
+    and does not ask to confirm it (`SsoHandler._get_url_for_next_new_user_step`).
+    A provider whose mapping cannot be read here (a custom mapping class,
+    SAML, CAS) is listed too: unknown counts as no page.
+    """
+    unconfirmed: List[str] = []
+    for provider in hs_config.oidc.oidc_providers:
+        # Read by attribute: importing `synapse.handlers.oidc` needs authlib,
+        # which a homeserver without OIDC may not have. These two fields are
+        # `JinjaOidcMappingConfig`'s, the default mapping's.
+        mapping = provider.user_mapping_provider_config
+        if not (
+            hasattr(mapping, "localpart_template")
+            and hasattr(mapping, "confirm_localpart")
+        ):
+            unconfirmed.append(provider.idp_id)
+        elif mapping.localpart_template is not None and not mapping.confirm_localpart:
+            unconfirmed.append(provider.idp_id)
+    if hs_config.saml2.saml2_enabled:
+        unconfirmed.append("saml")
+    if hs_config.cas.cas_enabled:
+        unconfirmed.append("cas")
+    return unconfirmed
 
 
 def install_name_check_patch(checker: NameChecker) -> None:
