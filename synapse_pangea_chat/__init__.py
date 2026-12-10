@@ -997,7 +997,7 @@ class PangeaChat:
 
         # --- discussion_room config ---
         # Request limits are in the shared table (student_invitations/rate_limits.py).
-        discussion_room_capacity = config.get("discussion_room_capacity", 12)
+        discussion_room_capacity = config.get("discussion_room_capacity", 4)
         if (
             not isinstance(discussion_room_capacity, int)
             or isinstance(discussion_room_capacity, bool)
