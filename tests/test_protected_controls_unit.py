@@ -209,9 +209,15 @@ class _Api:
         self.server_name = "hs"
         self._hs = SimpleNamespace(
             get_datastores=lambda: SimpleNamespace(main=self.main),
-            get_storage_controllers=lambda: None,
+            get_storage_controllers=lambda: SimpleNamespace(
+                state=SimpleNamespace(get_current_state_event=self.current_state)
+            ),
             get_clock=lambda: SimpleNamespace(time=lambda: 0.0),
         )
+
+    async def current_state(self, room_id: str, kind: str, key: str) -> Any:
+        """Synapse's cached current state: no room here has a create event."""
+        return None
 
     async def get_room_state(self, room_id: str, keys: Any) -> Dict[Any, Any]:
         self.state_reads += 1
@@ -372,3 +378,276 @@ class UnmanagedCostTest(unittest.IsolatedAsyncioTestCase):
         self.store.broken = True
         with self.assertRaises(RuntimeError):
             await self.controls.protected_courses("@s:hs")
+
+
+# --- a managed student's own analytics room (synapse-pangea-chat#438) ---
+
+S, TA, TO, X = "@student:hs", "@admin:hs", "@teacher:hs", "@stranger:hs"
+MINE, THEIRS, ROOM = "!analytics:hs", "!theirs:hs", "!room:hs"
+CONTROLS_MODULE = "synapse_pangea_chat.student_invitations.controls"
+
+
+class _Event:
+    def __init__(self, sender: str, content: Dict[str, Any]) -> None:
+        self.sender = sender
+        self.content = content
+
+
+class _RoomsApi(_Api):
+    """Create events, members and course management over plain maps."""
+
+    def __init__(self) -> None:
+        super().__init__({A: {"protected": True}})
+        self.creators: Dict[str, Any] = {
+            MINE: (S, "p.analytics"),
+            THEIRS: (X, "p.analytics"),
+            ROOM: (S, None),
+        }
+        self.members: Dict[str, List[str]] = {}
+        self.rooms: Dict[str, List[str]] = {S: [A, OTHER], TA: [A], TO: [OTHER]}
+        # Spaces with a course plan; any other space is a community.
+        self.courses = {A, B, OTHER}
+        main = self.main
+        main.get_rooms_for_user = self._rooms_for
+        main.get_local_current_membership_for_user_in_room = self._membership
+
+    async def _rooms_for(self, user_id: str) -> List[str]:
+        return self.rooms.get(user_id, [])
+
+    async def _membership(self, user_id: str, room_id: str) -> Any:
+        return ("join" if room_id in self.rooms.get(user_id, []) else None), None
+
+    async def current_state(self, room_id: str, kind: str, key: str) -> Any:
+        creator = self.creators.get(room_id)
+        if kind != "m.room.create" or creator is None:
+            return None
+        return _Event(creator[0], {"type": creator[1]} if creator[1] else {})
+
+    async def get_room_state(self, room_id: str, keys: Any) -> Dict[Any, Any]:
+        kind = keys[0][0]
+        if kind == "pangea.course_plan":
+            plan = {"uuid": "plan"} if room_id in self.courses else {}
+            return {(kind, ""): _State(plan)}
+        if kind == "m.room.member":
+            return {
+                ("m.room.member", u): _Event(u, {"membership": "join"})
+                for u in self.members.get(room_id, [])
+            }
+        return await super().get_room_state(room_id, keys)
+
+
+class _RoomsAdmins:
+    ADMINS = {A: {TA}, OTHER: {TO}}
+
+    async def is_course_admin(self, room_id: str, user_id: str) -> bool:
+        return user_id in self.ADMINS.get(room_id, set())
+
+
+class _Owners:
+    def __init__(self) -> None:
+        self.owners: Dict[str, Any] = {}
+
+    def position_now(self) -> int:
+        return 0
+
+    async def for_room(self, room_id: str, position: int) -> Any:
+        return self.owners.get(room_id, ())
+
+
+def _send(sender: str, room_id: str, kind: str = "pangea.construct", **extra: Any):
+    return SimpleNamespace(
+        sender=sender,
+        room_id=room_id,
+        type=kind,
+        redacts=None,
+        state_key=extra.get("state_key"),
+        content=extra.get("content", {}),
+    )
+
+
+def _refusal(control: str, by: str = "you") -> Any:
+    return (
+        Codes.FORBIDDEN,
+        {"org.pangea.control": control, "org.pangea.control_by": by},
+    )
+
+
+class AnalyticsRoomTest(unittest.IsolatedAsyncioTestCase):
+    """The student is managed by Protected A and was already in OTHER, an
+    ordinary course; the app linked their analytics room into OTHER."""
+
+    async def asyncSetUp(self) -> None:
+        self.api = _RoomsApi()
+        store = _Store()
+        store.ROWS = {S: [A]}
+        self.owners = _Owners()
+        self.owners.owners = {MINE: (OTHER,), THEIRS: (OTHER,), ROOM: (OTHER,)}
+        with patch(CHAT_COURSES) as courses:
+            courses.from_homeserver.return_value = self.owners
+            self.controls = Controls(self.api, store, _RoomsAdmins(), ())
+
+    async def test_the_students_own_uploads_are_allowed(self) -> None:
+        self.api.main.joined = [S, TA, TO]
+        answer = await self.controls.check_event_for_spam(_send(S, MINE))
+        self.assertEqual(answer, "NOT_SPAM")
+
+    async def test_the_managing_admin_is_invited_and_joins(self) -> None:
+        self.api.main.joined = [S]
+        self.api.members[MINE] = [S]
+        c = self.controls
+        self.assertEqual(await c.user_may_invite(S, TA, MINE), "NOT_SPAM")
+        self.api.members[MINE] = [S, TA]
+        self.assertEqual(await c.user_may_join_room(TA, MINE, True), "NOT_SPAM")
+        join = _send(
+            TA,
+            MINE,
+            "m.room.member",
+            state_key=TA,
+            content={"membership": "join"},
+        )
+        self.assertEqual(await c.check_event_for_spam(join), "NOT_SPAM")
+
+    async def test_another_courses_teacher_follows_the_switch(self) -> None:
+        self.api.main.joined = [S]
+        self.assertEqual(await self.controls.user_may_invite(S, TO, MINE), "NOT_SPAM")
+        with patch(f"{CONTROLS_MODULE}.OTHER_COURSE_TEACHERS_SEE_ANALYTICS", False):
+            self.assertEqual(
+                await self.controls.user_may_invite(S, TO, MINE),
+                _refusal("outside.other_courses"),
+            )
+
+    async def test_anyone_else_is_refused(self) -> None:
+        self.api.main.joined = [S, X]
+        self.api.members[MINE] = [S, X]
+        c = self.controls
+        self.assertEqual(await c.user_may_invite(S, X, MINE), _refusal("outside.dms"))
+        self.assertEqual(
+            await c.user_may_join_room(X, MINE, True), _refusal("outside.dms")
+        )
+        self.assertEqual(
+            await c.check_event_for_spam(_send(X, MINE, "m.room.message")),
+            _refusal("outside.dms"),
+        )
+        self.assertEqual(
+            await c.user_may_send_3pid_invite(S, "email", "x", MINE),
+            _refusal("outside.dms"),
+        )
+        self.assertEqual(
+            await c.user_may_create_room(
+                S, {"invite": [X], "creation_content": {"type": "p.analytics"}}
+            ),
+            _refusal("outside.dms"),
+        )
+        # Leaving is never refused.
+        leave = _send(
+            X, MINE, "m.room.member", state_key=X, content={"membership": "leave"}
+        )
+        self.assertEqual(await c.check_event_for_spam(leave), "NOT_SPAM")
+
+    async def test_a_new_unlinked_room_is_not_read_as_a_direct_message(self) -> None:
+        # Student and one teacher: the shape of a direct message, before the
+        # room's link to any course lands.
+        self.owners.owners[MINE] = ()
+        self.api.main.joined = [S, TO]
+        self.api.members[MINE] = [S, TO]
+        c = self.controls
+        self.assertEqual(await c.user_may_invite(S, TO, MINE), "NOT_SPAM")
+        self.assertEqual(await c.user_may_join_room(TO, MINE, True), "NOT_SPAM")
+        self.assertEqual(await c.check_event_for_spam(_send(S, MINE)), "NOT_SPAM")
+        self.assertEqual(
+            await c.user_may_create_room(
+                S, {"invite": [TA], "creation_content": {"type": "p.analytics"}}
+            ),
+            "NOT_SPAM",
+        )
+
+    async def test_other_rooms_keep_the_usual_rules(self) -> None:
+        # Someone else's analytics room and an ordinary room, both linked to
+        # OTHER, are another course's rooms to the student.
+        self.api.main.joined = [S, X, TO]
+        for room in (THEIRS, ROOM):
+            self.assertEqual(
+                await self.controls.check_event_for_spam(_send(S, room)),
+                _refusal("outside.other_courses"),
+                room,
+            )
+            self.assertEqual(
+                await self.controls.user_may_join_room(S, room, True),
+                _refusal("outside.other_courses"),
+                room,
+            )
+
+    async def test_a_member_cannot_let_anyone_else_in(self) -> None:
+        # More than two members: the outsider is no party to a direct message,
+        # and the teacher inviting them is not managed.
+        self.api.main.joined = [S, TA, TO]
+        self.api.members[MINE] = [S, TA, TO]
+        c = self.controls
+        self.assertEqual(await c.user_may_invite(TO, X, MINE), _refusal("outside.dms"))
+        self.assertEqual(
+            await c.user_may_join_room(X, MINE, True), _refusal("outside.dms")
+        )
+        self.assertEqual(await c.user_may_invite(TO, TA, MINE), "NOT_SPAM")
+
+    async def test_no_one_chats_or_calls_there(self) -> None:
+        self.api.main.joined = [S, TO]
+        c = self.controls
+        for sender in (S, TO, TA):
+            self.assertEqual(
+                await c.check_event_for_spam(_send(sender, MINE, "m.room.message")),
+                _refusal("outside.dms"),
+                sender,
+            )
+            self.assertEqual(
+                await c.check_event_for_spam(_send(sender, MINE, "m.rtc.notification")),
+                _refusal("outside.calls"),
+                sender,
+            )
+        state = _send(S, MINE, "m.room.join_rules", state_key="")
+        self.assertEqual(await c.check_event_for_spam(state), "NOT_SPAM")
+
+    async def test_a_large_room_is_still_no_chat_and_no_email_way_in(self) -> None:
+        # More than two members: unmanaged senders are judged by the rule too.
+        self.api.main.joined = [S, TA, TO]
+        c = self.controls
+        for sender in (TA, TO):
+            self.assertEqual(
+                await c.check_event_for_spam(_send(sender, MINE, "m.room.message")),
+                _refusal("outside.dms"),
+                sender,
+            )
+            self.assertEqual(
+                await c.check_event_for_spam(_send(sender, MINE, "m.call.invite")),
+                _refusal("outside.calls"),
+                sender,
+            )
+        self.assertEqual(
+            await c.user_may_send_3pid_invite(TO, "email", "x", MINE),
+            _refusal("outside.dms"),
+        )
+
+    async def test_a_community_admin_is_not_a_teacher(self) -> None:
+        # TO admins a space the student shares that has no course plan.
+        self.api.courses.discard(OTHER)
+        c = self.controls
+        self.assertEqual(await c.user_may_invite(S, TO, MINE), _refusal("outside.dms"))
+        self.assertEqual(
+            await c.user_may_join_room(TO, MINE, True), _refusal("outside.dms")
+        )
+
+    async def test_a_member_let_in_earlier_writes_nothing_in_a_large_room(self) -> None:
+        # An outsider already joined (before management, or through a large
+        # room) is refused every event type, not only chat; a teacher is not.
+        self.api.main.joined = [S, TA, X]
+        c = self.controls
+        for event_type in ("pangea.construct", "m.room.encrypted"):
+            self.assertEqual(
+                await c.check_event_for_spam(_send(X, MINE, event_type)),
+                _refusal("outside.dms"),
+                event_type,
+            )
+            self.assertEqual(
+                await c.check_event_for_spam(_send(TA, MINE, event_type)),
+                "NOT_SPAM",
+                event_type,
+            )

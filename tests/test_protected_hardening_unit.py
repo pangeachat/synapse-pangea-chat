@@ -80,7 +80,10 @@ async def settle() -> None:
 def hs(main: Any) -> Any:
     return SimpleNamespace(
         get_datastores=lambda: SimpleNamespace(main=main),
-        get_storage_controllers=lambda: None,
+        # Synapse's current state: no room here is an analytics room.
+        get_storage_controllers=lambda: SimpleNamespace(
+            state=SimpleNamespace(get_current_state_event=AsyncMock(return_value=None))
+        ),
         get_clock=lambda: SimpleNamespace(time=lambda: 0.0),
     )
 

@@ -25,6 +25,12 @@ from synapse_pangea_chat.analytics_push_suppression import (
 )
 from synapse_pangea_chat.blocked_join_gate import server_initiated_join
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
+from synapse_pangea_chat.protected_refusal import (
+    CONTROL_BY_FIELD,
+    CONTROL_FIELD,
+    control_by,
+    control_of,
+)
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 
 if TYPE_CHECKING:
@@ -321,9 +327,18 @@ class InstructorGrant:
                     mx_analytics_room_id,
                     e,
                 )
-                errors.append(
-                    {"user_id": instructor_id, "error": str(e) or "Force-join failed"}
-                )
+                error = {
+                    "user_id": instructor_id,
+                    "error": str(e) or "Force-join failed",
+                }
+                # A Protected course's controls refused: say which control,
+                # as the module's other endpoints do (protected_refusal), so
+                # a deliberate refusal is not read as a fault.
+                control = control_of(e)
+                if control is not None:
+                    error[CONTROL_FIELD] = control
+                    error[CONTROL_BY_FIELD] = control_by(e)
+                errors.append(error)
         return instructors_joined, errors
 
     async def course_instructor_ids(
