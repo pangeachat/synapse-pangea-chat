@@ -141,6 +141,8 @@ class ReportHandler:
         # was never flagged.
         position = self._courses.position_now()
         courses = await self._courses.for_room(room_id, position)
+        if not courses:
+            courses = await self._peoples_courses(reporter_id, subject_id)
         room_name = await self._room_names.label(room_id, subject_id, position)
         now_ms = self._store.now_ms()
         incident_id = report_incident_id(report_id)
@@ -176,6 +178,19 @@ class ReportHandler:
                 "errcode": "M_UNKNOWN",
             }
         return 200, {"incident_id": incident_id}
+
+    async def _peoples_courses(
+        self, reporter_id: str, subject_id: str
+    ) -> Tuple[str, ...]:
+        """For a report in a chat no course owns (synapse#445): the courses
+        the reporter and the sender share; with none, the reporter's own; a
+        reporter in no course is recorded only. Read now; raises as the
+        chat's lookup does."""
+        mine = await self._courses.for_user(reporter_id)
+        if not mine:
+            return ()
+        theirs = set(await self._courses.for_user(subject_id))
+        return tuple(c for c in mine if c in theirs) or mine
 
     async def _displayed_text(self, event: Any) -> Optional[str]:
         """The text the reporter sees: the latest edit's `m.new_content` when

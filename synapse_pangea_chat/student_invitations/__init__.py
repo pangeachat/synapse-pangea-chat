@@ -310,6 +310,7 @@ def register_student_invitations(
             started,
             share=share.later,
             levels_changed=share.levels_changed,
+            member_joined=share.member_joined,
         )
         api.register_third_party_rules_callbacks(on_new_event=joins.on_new_event)
     ScheduledInvites(api, store, rooms, mailer).start()

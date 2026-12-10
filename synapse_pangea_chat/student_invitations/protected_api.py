@@ -296,10 +296,32 @@ class ProtectedCourseHandlers:
             # 2026-11-30): declining removes the member from the course and
             # its rooms, recorded once they are out; a later join by code or
             # link manages them. A course admin is never managed, so their
-            # decline is only recorded.
-            await self._controls.remove_from_course(caller, room_id)
-            await self._store.record_removal(room_id, caller, now_ms())
+            # decline is only recorded. After the reply: a course's rooms
+            # outlast the app's wait (client#10030).
+            self._api.run_as_background_process(
+                "pangea_course_management_remove_declined",
+                self._remove_declined,
+                caller,
+                room_id,
+            )
         return 200, {"status": status}
+
+    async def _remove_declined(self, user_id: str, room_id: str) -> None:
+        """Take a declined member out of the course, then record it. Never
+        raises: a failure is reported, and declining again finishes it
+        (``remove_from_course`` and ``record_removal`` are both safe to
+        repeat)."""
+        try:
+            # Under the course's lock, which the team's ``manage`` takes too,
+            # and read now: a student managed again is not removed.
+            async with self._locks.queue(room_id):
+                record = await self._store.managed_record(user_id, room_id)
+                if record is None or record["status"] != DECLINED:
+                    return
+                await self._controls.remove_from_course(user_id, room_id)
+                await self._store.record_removal(room_id, user_id, now_ms())
+        except Exception as error:
+            report_failure("declined member removal", error, room=room_id)
 
     async def mine(self, caller: str) -> Result:
         status = await self._controls.status(caller)
@@ -379,16 +401,18 @@ class ProtectedCourseHandlers:
         if not await self._accounts.is_server_admin(caller):
             return TEAM_ONLY
         managed = []
-        for user_id in user_ids:
-            status = await self._store.answer(
-                room_id,
-                user_id,
-                accept=True,
-                actor=caller,
-                now_ms=now_ms(),
-                from_statuses=(ASKED, DECLINED),
-            )
-            if status is not None:
-                managed.append(user_id)
-                self._share(room_id, user_id)
+        # The course's lock: a declined member's removal holds it too.
+        async with self._locks.queue(room_id):
+            for user_id in user_ids:
+                status = await self._store.answer(
+                    room_id,
+                    user_id,
+                    accept=True,
+                    actor=caller,
+                    now_ms=now_ms(),
+                    from_statuses=(ASKED, DECLINED),
+                )
+                if status is not None:
+                    managed.append(user_id)
+                    self._share(room_id, user_id)
         return 200, {"managed": managed}

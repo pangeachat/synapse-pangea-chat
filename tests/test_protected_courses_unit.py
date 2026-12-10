@@ -282,6 +282,23 @@ class TestJoinRecords(_Base):
         # Starting management gives back anything graduation took.
         self.assertEqual(self.regained, [(ROOM, STUDENT)])
 
+    async def test_a_join_lets_a_late_admin_have_the_analytics(self):
+        """synapse#447: an admin raised while only invited is no course admin
+        at the power level change; their join is when the share reaches them."""
+        joined: List[Tuple[str, str]] = []
+        self.callback = ManagedMembership(
+            self.h.api,
+            self.store,
+            self.h.claims.unmanaged,
+            lambda room, user: None,
+            member_joined=lambda room, user: joined.append((room, user)),
+        )
+        self.events.add(member(TEACHER, "join", event_id="$tj", replaces="$code"))
+        await self.on(member(TEACHER, "join", replaces="$code"))
+        await self.on(member(TEACHER, "join", replaces="$tj"))  # a profile change
+        await self.on(member(STUDENT, "join", replaces="$code"), protected=False)
+        self.assertEqual(joined, [(ROOM, TEACHER)])
+
     async def test_a_failed_record_is_retried_once_then_reported(self):
         real, calls = self.store.start_managed, []
 
@@ -592,6 +609,7 @@ class FakeApi:
         self._hs = h.api._hs
         self.sent: List[Tuple[Dict[str, Any], bool]] = []
         self.unlisted: List[str] = []
+        self.jobs: List[Any] = []
         self.joins_before_flag = False
         self.room_state: Dict[Tuple[str, str], Any] = {
             ("m.room.join_rules", ""): event(
@@ -608,6 +626,14 @@ class FakeApi:
         self.public_room_list_manager = SimpleNamespace(
             remove_room_from_public_room_list=self._unlist
         )
+
+    def run_as_background_process(self, desc: str, func: Any, *args: Any) -> None:
+        """Held until ``background`` runs it, as after the reply."""
+        self.jobs.append(func(*args))
+
+    async def background(self) -> None:
+        while self.jobs:
+            await self.jobs.pop(0)
 
     async def _unlist(self, room_id: str) -> None:
         self.unlisted.append(room_id)
@@ -795,6 +821,16 @@ class TestCourseManagementRoute(_Base):
             "management_declined",
         )
 
+    async def test_a_student_managed_again_before_the_removal_stays(self):
+        h = self.handlers(True)
+        await h.set(TEACHER, {"room_id": ROOM, "protected": True})
+        await h.answer(STUDENT, {"room_id": ROOM, "accept": False})
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=LATER
+        )
+        await self.fake.background()
+        self.assertEqual(self.controls.removed, [])
+
     async def test_answer_members_and_team_routes(self):
         h = self.handlers(True)
         await h.set(TEACHER, {"room_id": ROOM, "protected": True})
@@ -807,12 +843,20 @@ class TestCourseManagementRoute(_Base):
             await h.mine(OTHER), (200, {"user": OTHER, "graduations": [], "asked": []})
         )
         # Being in a Protected course means being managed: declining removes
-        # the student from the course. ``removed`` is recorded only once they
-        # are out: a removal that fails leaves the decline alone, and
-        # declining again finishes it and records it, once.
+        # the student from the course, after the reply, since a course's rooms
+        # outlast the app's wait (client#10030). ``removed`` is recorded only
+        # once they are out: a removal that fails is reported and leaves the
+        # decline alone, and declining again finishes it and records it, once.
         self.controls.fail_removal = True
-        with self.assertRaises(RuntimeError):
-            await h.answer(STUDENT, {"room_id": ROOM, "accept": False})
+        target = "synapse_pangea_chat.student_invitations.protected_api.report_failure"
+        with patch(target) as report:
+            self.assertEqual(
+                await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
+                (200, {"status": "declined"}),
+            )
+            self.assertEqual(self.controls.removed, [])  # not before the reply
+            await self.fake.background()
+        report.assert_called_once()
         self.assertEqual((await self.ledger())[-1][2], "management_declined")
         self.controls.fail_removal = False
         for _ in range(2):
@@ -820,6 +864,7 @@ class TestCourseManagementRoute(_Base):
                 await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
                 (200, {"status": "declined"}),
             )
+            await self.fake.background()
         self.assertEqual(self.controls.removed, [(STUDENT, ROOM)] * 3)
         self.assertEqual(
             [(r[1], r[2]) for r in (await self.ledger()) if r[0] == STUDENT][-2:],
