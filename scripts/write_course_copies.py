@@ -18,9 +18,12 @@ through ``replace_copy_event_id``, so a list a teacher publishes after the read
 is never overwritten. A record with ``missions: []`` is a valid list and is
 left alone. The report lists spaces with no record apart from spaces with an
 unread one, by reason. A commit reads each written space back and checks the
-app now reads a list, and prints, and with ``--undo-out FILE`` appends, one
-undo line per replaced record (commented out for an empty one, which has
-nothing to restore).
+app now reads a list. It prints, and with ``--undo-out FILE`` appends, one
+line per replaced record, commented out: ``--undo`` cannot put back what the
+app showed. The server restores a record as a course admin at a new revision,
+so a record sent below power level 100, or malformed only in its revision,
+would come back as a list the app reads, which it never did; an empty one the
+server refuses. The line keeps the ids for a person to look at.
 
     MATRIX_ADMIN_TOKEN=... python scripts/write_course_copies.py \\
         --homeserver https://matrix.staging.pangea.chat            # dry run
@@ -243,9 +246,9 @@ def _due_at_ok(value: Any) -> bool:
 
 def _note_ok(value: Any) -> bool:
     # Dart counts a String's length in UTF-16 code units.
-    return isinstance(value, str) and len(value.encode("utf-16-le")) // 2 <= (
-        MAX_NOTE_LENGTH
-    )
+    return isinstance(value, str) and len(
+        value.encode("utf-16-le", "surrogatepass")
+    ) // 2 <= (MAX_NOTE_LENGTH)
 
 
 def is_valid_list(content: Any) -> bool:
@@ -720,11 +723,12 @@ def run(
                         )
                         problems += 1
                     else:
-                        # An empty record has nothing to restore (the server
-                        # refuses one), so its line is kept as a comment.
-                        line = f"{room_id} {new_id} {replaced}"
-                        if kind == EMPTY:
-                            line = f"# was empty, nothing to restore: {line}"
+                        # Commented out: a restore would not bring back
+                        # what the app showed (module docstring).
+                        line = (
+                            f"# record was {kind}, not for --undo: "
+                            f"{room_id} {new_id} {replaced}"
+                        )
                         print(f"    undo: {line}")
                         if undo_out is not None:
                             undo_out.write(line + "\n")

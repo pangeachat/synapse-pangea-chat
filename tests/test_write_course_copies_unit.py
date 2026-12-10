@@ -183,6 +183,7 @@ class TestHowTheAppReadsTheRecord(unittest.TestCase):
             "note over 280": mission(note="x" * 281),
             # Dart counts UTF-16 code units: each of these emoji is two.
             "note over 280 in UTF-16": mission(note="\U0001F600" * 141),
+            "lone surrogates over 280": mission(note="\ud800" * 281),
             "due date with no offset": mission(due_at="2026-01-01T00:00:00"),
             "due date only a date": mission(due_at="2026-01-01Z"),
             "due date with a trailing newline": mission(
@@ -348,6 +349,10 @@ class TestWriteCourseCopies(unittest.TestCase):
             {
                 "!empty:x": (_course({}, event_id="$e"), written),
                 "!bad:x": (_course({"version": 2}, event_id="$m"), written),
+                "!student:x": (
+                    _course(VALID_LIST, sender=STUDENT, event_id="$s"),
+                    written,
+                ),
                 "!none:x": (_course(), written),
             },
             commit=True,
@@ -355,14 +360,17 @@ class TestWriteCourseCopies(unittest.TestCase):
         )
         self.assertEqual(code, 0, out)
         self.assertFalse(any(p["dry_run"] for p in posts))
-        # An empty record has nothing to restore; its line is a comment, which
+        # Every replaced record's line is a comment, which
         # --undo skips. A space with no record has no undo line at all.
         self.assertEqual(
             undo.getvalue(),
-            "# was empty, nothing to restore: !empty:x $new $e\n!bad:x $new $m\n",
+            "# record was empty ({}), not for --undo: !empty:x $new $e\n"
+            "# record was malformed, not for --undo: !bad:x $new $m\n"
+            "# record was sent below power level 100, not for --undo: "
+            "!student:x $new $s\n",
         )
-        self.assertEqual(script.parse_undo(undo.getvalue()), [("!bad:x", "$new", "$m")])
-        self.assertIn("3 written", out)
+        self.assertEqual(script.parse_undo(undo.getvalue()), [])
+        self.assertIn("4 written", out)
 
     def test_a_read_back_that_is_still_no_list_exits_1(self) -> None:
         code, _, out = self._run(
