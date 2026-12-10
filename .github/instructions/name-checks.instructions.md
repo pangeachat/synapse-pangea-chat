@@ -5,7 +5,7 @@ description: "How the homeserver checks a display name or username before it is 
 
 # Name Checks
 
-**Intended — not yet implemented** ([client#10023](https://github.com/pangeachat/client/issues/10023)).
+**Partly implemented** ([client#10023](https://github.com/pangeachat/client/issues/10023)): the display-name check is built and off until configured. Usernames, the Google sign-up name, the names prompt and self-harm incidents are **intended — not yet implemented**.
 
 Classmates and teachers see a student's display name and username wherever the student appears. The homeserver checks each name before it saves it, so a student cannot show a slur or a sexual joke to a class. The why is the org [trust-and-safety doc](../../../.github/.github/instructions/trust-and-safety.instructions.md)'s.
 
@@ -19,18 +19,27 @@ Classmates and teachers see a student's display name and username wherever the s
 
 - **Every account.** A student usually picks a username and a first display name before joining any course, so a check limited to students in courses would miss most names.
 - **Display names and usernames.** A username can never change after sign-up, so a username the check misses stays until the account is replaced.
+- **Every save, whoever makes it**, a server admin's included.
 - **Names saved before the check** are not checked again.
 
 ## Where the check runs
 
 The server checks every name, because any Matrix app can change a name, and a check in the Pangea app alone would be easy to get around.
 
-- **Display names:** Synapse saves every display name through one internal step, whatever the app or route. The module wraps that step, so a refused name comes back from Synapse's standard endpoint as an ordinary error. That step is private Synapse code, so the hook follows the rule in [delayed push](delayed-push.instructions.md#synapse-private-api-requirement): off unless configured, pinned to a checked Synapse version, and checked again on every Synapse upgrade.
+- **Changing a display name:** Synapse saves every change to a display name through one internal step, whatever the app or route. The module wraps that step, so a refused name comes back from Synapse's standard endpoint as an ordinary error. That step is private Synapse code, so the hook follows the rule in [delayed push](delayed-push.instructions.md#synapse-private-api-requirement): off unless configured, pinned to a checked Synapse version, and checked again on every Synapse upgrade.
+- **A name set at sign-up** is stored with the new account and skips that step, so the module checks it when the account is created.
+- **Per-chat names are turned off** on the server. Matrix otherwise lets a person set a different name in one chat, which no check sees.
 - **Usernames:** the module's [sign-up endpoint](register-email.instructions.md) checks the username and says why it refused. Other sign-up routes are refused through Synapse's own username check, which can only answer with a vague error.
 
 ## What counts as a bad name
 
-The check uses the word lists and the choreographer's moderation service that chat [moderation](moderation.instructions.md) uses. Which of them refuse a name, and at what scores, is still open (below).
+Three checks, in order, and the first to refuse decides:
+
+1. **The word lists** chat [moderation](moderation.instructions.md) uses, both of them. Chat blocks only on the short list; a name is refused on either.
+2. **The moderation service's scores**, at limits set for names. A bare name gives the service little to go on, so a bad name scores far lower than a bad sentence, and chat's limits would pass most bad names.
+3. **A check written just for names**, in the choreographer, for what the scores miss: joke names that sound rude, hate figures and codes, and insults.
+
+**A name that reads as self-harm** is refused, and recorded as an incident on the Safety page of every course the student is in, so their teachers can follow up. A student in no course reaches no teacher.
 
 ## When the check cannot run
 
@@ -38,7 +47,6 @@ When the moderation service is down, the name is checked against the word lists 
 
 ## Open questions
 
-- **The rule**, for Satvik, who owns moderation: limits per category, whether the full word list refuses names, and whether a prompt written for names is needed to catch joke names and hate codes. A trial is on client#10023.
-- **A name that reads as self-harm:** refuse it, or save it and record an incident, as chat does with a message.
 - **Accounts the module creates from a school's records,** such as a Canvas roster import: check those names too, or trust the school's records.
+- **A wrong refusal:** no one can save a name the check refuses, a server admin included. Should staff be able to save it anyway?
 - **Names that pose as staff,** such as "Pangea Support": out of scope for now.
