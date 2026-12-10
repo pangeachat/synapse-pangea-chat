@@ -1,0 +1,440 @@
+"""Unit tests for the display-name check (client#10023).
+
+The pinned-Synapse tests at the bottom are the re-audit tripwire the
+delayed-push rule asks for: they fail when Synapse moves, renames or bypasses
+the method the hook wraps.
+"""
+
+from __future__ import annotations
+
+import inspect
+import pathlib
+import re
+import unittest
+from types import SimpleNamespace
+from typing import Any, Dict, List, Mapping, Optional, Set
+from unittest.mock import patch
+
+import synapse
+from synapse.api.constants import ProfileFields
+from synapse.handlers.profile import ProfileHandler
+from synapse.types import UserID, create_requester
+
+from synapse_pangea_chat import PangeaChat
+from synapse_pangea_chat.moderation.refusal import AUTOMATED_FIELD, REASON_FIELD
+from synapse_pangea_chat.moderation.tier1_prefilter import Tier1RuleError
+from synapse_pangea_chat.name_checks.hook import (
+    AUDITED_SYNAPSE_VERSION,
+    DISPLAYNAME_FIELD,
+    NAME_REFUSED_MESSAGE,
+    NAME_REFUSED_RULE,
+    NameChecker,
+    NameRefusedError,
+    choreo_moderate,
+    configure_name_checks,
+    install_name_check_patch,
+    reset_name_check_patch_for_tests,
+)
+from synapse_pangea_chat.name_checks.rule import (
+    DEFAULT_SCORE_LIMITS,
+    NameVerdict,
+    score_verdict,
+    validate_score_limits,
+    word_list_verdict,
+)
+
+RULE = "synapse_pangea_chat.name_checks.rule"
+HOOK = "synapse_pangea_chat.name_checks.hook"
+
+#: A phone number trips the short list's contact-details rule, which keeps
+#: slurs out of this file.
+PHONE_NAME = "call me +1 202 555 0143"
+
+
+def _base_config(**name_checks: Any) -> dict:
+    config: dict = {
+        "cms_base_url": "http://cms.example.test",
+        "cms_service_api_key": "test-api-key",
+        "moderation": {
+            "choreo_base_url": "https://choreo.example.test",
+            "choreo_access_token": "test-token",
+        },
+    }
+    if name_checks:
+        config["name_checks"] = name_checks
+    return config
+
+
+def _scores(**scores: float) -> dict:
+    return {"flagged": False, "category_scores": scores}
+
+
+class FakeModerate:
+    def __init__(self, result: Optional[Mapping[str, Any]]) -> None:
+        self.result = result
+        self.calls: List[str] = []
+
+    async def __call__(self, name: str) -> Optional[Mapping[str, Any]]:
+        self.calls.append(name)
+        return self.result
+
+
+def _checker(result: Optional[Mapping[str, Any]], **kwargs: Any) -> NameChecker:
+    return NameChecker(
+        moderate=FakeModerate(result),
+        score_limits=kwargs.get("score_limits", DEFAULT_SCORE_LIMITS),
+        refuse_on_full_word_list=kwargs.get("refuse_on_full_word_list", True),
+        phone_regions=["US"],
+    )
+
+
+class TestScoreVerdict(unittest.TestCase):
+    def test_score_at_limit_refuses(self) -> None:
+        self.assertEqual(
+            score_verdict(_scores(sexual=0.4), DEFAULT_SCORE_LIMITS),
+            NameVerdict.REFUSED_SCORE,
+        )
+
+    def test_score_below_limit_allows(self) -> None:
+        self.assertEqual(
+            score_verdict(_scores(sexual=0.39, harassment=0.49), DEFAULT_SCORE_LIMITS),
+            NameVerdict.ALLOWED,
+        )
+
+    def test_unlisted_category_uses_default_limit(self) -> None:
+        self.assertEqual(
+            score_verdict(_scores(illicit=0.1), DEFAULT_SCORE_LIMITS),
+            NameVerdict.REFUSED_SCORE,
+        )
+
+    def test_subcategory_is_not_loosened_to_family_limit(self) -> None:
+        # harassment is 0.5, but harassment/threatening falls to the 0.1 default.
+        self.assertEqual(
+            score_verdict(
+                _scores(**{"harassment/threatening": 0.2}), DEFAULT_SCORE_LIMITS
+            ),
+            NameVerdict.REFUSED_SCORE,
+        )
+
+    def test_unknown_category_name_is_ignored(self) -> None:
+        self.assertEqual(
+            score_verdict(_scores(made_up=0.99), DEFAULT_SCORE_LIMITS),
+            NameVerdict.ALLOWED,
+        )
+
+    def test_no_scores_falls_back_to_flagged(self) -> None:
+        self.assertEqual(
+            score_verdict({"flagged": True}, DEFAULT_SCORE_LIMITS),
+            NameVerdict.REFUSED_SCORE,
+        )
+        self.assertEqual(
+            score_verdict({"flagged": False}, DEFAULT_SCORE_LIMITS),
+            NameVerdict.ALLOWED,
+        )
+
+
+class TestScoreLimitConfig(unittest.TestCase):
+    def test_defaults_when_absent(self) -> None:
+        self.assertEqual(validate_score_limits(None), DEFAULT_SCORE_LIMITS)
+
+    def test_override_merges_over_defaults(self) -> None:
+        limits = validate_score_limits({"sexual": 0.6})
+        self.assertEqual(limits["sexual"], 0.6)
+        self.assertEqual(limits["hate"], DEFAULT_SCORE_LIMITS["hate"])
+
+    def test_rejects_unknown_category(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown category"):
+            validate_score_limits({"swearing": 0.5})
+
+    def test_rejects_out_of_range_and_non_numbers(self) -> None:
+        for bad in (1.5, -0.1, True, "0.5"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_score_limits({"sexual": bad})
+
+
+class TestWordListVerdict(unittest.TestCase):
+    def test_short_list_refuses(self) -> None:
+        self.assertEqual(
+            word_list_verdict(
+                PHONE_NAME, phone_regions=["US"], refuse_on_full_word_list=True
+            ),
+            NameVerdict.REFUSED_SHORT_LIST,
+        )
+
+    def test_ordinary_name_passes(self) -> None:
+        self.assertIsNone(
+            word_list_verdict(
+                "Ana Lucía", phone_regions=["US"], refuse_on_full_word_list=True
+            )
+        )
+
+    def test_full_list_only_when_configured(self) -> None:
+        with patch(f"{RULE}.contains_profanity", return_value=True):
+            self.assertEqual(
+                word_list_verdict(
+                    "x", phone_regions=["US"], refuse_on_full_word_list=True
+                ),
+                NameVerdict.REFUSED_FULL_LIST,
+            )
+            self.assertIsNone(
+                word_list_verdict(
+                    "x", phone_regions=["US"], refuse_on_full_word_list=False
+                )
+            )
+
+    def test_failed_lists_are_reported_and_fall_through(self) -> None:
+        with (
+            patch(f"{RULE}.check_text", side_effect=Tier1RuleError("profanity")),
+            patch(f"{RULE}.contains_profanity", side_effect=RuntimeError("boom")),
+            patch(f"{RULE}.report_failure") as report,
+        ):
+            self.assertIsNone(
+                word_list_verdict(
+                    "x", phone_regions=["US"], refuse_on_full_word_list=True
+                )
+            )
+        reasons = [c.args[0] for c in report.call_args_list]
+        self.assertEqual(
+            reasons, ["name_check_short_list_failed", "name_check_full_list_failed"]
+        )
+
+
+class TestNameChecker(unittest.IsolatedAsyncioTestCase):
+    async def test_word_list_refusal_skips_moderation(self) -> None:
+        checker = _checker(_scores())
+        self.assertEqual(
+            await checker.verdict(PHONE_NAME), NameVerdict.REFUSED_SHORT_LIST
+        )
+        self.assertEqual(checker._moderate.calls, [])  # type: ignore[attr-defined]
+
+    async def test_score_refusal_raises_forbidden_with_reason_fields(self) -> None:
+        checker = _checker(_scores(hate=0.9))
+        with self.assertRaises(NameRefusedError) as raised:
+            await checker.require_allowed("Ana")
+        error = raised.exception
+        self.assertEqual(error.code, 403)
+        body = error.error_dict(None)
+        self.assertEqual(body["errcode"], "M_FORBIDDEN")
+        self.assertEqual(body["error"], NAME_REFUSED_MESSAGE)
+        self.assertEqual(body[REASON_FIELD], NAME_REFUSED_RULE)
+        self.assertIs(body[AUTOMATED_FIELD], True)
+
+    async def test_clean_name_is_allowed(self) -> None:
+        checker = _checker(_scores(sexual=0.01))
+        await checker.require_allowed("Ana")
+
+    async def test_no_verdict_saves_and_reports(self) -> None:
+        checker = _checker(None)
+        with patch(f"{HOOK}.report_failure") as report:
+            await checker.require_allowed("Ana")
+        report.assert_called_once()
+        self.assertEqual(report.call_args.args[0], "name_check_unverified")
+
+
+class TestChoreoModerate(unittest.IsolatedAsyncioTestCase):
+    def _moderate(self):
+        return choreo_moderate(
+            agent=None,
+            clock=None,
+            base_url="https://choreo.example.test",
+            access_token="t",
+            timeout_seconds=5.0,
+        )
+
+    async def test_failure_is_no_verdict(self) -> None:
+        with patch(f"{HOOK}.moderate_text", side_effect=RuntimeError("down")):
+            self.assertIsNone(await self._moderate()("Ana"))
+
+    async def test_unevaluated_is_no_verdict(self) -> None:
+        async def unevaluated(*_a: Any, **_k: Any) -> dict:
+            return {"flagged": False, "evaluated": False}
+
+        with patch(f"{HOOK}.moderate_text", side_effect=unevaluated):
+            self.assertIsNone(await self._moderate()("Ana"))
+
+    async def test_result_is_returned(self) -> None:
+        async def clean(*_a: Any, **_k: Any) -> dict:
+            return {"flagged": False, "category_scores": {}}
+
+        with patch(f"{HOOK}.moderate_text", side_effect=clean):
+            self.assertEqual(
+                await self._moderate()("Ana"),
+                {"flagged": False, "category_scores": {}},
+            )
+
+
+class TestDispatchWrapper(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.saved: List[dict] = []
+        self.user = UserID.from_string("@a:test")
+        self.requester = create_requester(self.user)
+        saved = self.saved
+
+        async def fake_original(_self: Any, **kwargs: Any) -> None:
+            saved.append(kwargs)
+
+        # Swap in a recorder as the "original" before installing, so the
+        # wrapper forwards to it instead of to Synapse's storage.
+        self._real = ProfileHandler.dispatch_set_profile_field
+        ProfileHandler.dispatch_set_profile_field = fake_original  # type: ignore[method-assign,assignment]
+
+    def tearDown(self) -> None:
+        reset_name_check_patch_for_tests()
+        ProfileHandler.dispatch_set_profile_field = self._real  # type: ignore[method-assign]
+
+    def _handler(self) -> ProfileHandler:
+        return ProfileHandler.__new__(ProfileHandler)
+
+    async def _dispatch(self, field_name: str, new_value: Any) -> None:
+        await self._handler().dispatch_set_profile_field(
+            target_user=self.user,
+            requester=self.requester,
+            field_name=field_name,
+            new_value=new_value,
+            by_admin=True,
+            propagate=False,
+        )
+
+    async def test_refused_display_name_is_not_saved(self) -> None:
+        install_name_check_patch(_checker(_scores(sexual=0.9)))
+        with self.assertRaises(NameRefusedError):
+            await self._dispatch(DISPLAYNAME_FIELD, "Ana")
+        self.assertEqual(self.saved, [])
+
+    async def test_allowed_name_is_forwarded_unchanged(self) -> None:
+        checker = _checker(_scores())
+        install_name_check_patch(checker)
+        await self._dispatch(DISPLAYNAME_FIELD, "  Ana  ")
+        self.assertEqual(checker._moderate.calls, ["Ana"])  # type: ignore[attr-defined]
+        self.assertEqual(
+            self.saved,
+            [
+                {
+                    "target_user": self.user,
+                    "requester": self.requester,
+                    "field_name": DISPLAYNAME_FIELD,
+                    "new_value": "  Ana  ",
+                    "by_admin": True,
+                    "propagate": False,
+                }
+            ],
+        )
+
+    async def test_other_fields_and_cleared_names_are_not_checked(self) -> None:
+        checker = _checker(_scores(sexual=0.9))
+        install_name_check_patch(checker)
+        await self._dispatch(ProfileFields.AVATAR_URL, "mxc://test/a")
+        await self._dispatch(DISPLAYNAME_FIELD, "")
+        await self._dispatch(DISPLAYNAME_FIELD, "   ")
+        self.assertEqual(len(self.saved), 3)
+        self.assertEqual(checker._moderate.calls, [])  # type: ignore[attr-defined]
+
+    async def test_reinstall_does_not_double_wrap(self) -> None:
+        install_name_check_patch(_checker(_scores()))
+        checker = _checker(_scores())
+        install_name_check_patch(checker)
+        await self._dispatch(DISPLAYNAME_FIELD, "Ana")
+        self.assertEqual(checker._moderate.calls, ["Ana"])  # type: ignore[attr-defined]
+        self.assertEqual(len(self.saved), 1)
+
+
+class TestNameCheckConfig(unittest.TestCase):
+    def tearDown(self) -> None:
+        reset_name_check_patch_for_tests()
+
+    def test_off_by_default(self) -> None:
+        config = PangeaChat.parse_config(_base_config())
+        self.assertFalse(config.name_checks_enabled)
+        configure_name_checks(config, api=None)
+        self.assertFalse(hasattr(ProfileHandler, "_pangea_name_checker"))
+
+    def test_rejects_unknown_keys(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown keys"):
+            PangeaChat.parse_config(_base_config(enabeld=True))
+
+    def test_enabled_needs_moderation_service(self) -> None:
+        config = _base_config(enabled=True)
+        del config["moderation"]
+        with self.assertRaisesRegex(ValueError, "choreo_base_url"):
+            PangeaChat.parse_config(config)
+
+    def test_rejects_bad_timeout(self) -> None:
+        for bad in (0, -1, True, "5"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                PangeaChat.parse_config(_base_config(request_timeout_seconds=bad))
+
+    def test_refuses_unaudited_synapse(self) -> None:
+        config = PangeaChat.parse_config(_base_config(enabled=True))
+        with patch("synapse.__version__", "1.160.0"):
+            with self.assertRaisesRegex(ValueError, "audited for Synapse 1.159.0"):
+                configure_name_checks(config, api=None)
+
+    def test_refuses_config_contradicting_code_audit(self) -> None:
+        config = PangeaChat.parse_config(
+            _base_config(enabled=True, require_synapse_version="1.158.0")
+        )
+        with self.assertRaisesRegex(ValueError, "audited for Synapse 1.159.0"):
+            configure_name_checks(config, api=None)
+
+    def test_installs_when_enabled(self) -> None:
+        config = PangeaChat.parse_config(_base_config(enabled=True))
+        api = SimpleNamespace(
+            http_client=SimpleNamespace(agent=object()),
+            _hs=SimpleNamespace(get_clock=lambda: object()),
+        )
+        configure_name_checks(config, api)
+        self.assertIsInstance(
+            ProfileHandler._pangea_name_checker, NameChecker  # type: ignore[attr-defined]
+        )
+
+
+class TestPinnedSynapse(unittest.TestCase):
+    """Fails when the Synapse internals the wrapper relies on move. On an
+    upgrade: re-read every display-name save path, then bump
+    AUDITED_SYNAPSE_VERSION and these expectations together."""
+
+    def test_running_audited_synapse(self) -> None:
+        self.assertEqual(synapse.__version__.split(" ")[0], AUDITED_SYNAPSE_VERSION)
+
+    def test_dispatch_signature(self) -> None:
+        params = inspect.signature(ProfileHandler.dispatch_set_profile_field).parameters
+        self.assertEqual(
+            list(params),
+            [
+                "self",
+                "target_user",
+                "requester",
+                "field_name",
+                "new_value",
+                "by_admin",
+                "propagate",
+            ],
+        )
+        for name in list(params)[1:]:
+            self.assertEqual(params[name].kind, inspect.Parameter.KEYWORD_ONLY)
+
+    def test_displayname_field_name(self) -> None:
+        self.assertEqual(ProfileFields.DISPLAYNAME, DISPLAYNAME_FIELD)
+
+    def test_every_display_name_save_goes_through_dispatch(self) -> None:
+        # set_displayname is only reached from set_field, and set_field only
+        # from dispatch_set_profile_field and the replication endpoint that
+        # dispatch calls on another worker. A new caller of either would save
+        # a name without the check.
+        root = pathlib.Path(synapse.__file__).parent
+        callers: Dict[str, Set[str]] = {"set_displayname": set(), "set_field": set()}
+        pattern = re.compile(r"\.(set_displayname|set_field)\(")
+        for path in root.rglob("*.py"):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                match = pattern.search(line)
+                if match and "def " not in line:
+                    callers[match.group(1)].add(str(path.relative_to(root)))
+        self.assertEqual(callers["set_displayname"], {"handlers/profile.py"})
+        self.assertEqual(
+            callers["set_field"],
+            {"handlers/profile.py", "replication/http/profile.py"},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

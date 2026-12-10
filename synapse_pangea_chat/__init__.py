@@ -81,6 +81,16 @@ from synapse_pangea_chat.moderation import exempt as moderation_exempt
 from synapse_pangea_chat.moderation import refusal as moderation_refusal
 from synapse_pangea_chat.moderation import severity as moderation_severity
 from synapse_pangea_chat.moderation.log_safety import report_failure
+from synapse_pangea_chat.name_checks import configure_name_checks
+from synapse_pangea_chat.name_checks.hook import (
+    AUDITED_SYNAPSE_VERSION as NAME_CHECKS_AUDITED_SYNAPSE_VERSION,
+)
+from synapse_pangea_chat.name_checks.hook import (
+    DEFAULT_REQUEST_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS,
+)
+from synapse_pangea_chat.name_checks.rule import (
+    validate_score_limits as validate_name_score_limits,
+)
 from synapse_pangea_chat.notice_delivery import (
     MISSED_MESSAGE_UNSUBSCRIBE_PATH,
     DeliverNotice,
@@ -348,6 +358,18 @@ def _validate_choreo_base_url(value: str) -> str:
     return raw
 
 
+#: Every key the `name_checks` block accepts.
+_NAME_CHECKS_KEYS = frozenset(
+    {
+        "enabled",
+        "require_synapse_version",
+        "refuse_on_full_word_list",
+        "score_limits",
+        "request_timeout_seconds",
+    }
+)
+
+
 class PangeaChat:
     """
     Unified Pangea Chat module for Synapse.
@@ -366,6 +388,9 @@ class PangeaChat:
 
         # --- Delayed Push ---
         configure_delayed_push(config)
+
+        # --- Name checks ---
+        configure_name_checks(config, api)
 
         # --- Public Courses ---
         self.public_courses = PublicCourses(api, config)
@@ -1769,6 +1794,74 @@ class PangeaChat:
                 "would shorten the first cooldown rather than cap the last"
             )
 
+        # --- name_checks config (client#10023) ---
+        name_checks = config.get("name_checks", {})
+        if name_checks is None:
+            name_checks = {}
+        if not isinstance(name_checks, dict):
+            raise ValueError('Config "name_checks" must be an object')
+        # Unknown keys are refused for the same reason moderation's are: a
+        # misspelt switch would otherwise leave names unchecked in silence.
+        unknown_name_check_keys = sorted(set(name_checks) - _NAME_CHECKS_KEYS)
+        if unknown_name_check_keys:
+            raise ValueError(
+                f'Config "name_checks" has unknown keys {unknown_name_check_keys}'
+            )
+        name_checks_enabled = name_checks.get("enabled", False)
+        if not isinstance(name_checks_enabled, bool):
+            raise ValueError('Config "name_checks.enabled" must be a boolean')
+        name_checks_require_synapse_version = name_checks.get(
+            "require_synapse_version", NAME_CHECKS_AUDITED_SYNAPSE_VERSION
+        )
+        if (
+            not isinstance(name_checks_require_synapse_version, str)
+            or not name_checks_require_synapse_version.strip()
+        ):
+            raise ValueError(
+                'Config "name_checks.require_synapse_version" must be a '
+                "non-empty string"
+            )
+        name_checks_refuse_on_full_word_list = name_checks.get(
+            "refuse_on_full_word_list", True
+        )
+        if not isinstance(name_checks_refuse_on_full_word_list, bool):
+            raise ValueError(
+                'Config "name_checks.refuse_on_full_word_list" must be a boolean'
+            )
+        name_checks_score_limits = validate_name_score_limits(
+            name_checks.get("score_limits", None)
+        )
+        name_checks_request_timeout_seconds = name_checks.get(
+            "request_timeout_seconds", NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS
+        )
+        if (
+            isinstance(name_checks_request_timeout_seconds, bool)
+            or not isinstance(name_checks_request_timeout_seconds, (int, float))
+            or name_checks_request_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                'Config "name_checks.request_timeout_seconds" must be a '
+                "positive number"
+            )
+        if name_checks_enabled:
+            # The check calls the moderation service chat uses; refuse a
+            # half-configured one at startup rather than saving every name
+            # unverified later.
+            if (
+                not isinstance(moderation_choreo_base_url, str)
+                or not moderation_choreo_base_url.strip()
+                or not isinstance(moderation_choreo_access_token, str)
+                or not moderation_choreo_access_token.strip()
+            ):
+                raise ValueError(
+                    'Config "name_checks.enabled" needs '
+                    "moderation.choreo_base_url and "
+                    "moderation.choreo_access_token"
+                )
+            moderation_choreo_base_url = _validate_choreo_base_url(
+                moderation_choreo_base_url
+            )
+
         student_invitation_rate_limits = parse_rate_limits(config)
 
         # --- lti config ---
@@ -1885,6 +1978,13 @@ class PangeaChat:
             delayed_push_delay_ms=delayed_push_delay_ms,
             delayed_push_max_delay_ms=delayed_push_max_delay_ms,
             delayed_push_require_synapse_version=delayed_push_require_synapse_version,
+            name_checks_enabled=name_checks_enabled,
+            name_checks_require_synapse_version=name_checks_require_synapse_version,
+            name_checks_refuse_on_full_word_list=name_checks_refuse_on_full_word_list,
+            name_checks_score_limits=name_checks_score_limits,
+            name_checks_request_timeout_seconds=float(
+                name_checks_request_timeout_seconds
+            ),
             blocked_join_gate_enabled=blocked_join_gate_enabled,
             protected_courses_always_reachable=always_reachable,
             course_default_chats_enabled=course_default_chats_enabled,

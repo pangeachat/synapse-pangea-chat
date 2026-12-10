@@ -246,7 +246,7 @@ class TestDelayedPushPatch(unittest.TestCase):
         config = PangeaChat.parse_config(_base_config(enabled=True))
 
         with patch(
-            "synapse_pangea_chat.delayed_push.delayed_push.synapse.__version__",
+            "synapse.__version__",
             "1.124.0",
         ):
             with self.assertRaisesRegex(ValueError, "audited for Synapse 1.159.0"):
@@ -261,7 +261,7 @@ class TestDelayedPushPatch(unittest.TestCase):
         )
 
         with patch(
-            "synapse_pangea_chat.delayed_push.delayed_push.synapse.__version__",
+            "synapse.__version__",
             "1.124.0",
         ):
             with self.assertRaisesRegex(
@@ -274,7 +274,7 @@ class TestDelayedPushPatch(unittest.TestCase):
         config = PangeaChat.parse_config(_base_config(enabled=True))
 
         with patch(
-            "synapse_pangea_chat.delayed_push.delayed_push.synapse.__version__",
+            "synapse.__version__",
             "1.159.0",
         ):
             configure_delayed_push(config)
