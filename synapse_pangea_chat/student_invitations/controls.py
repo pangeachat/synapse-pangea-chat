@@ -13,9 +13,10 @@ whose joined and invited members are two people, and needs ``dms`` both ways;
 a call event needs ``calls`` in any room, both ways in a
 direct message and in a course room of two. The admins of every managing course and the configured
 always-reachable accounts can always be messaged and called. Sending an
-image, video or sticker needs ``media`` (one course-wide switch, no group) in
-any room, for the sender alone, except in a room of two with an
-always-reachable account or a managing course's admin. A state that
+image, video or sticker needs ``media``, for the sender alone: inside a course
+in its rooms and in a direct message with a classmate, outside it anywhere
+else, except in a room of two with an always-reachable account or a managing
+course's admin. A state that
 cannot be read raises, and the request fails: never allowed by default.
 
 A managed student's own analytics room (create type ``p.analytics``, made by
@@ -72,7 +73,6 @@ from synapse_pangea_chat.student_invitations.protected import (
     CONTROLS,
     COURSE_MANAGEMENT,
     DEFAULTS,
-    MEDIA,
     is_protected,
     management,
 )
@@ -83,7 +83,7 @@ logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.student_invitations.controls"
 )
 
-OTHER_COURSES, DMS, CALLS = CONTROLS
+OTHER_COURSES, DMS, CALLS, MEDIA = CONTROLS
 OUTSIDE, IN_COURSE = DEFAULTS
 # The refusal when a managed party's controls cannot be read.
 UNAVAILABLE = "unavailable"
@@ -221,23 +221,20 @@ def outside(courses: Sequence[Managing], name: str) -> Optional[str]:
     return _first(courses, lambda _: False, name)
 
 
-def media(courses: Sequence[Managing]) -> Optional[str]:
-    """Sending an image or video: refused when any managing course the
-    student does not admin has it off."""
-    for course in courses:
-        if not course.is_admin and not course.controls[MEDIA]:
-            return MEDIA
-    return None
+def media_in_room(
+    courses: Sequence[Managing], owners: Collection[str]
+) -> Optional[str]:
+    """An image or video in a room the courses ``owners`` own (none: outside
+    every course), as ``call_in_room``."""
+    return _first(courses, lambda c: c.room_id in owners, MEDIA)
 
 
-def effective(courses: Sequence[Managing]) -> Dict[str, Any]:
+def effective(courses: Sequence[Managing]) -> Dict[str, Dict[str, bool]]:
     active = [course for course in courses if not course.is_admin]
-    controls: Dict[str, Any] = {
+    return {
         group: {name: all(c.controls[group][name] for c in active) for name in CONTROLS}
         for group in DEFAULTS
     }
-    controls[MEDIA] = media(courses) is None
-    return controls
 
 
 def _media_content(content: Any) -> bool:
@@ -258,6 +255,8 @@ def is_media(event: Any) -> bool:
     is read only for a message."""
     if event.type == STICKER:
         return True
+    # Not ``m.room.encrypted``: chat moderation (on in staging and production)
+    # refuses encryption server-wide, so media never travels encrypted.
     if event.type != "m.room.message" or not isinstance(event.content, Mapping):
         return False
     content = event.content
@@ -765,28 +764,38 @@ class Controls:
         managed = await self.managing([sender] + ([other] if other else []))
         if not managed:
             return NOT_SPAM
-        decided = await self._send_in(event, other, managed)
+        owners = await self._owners(room_id)
+        decided = await self._send_in(event, other, managed, owners)
         if decided != NOT_SPAM:
             return decided
-        return refused_for(await self._media(event, other, managed.get(sender)), sender)
+        media = await self._media(event, other, managed.get(sender), owners)
+        return refused_for(media, sender)
 
     async def _media(
-        self, event: Any, other: Optional[str], courses: Optional[List[Managing]]
+        self,
+        event: Any,
+        other: Optional[str],
+        courses: Optional[List[Managing]],
+        owners: Collection[str],
     ) -> Optional[str]:
-        """The sender's media control, for an image, video or sticker; never
-        with an always-reachable account or a managing course's admin, as
-        calls."""
+        """The sender's media control, for an image, video or sticker: in a
+        course's rooms its in-course one, in a direct message as the dms
+        control reads the other person, elsewhere the outside one; never with
+        an always-reachable account or a managing course's admin, as calls."""
         if not courses or not is_media(event):
             return None
         if other is not None and await self._always_reachable(courses, other):
             return None
-        return media(courses)
+        if not owners and other is not None:
+            return await self._with(courses, other, (MEDIA,))
+        return media_in_room(courses, owners)
 
     async def _send_in(
         self,
         event: Any,
         other: Optional[str],
         managed: Dict[str, List[Managing]],
+        owners: Collection[str],
     ) -> Answer:
         """Being in the room, direct messages and calls."""
         sender, room_id = event.sender, event.room_id
@@ -794,7 +803,6 @@ class Controls:
         if event.type == "m.room.redaction" and event.redacts:
             target = await self._main.get_event(event.redacts, allow_none=True)
             call = target is not None and is_call(target.type)
-        owners = await self._owners(room_id)
         courses = managed.get(sender)
         if owners:
             refusal = in_room(courses, room_id, owners) if courses else None

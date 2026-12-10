@@ -339,7 +339,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             lambda: self.ledger(room, t_token),
             [
                 (None, "control_changed", None),  # made Protected
-                (None, "control_changed", None),  # so media off
+                (None, "control_changed", None),  # so outside media off
                 (early, "management_asked", "unknown"),
                 (coder, "management_started", "code"),
                 (asker, "management_started", "request"),
@@ -602,15 +602,19 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "POST", f"/_matrix/client/v3/join/{quote(mate_dm_id)}", s_token, body={}
         )
         self.assertEqual(self.send(mate_dm_id, m_token).status_code, 200)
-        # Made Protected now, so images and videos start off: refused to each
-        # managed student, but never with the course admin, who sends freely.
+        # Made Protected now: images and videos start off outside the course
+        # and on in it. A classmate's DM is in the course; the in-course switch
+        # refuses each managed student, never with the course admin.
         image = {"msgtype": "m.image", "body": "a.png", "url": "mxc://x/y"}
-        self.assertFalse(mine["controls"]["media"])
-        self.refused(self.send(mate_dm_id, s_token, body=image), "media")
-        self.refused(self.send(mate_dm_id, m_token, body=image), "media")
+        self.assertFalse(mine["controls"]["outside"]["media"])
+        self.assertTrue(mine["controls"]["in_course"]["media"])
+        self.assertEqual(self.send(mate_dm_id, s_token, body=image).status_code, 200)
+        self.set_controls(course, t_token, in_course={"media": False})
+        self.refused(self.send(mate_dm_id, s_token, body=image), "in_course.media")
+        self.refused(self.send(mate_dm_id, m_token, body=image), "in_course.media")
         self.assertEqual(self.send(admin_dm_id, s_token, body=image).status_code, 200)
         self.assertEqual(self.send(admin_dm_id, t_token, body=image).status_code, 200)
-        self.set_controls(course, t_token, media=True)
+        self.set_controls(course, t_token, in_course={"media": True})
         self.assertEqual(self.send(mate_dm_id, s_token, body=image).status_code, 200)
         # A MatrixRTC ring is a call, refused both ways while calls are off;
         # a message beside it is not.
@@ -631,6 +635,9 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             self.send(alone["room_id"], s_token, "m.call.invite"), "outside.calls"
         )
         self.assertEqual(self.send(alone["room_id"], s_token).status_code, 200)
+        # So are images and videos: outside the course, off since it was made
+        # Protected.
+        self.refused(self.send(alone["room_id"], s_token, body=image), "outside.media")
 
         # Turned on: they take part in the other course again, and joining is
         # allowed; nothing was ever taken from them.

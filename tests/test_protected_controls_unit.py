@@ -15,6 +15,7 @@ from synapse.api.errors import Codes
 from synapse_pangea_chat.student_invitations.controls import (
     CALLS,
     DMS,
+    MEDIA,
     OTHER_COURSES,
     Controls,
     Managing,
@@ -173,16 +174,23 @@ class OutsideAndEffectiveTest(unittest.TestCase):
         self.assertEqual(
             effective([a, b, course(OTHER, admin=True)]),
             {
-                "outside": {OTHER_COURSES: False, DMS: True, CALLS: False},
-                "in_course": {OTHER_COURSES: True, DMS: True, CALLS: False},
-                "media": True,
+                "outside": {
+                    OTHER_COURSES: False,
+                    DMS: True,
+                    CALLS: False,
+                    MEDIA: True,
+                },
+                "in_course": {
+                    OTHER_COURSES: True,
+                    DMS: True,
+                    CALLS: False,
+                    MEDIA: True,
+                },
             },
         )
 
     def test_nothing_is_restricted_without_a_managing_course(self) -> None:
-        controls = effective([])
-        self.assertIs(controls.pop("media"), True)
-        self.assertTrue(all(all(g.values()) for g in controls.values()))
+        self.assertTrue(all(all(g.values()) for g in effective([]).values()))
 
 
 if __name__ == "__main__":
@@ -660,15 +668,16 @@ class AnalyticsRoomTest(unittest.IsolatedAsyncioTestCase):
 
 
 class MediaTest(unittest.IsolatedAsyncioTestCase):
-    """Student S is managed by Protected A; the media control is the
-    strictest across their managing courses, for the sender alone."""
+    """Student S is managed by Protected A, which owns ROOM; OTHER is a course
+    that does not manage them. ``in_course.media`` covers A's chats, and
+    ``outside.media`` every other chat, as the dms and calls controls do."""
 
     async def asyncSetUp(self) -> None:
         self.api = _RoomsApi()
         self.store = _Store()
         self.store.ROWS = {S: [A]}
         self.owners = _Owners()
-        self.owners.owners = {ROOM: (A,)}
+        self.owners.owners = {ROOM: (A,), THEIRS: (OTHER,)}
         self.reachable = "@bot:hs"
         with patch(CHAT_COURSES) as courses:
             courses.from_homeserver.return_value = self.owners
@@ -676,10 +685,11 @@ class MediaTest(unittest.IsolatedAsyncioTestCase):
                 self.api, self.store, _RoomsAdmins(), (self.reachable,)
             )
         self.api.creators[ROOM] = (TA, None)
+        self.api.creators[THEIRS] = (TO, None)
         self.api.main.joined = [S, TA, TO, X]
 
-    def media_off(self) -> None:
-        self.api._contents[A] = {"protected": True, "media": False}
+    def set(self, **groups: Dict[str, bool]) -> None:
+        self.api._contents[A] = {"protected": True, **groups}
 
     async def send(
         self, sender: str, room: str, content: Dict[str, Any], kind: str
@@ -687,6 +697,16 @@ class MediaTest(unittest.IsolatedAsyncioTestCase):
         return await self.controls.check_event_for_spam(
             _send(sender, room, kind, content=content)
         )
+
+    async def image(self, sender: str, room: str) -> Any:
+        return await self.send(sender, room, {"msgtype": "m.image"}, "m.room.message")
+
+    def dm(self, other: str) -> str:
+        room = f"!dm-{other}:hs"
+        self.api.creators[room] = (S, None)
+        self.api.members[room] = [S, other]
+        self.api.main.joined = [S, other]
+        return room
 
     MEDIA: List[Tuple[str, Dict[str, Any]]] = [
         ("m.room.message", {"msgtype": "m.image", "body": "a.png"}),
@@ -715,59 +735,68 @@ class MediaTest(unittest.IsolatedAsyncioTestCase):
         ("m.room.message", {"msgtype": "m.file"}),
     ]
 
-    async def test_an_existing_course_without_the_key_allows_media(self) -> None:
-        for kind, content in self.MEDIA:
-            self.assertEqual(
-                await self.send(S, ROOM, content, kind), "NOT_SPAM", content
-            )
+    async def test_an_existing_course_without_the_keys_allows_media(self) -> None:
+        self.set(outside={DMS: True, OTHER_COURSES: True})
+        for room in (ROOM, THEIRS, self.dm(X)):
+            for kind, content in self.MEDIA:
+                self.assertEqual(
+                    await self.send(S, room, content, kind), "NOT_SPAM", (room, content)
+                )
 
-    async def test_media_off_refuses_a_managed_student_in_a_course_room(self) -> None:
-        self.media_off()
+    async def test_in_course_media_off_refuses_in_the_courses_chats(self) -> None:
+        self.set(in_course={MEDIA: False})
         for kind, content in self.MEDIA:
             self.assertEqual(
-                await self.send(S, ROOM, content, kind), _refusal("media"), content
+                await self.send(S, ROOM, content, kind),
+                _refusal("in_course.media"),
+                content,
             )
         for kind, content in self.NOT_MEDIA:
             self.assertEqual(
                 await self.send(S, ROOM, content, kind), "NOT_SPAM", content
             )
+        # Outside the course it is the outside switch's to decide: on.
+        self.set(in_course={MEDIA: False}, outside={DMS: True, OTHER_COURSES: True})
+        self.assertEqual(await self.image(S, self.dm(X)), "NOT_SPAM")
+        self.api.main.joined = [S, TA, TO, X]
+        self.assertEqual(await self.image(S, THEIRS), "NOT_SPAM")
+
+    async def test_outside_media_off_refuses_everywhere_else(self) -> None:
+        self.set(outside={MEDIA: False, DMS: True, OTHER_COURSES: True})
+        self.assertEqual(await self.image(S, ROOM), "NOT_SPAM")
+        self.assertEqual(await self.image(S, THEIRS), _refusal("outside.media"))
+        self.assertEqual(await self.image(S, self.dm(X)), _refusal("outside.media"))
+        # A group no course owns is outside too.
+        group = "!group:hs"
+        self.api.creators[group] = (S, None)
+        self.api.main.joined = [S, X, TO]
+        self.assertEqual(await self.image(S, group), _refusal("outside.media"))
+
+    async def test_a_direct_message_with_a_classmate_is_in_the_course(self) -> None:
+        # Joined to A: the in-course switch decides, as for messages.
+        self.api.rooms[X] = [A]
+        self.set(outside={MEDIA: False}, in_course={MEDIA: True})
+        self.assertEqual(await self.image(S, self.dm(X)), "NOT_SPAM")
+        self.set(outside={MEDIA: True, DMS: True}, in_course={MEDIA: False})
+        self.assertEqual(await self.image(S, self.dm(X)), _refusal("in_course.media"))
 
     async def test_media_off_never_restricts_anyone_else(self) -> None:
-        # The course admin and an unmanaged member send images freely.
-        self.media_off()
-        image = {"msgtype": "m.image"}
-        self.assertEqual(await self.send(TA, ROOM, image, "m.room.message"), "NOT_SPAM")
-        self.assertEqual(await self.send(X, ROOM, image, "m.room.message"), "NOT_SPAM")
+        self.set(in_course={MEDIA: False}, outside={MEDIA: False})
+        self.assertEqual(await self.image(TA, ROOM), "NOT_SPAM")
+        self.assertEqual(await self.image(X, ROOM), "NOT_SPAM")
 
-    async def test_a_direct_message_with_the_bot_or_an_admin_is_exempt(self) -> None:
-        self.api._contents[A] = {
-            "protected": True,
-            "media": False,
-            "outside": {"dms": True},
-        }
-        image = {"msgtype": "m.image"}
-        for other in (self.reachable, TA, X):
-            dm = f"!dm-{other}:hs"
-            self.api.creators[dm] = (S, None)
-            self.api.members[dm] = [S, other]
-            self.api.main.joined = [S, other]
-            expected = "NOT_SPAM" if other != X else _refusal("media")
-            self.assertEqual(
-                await self.send(S, dm, image, "m.room.message"), expected, other
-            )
+    async def test_the_bot_support_and_the_admin_are_exempt(self) -> None:
+        self.set(in_course={MEDIA: False}, outside={MEDIA: False, DMS: True})
+        for other in (self.reachable, TA):
+            self.assertEqual(await self.image(S, self.dm(other)), "NOT_SPAM", other)
+        self.assertEqual(await self.image(S, self.dm(X)), _refusal("outside.media"))
 
     async def test_the_strictest_managing_course_wins(self) -> None:
-        # OTHER allows media but A does not: refused.
         self.store.ROWS = {S: [A, OTHER]}
         self.api._contents[OTHER] = {"protected": True}
         self.owners.owners[ROOM] = (A,)
-        self.media_off()
-        image = {"msgtype": "m.image"}
-        self.assertEqual(
-            await self.send(S, ROOM, image, "m.room.message"), _refusal("media")
-        )
+        self.set(in_course={MEDIA: False})
+        self.assertEqual(await self.image(S, ROOM), _refusal("in_course.media"))
         managing = (await self.controls.managing([S]))[S]
-        self.assertEqual(effective(managing)["media"], False)
-        self.assertEqual(
-            effective([c for c in managing if c.room_id == OTHER])["media"], True
-        )
+        self.assertEqual(effective(managing)["in_course"][MEDIA], False)
+        self.assertEqual(effective(managing)["outside"][MEDIA], True)

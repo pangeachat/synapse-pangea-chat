@@ -34,7 +34,7 @@ from synapse_pangea_chat.student_invitations.protected import (
     COURSE_SETTINGS,
     DEFAULTS,
     KNOCK,
-    MEDIA,
+    PROTECTED_START,
     REQUIRE_ANALYTICS,
     how_joined,
     management,
@@ -80,15 +80,6 @@ def _wanted(current: dict, body: dict) -> Optional[dict]:
         if not isinstance(body["protected"], bool):
             return None
         wanted["protected"] = body["protected"]
-    wanted[MEDIA] = current[MEDIA]
-    if MEDIA in body:
-        if not isinstance(body[MEDIA], bool):
-            return None
-        wanted[MEDIA] = body[MEDIA]
-    elif wanted["protected"] and not current["protected"]:
-        # A course made Protected starts with images and videos off; one
-        # Protected before the switch existed keeps them (no key: on).
-        wanted[MEDIA] = False
     for group in DEFAULTS:
         given = body.get(group, {})
         if not isinstance(given, dict) or not all(
@@ -96,6 +87,13 @@ def _wanted(current: dict, body: dict) -> Optional[dict]:
         ):
             return None
         wanted[group] = {**current[group], **given}
+    if wanted["protected"] and not current["protected"]:
+        # A course made Protected now starts with images and videos off
+        # outside it and on in it; one Protected before the switches keeps
+        # them (no key: on).
+        for (group, name), on in PROTECTED_START.items():
+            if name not in body.get(group, {}):
+                wanted[group][name] = on
     return wanted
 
 
@@ -155,7 +153,7 @@ class ProtectedCourseHandlers:
         current = management(event.content if event is not None else None)
         wanted = _wanted(current, body)
         if wanted is None:
-            return _bad("'protected', 'media' and each control must be booleans")
+            return _bad("'protected' and each control must be booleans")
         if current["protected"] and not wanted["protected"]:
             return _conflict("ORG.PANGEA.PROTECTED_STAYS", "A course stays Protected")
         turning_on = wanted["protected"] and not current["protected"]
@@ -209,8 +207,6 @@ class ProtectedCourseHandlers:
         # The course made Protected is one course-level row too, so the
         # history names who did it and when.
         changes = ["protected=on"] if turning_on else []
-        if wanted[MEDIA] != current[MEDIA]:
-            changes.append(f"{MEDIA}={'on' if wanted[MEDIA] else 'off'}")
         changes += [
             f"{group}.{name}={'on' if wanted[group][name] else 'off'}"
             for group in DEFAULTS

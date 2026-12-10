@@ -125,19 +125,41 @@ class TestManagementContent(unittest.TestCase):
             management({"protected": "yes", "outside": {"dms": 1, "calls": True}}),
             {
                 "protected": False,
-                "media": True,
-                "outside": {"other_courses": False, "dms": False, "calls": True},
-                "in_course": {"other_courses": True, "dms": True, "calls": True},
+                "outside": {
+                    "other_courses": False,
+                    "dms": False,
+                    "calls": True,
+                    "media": True,
+                },
+                "in_course": {
+                    "other_courses": True,
+                    "dms": True,
+                    "calls": True,
+                    "media": True,
+                },
             },
         )
         self.assertTrue(management(PROTECTED)["protected"])
         self.assertFalse(management(None)["protected"])
 
-    def test_media_is_on_unless_the_event_turns_it_off(self):
-        # A course Protected before the media control has no key: on.
-        self.assertIs(management(PROTECTED)["media"], True)
-        self.assertIs(management({"protected": True, "media": "no"})["media"], True)
-        self.assertIs(management({"protected": True, "media": False})["media"], False)
+    def test_media_is_on_in_both_groups_unless_the_event_turns_it_off(self):
+        # A course Protected before the media controls has no key: on, both
+        # outside and in the course, unlike the other outside controls.
+        view = management(PROTECTED)
+        self.assertEqual(
+            (view["outside"]["media"], view["in_course"]["media"]), (True, True)
+        )
+        self.assertNotIn("media", view)
+        view = management(
+            {
+                "protected": True,
+                "outside": {"media": False},
+                "in_course": {"media": "no"},
+            }
+        )
+        self.assertEqual(
+            (view["outside"]["media"], view["in_course"]["media"]), (False, True)
+        )
 
 
 class TestRules(_Base):
@@ -776,8 +798,8 @@ class TestCourseManagementRoute(_Base):
             await self.ledger(),
             [
                 (None, TEACHER, "control_changed", None, "protected=on"),
-                (None, TEACHER, "control_changed", None, "media=off"),
                 (None, TEACHER, "control_changed", None, "outside.dms=on"),
+                (None, TEACHER, "control_changed", None, "outside.media=off"),
                 (STUDENT, TEACHER, "management_asked", "unknown", None),
             ],
         )
@@ -798,28 +820,50 @@ class TestCourseManagementRoute(_Base):
         status, _ = await h.set(TEACHER, {"room_id": ROOM, "outside": {"dms": "on"}})
         self.assertEqual(status, 400)
 
-    async def test_a_course_made_protected_starts_with_media_off(self):
+    async def test_a_course_made_protected_starts_with_outside_media_off(self):
         h = self.handlers(True)
         status, body = await h.set(TEACHER, {"room_id": ROOM, "protected": True})
         self.assertEqual(status, 200, body)
-        self.assertIs(body["management"]["media"], False)
-        self.assertIs(self.fake.sent[-1][0]["content"]["media"], False)
+        written = self.fake.sent[-1][0]["content"]
+        self.assertEqual(
+            (written["outside"]["media"], written["in_course"]["media"]), (False, True)
+        )
+        self.assertNotIn("media", written)
         self.assertEqual(
             [r[4] for r in await self.ledger() if r[2] == "control_changed"],
-            ["protected=on", "media=off"],
+            ["protected=on", "outside.media=off"],
         )
-        # Teachers turn it on and off anytime; a malformed value is refused.
-        status, body = await h.set(TEACHER, {"room_id": ROOM, "media": True})
-        self.assertEqual((status, body["management"]["media"]), (200, True))
-        self.assertEqual((await self.ledger())[-1][4], "media=on")
-        status, _ = await h.set(TEACHER, {"room_id": ROOM, "media": "on"})
+        # Teachers turn each on and off anytime; a malformed value is refused.
+        status, body = await h.set(
+            TEACHER, {"room_id": ROOM, "outside": {"media": True}}
+        )
+        self.assertEqual((status, body["management"]["outside"]["media"]), (200, True))
+        self.assertEqual((await self.ledger())[-1][4], "outside.media=on")
+        status, body = await h.set(
+            TEACHER, {"room_id": ROOM, "in_course": {"media": False}}
+        )
+        self.assertEqual((await self.ledger())[-1][4], "in_course.media=off")
+        status, _ = await h.set(TEACHER, {"room_id": ROOM, "outside": {"media": "on"}})
         self.assertEqual(status, 400)
 
     async def test_media_asked_for_with_protection_is_kept(self):
         status, body = await self.handlers(True).set(
-            TEACHER, {"room_id": ROOM, "protected": True, "media": True}
+            TEACHER,
+            {
+                "room_id": ROOM,
+                "protected": True,
+                "outside": {"media": True},
+                "in_course": {"media": False},
+            },
         )
-        self.assertEqual((status, body["management"]["media"]), (200, True))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            (
+                body["management"]["outside"]["media"],
+                body["management"]["in_course"]["media"],
+            ),
+            (True, False),
+        )
 
     async def test_an_already_protected_course_keeps_media_on(self):
         # Protected before the control existed: no key, so on, and another
@@ -833,8 +877,15 @@ class TestCourseManagementRoute(_Base):
         status, body = await self.handlers(True).set(
             TEACHER, {"room_id": ROOM, "outside": {"dms": True}}
         )
-        self.assertEqual((status, body["management"]["media"]), (200, True))
-        self.assertNotIn("media=off", [r[4] for r in await self.ledger()])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            (
+                body["management"]["outside"]["media"],
+                body["management"]["in_course"]["media"],
+            ),
+            (True, True),
+        )
+        self.assertFalse([r for r in await self.ledger() if "media" in (r[4] or "")])
 
     async def test_members_are_asked_after_the_flag_so_no_join_is_missed(self):
         self.fake.joins_before_flag = True
