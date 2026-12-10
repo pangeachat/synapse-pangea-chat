@@ -45,14 +45,216 @@ def _space(
     return events
 
 
+ADMIN = "@teacher:x"
+STUDENT = "@student:x"
+VALID_LIST: Dict[str, Any] = {
+    "version": 1,
+    "revision": 2,
+    "missions": [{"lo_id": "lo1", "activity_ids": ["a1", "a2"]}],
+}
+
+
+def _course(
+    list_content: Any = None,
+    sender: str = ADMIN,
+    event_id: Optional[str] = "$list",
+    quest: Optional[str] = "q1",
+    name: str = "My class",
+    users: Optional[Dict[str, Any]] = None,
+    users_default: Any = 0,
+    room_version: str = "10",
+    creator: str = "@creator:x",
+) -> List[Dict[str, Any]]:
+    """A course space's state as the admin API returns it, with its Can-Do
+    list record when ``list_content`` is given."""
+    levels: Dict[str, Any] = {"users": {ADMIN: 100} if users is None else users}
+    if users_default is not None:
+        levels["users_default"] = users_default
+    events = _space(quest, name=name) + [
+        {
+            "type": "m.room.create",
+            "state_key": "",
+            "sender": creator,
+            "content": {"room_version": room_version},
+        },
+        {"type": "m.room.power_levels", "state_key": "", "content": levels},
+    ]
+    if list_content is not None:
+        record: Dict[str, Any] = {
+            "type": "pangea.course_missions",
+            "state_key": "",
+            "sender": sender,
+            "content": list_content,
+        }
+        if event_id is not None:
+            record["event_id"] = event_id
+        events.append(record)
+    return events
+
+
+class TestHowTheAppReadsTheRecord(unittest.TestCase):
+    """list_record and is_valid_list follow client v5.1.0+1
+    course_missions_event.dart: courseMissions and CourseMissionsEvent.tryParse."""
+
+    def kind(self, events: List[Dict[str, Any]]) -> str:
+        return script.list_record(events)[0]
+
+    def test_no_record_empty_record_and_a_valid_list(self) -> None:
+        self.assertEqual(self.kind(_course()), script.NO_RECORD)
+        self.assertEqual(self.kind(_course({})), script.EMPTY)
+        # Empty is reported as empty whoever sent it.
+        self.assertEqual(self.kind(_course({}, sender=STUDENT)), script.EMPTY)
+        self.assertEqual(self.kind(_course(VALID_LIST)), script.VALID)
+
+    def test_a_list_with_no_can_dos_is_still_a_list(self) -> None:
+        self.assertEqual(
+            self.kind(_course({"version": 1, "revision": 1, "missions": []})),
+            script.VALID,
+        )
+
+    def test_a_list_from_below_power_level_100_is_no_list(self) -> None:
+        self.assertEqual(
+            self.kind(_course(VALID_LIST, sender=STUDENT)), script.NOT_ADMIN
+        )
+        self.assertEqual(
+            self.kind(_course(VALID_LIST, users={ADMIN: 99})), script.NOT_ADMIN
+        )
+        # users_default counts, as the SDK reads it.
+        self.assertEqual(
+            self.kind(_course(VALID_LIST, sender=STUDENT, users={}, users_default=100)),
+            script.VALID,
+        )
+        # A level that is not an integer is ignored (tryGet<int>).
+        self.assertEqual(
+            self.kind(_course(VALID_LIST, users={ADMIN: "100"})), script.NOT_ADMIN
+        )
+
+    def test_the_creator(self) -> None:
+        # Room version 12 and later: a creator outranks everyone.
+        self.assertEqual(
+            self.kind(
+                _course(VALID_LIST, sender="@creator:x", room_version="12", users={})
+            ),
+            script.VALID,
+        )
+        # Before 12, the creator's level is read like anyone's...
+        self.assertEqual(
+            self.kind(_course(VALID_LIST, sender="@creator:x", users={})),
+            script.NOT_ADMIN,
+        )
+        # ...and is 100 only when the room sets no level that applies.
+        self.assertEqual(
+            self.kind(
+                _course(VALID_LIST, sender="@creator:x", users={}, users_default=None)
+            ),
+            script.VALID,
+        )
+
+    def test_any_malformed_field_makes_the_whole_record_no_list(self) -> None:
+        def mission(**fields: Any) -> Dict[str, Any]:
+            return {**VALID_LIST, "missions": [{**VALID_LIST["missions"][0], **fields}]}
+
+        def removed(**fields: Any) -> Dict[str, Any]:
+            entry = {"lo_id": "lo9", "activity_ids": ["a9"], "shown_count": 1}
+            return {**VALID_LIST, "removed_missions": [{**entry, **fields}]}
+
+        bad = {
+            "not an object": ["x"],
+            "version 2": {**VALID_LIST, "version": 2},
+            "version true": {**VALID_LIST, "version": True},
+            "no revision": {k: v for k, v in VALID_LIST.items() if k != "revision"},
+            "revision 0": {**VALID_LIST, "revision": 0},
+            "revision 2.0": {**VALID_LIST, "revision": 2.0},
+            "revision true": {**VALID_LIST, "revision": True},
+            "empty time zone": {**VALID_LIST, "time_zone": ""},
+            "missions not a list": {**VALID_LIST, "missions": {}},
+            "mission not an object": {**VALID_LIST, "missions": ["lo1"]},
+            "empty lo_id": mission(lo_id=""),
+            "duplicate Can-Do": {
+                **VALID_LIST,
+                "missions": [VALID_LIST["missions"][0]] * 2,
+            },
+            "activity id not a string": mission(activity_ids=["a1", 2]),
+            "no activity_ids": {
+                **VALID_LIST,
+                "missions": [{"lo_id": "lo1"}],
+            },
+            "removed ids not a list": mission(removed_activity_ids="a1"),
+            "note over 280": mission(note="x" * 281),
+            # Dart counts UTF-16 code units: each of these emoji is two.
+            "note over 280 in UTF-16": mission(note="\U0001F600" * 141),
+            "due date with no offset": mission(due_at="2026-01-01T00:00:00"),
+            "due date only a date": mission(due_at="2026-01-01Z"),
+            "due date with a trailing newline": mission(
+                due_at="2026-01-01T00:00:00Z\n"
+            ),
+            "due date not a string": mission(due_at=1767225600),
+            "removed_missions not a list": {**VALID_LIST, "removed_missions": {}},
+            "removed shown_count above its ids": removed(shown_count=2),
+            "removed shown_count true": removed(shown_count=True),
+            "removed with no lo_id": removed(lo_id=""),
+        }
+        for reason, content in bad.items():
+            with self.subTest(reason):
+                self.assertFalse(script.is_valid_list(content))
+                self.assertEqual(self.kind(_course(content)), script.MALFORMED)
+
+    def test_what_tryparse_accepts(self) -> None:
+        good = {
+            "note at 280": {
+                **VALID_LIST,
+                "missions": [{"lo_id": "lo1", "activity_ids": [], "note": "x" * 280}],
+            },
+            "note of 140 two-unit emoji": {
+                **VALID_LIST,
+                "missions": [
+                    {"lo_id": "lo1", "activity_ids": [], "note": "\U0001F600" * 140}
+                ],
+            },
+            "every optional field": {
+                "version": 1,
+                "revision": 7,
+                "time_zone": "America/New_York",
+                "missions": [
+                    {
+                        "lo_id": "lo1",
+                        "activity_ids": ["a1"],
+                        "removed_activity_ids": ["a0"],
+                        "note": None,
+                        "due_at": "2026-01-01T23:59:00-05:00",
+                    },
+                    {"lo_id": "lo2", "activity_ids": [], "due_at": "20260101T0000Z"},
+                ],
+                "removed_missions": [
+                    {"lo_id": "lo3", "activity_ids": ["a3"], "shown_count": 0}
+                ],
+                "unknown_field": True,
+            },
+            "version 1.0": {**VALID_LIST, "version": 1.0},
+        }
+        for reason, content in good.items():
+            with self.subTest(reason):
+                self.assertTrue(script.is_valid_list(content))
+
+
 class TestWriteCourseCopies(unittest.TestCase):
     def _run(
         self,
-        rooms: Dict[str, Optional[List[Dict[str, Any]]]],
+        rooms: Dict[str, Any],
         commit: bool = False,
-        answer: tuple = (200, {"can_do_list": {"built": True, "missions": 3}}),
+        answer: tuple = (
+            200,
+            {
+                "can_do_list": {"built": True, "missions": 3},
+                "can_do_list_event_id": "$new",
+            },
+        ),
+        undo_out: Optional[io.StringIO] = None,
     ) -> tuple:
+        """``rooms`` maps a room to its state, or to a list of states read in
+        turn (the last repeats): the walk's read, then a commit's read-back."""
         posts: List[Dict[str, Any]] = []
+        reads: Dict[str, int] = {}
 
         def call(url: str, token: str, body: Optional[Dict[str, Any]] = None) -> tuple:
             if body is not None:
@@ -61,25 +263,33 @@ class TestWriteCourseCopies(unittest.TestCase):
             room = next(
                 r for r in rooms if r.replace("!", "%21").replace(":", "%3A") in url
             )
-            state = rooms[room]
+            states = rooms[room]
+            if isinstance(states, tuple):
+                n = reads.get(room, 0)
+                reads[room] = n + 1
+                state = states[min(n, len(states) - 1)]
+            else:
+                state = states
             return (200, {"state": state}) if state is not None else (500, {})
 
+        out = io.StringIO()
         with mock.patch.object(script, "_call", side_effect=call), mock.patch.object(
             script, "walk_spaces", return_value=iter(rooms)
-        ), mock.patch.object(script.time, "sleep"), redirect_stdout(io.StringIO()):
-            code = script.run(HS, "t", commit)
-        return code, posts
+        ), mock.patch.object(script.time, "sleep"), redirect_stdout(out):
+            code = script.run(HS, "t", commit, undo_out=undo_out)
+        return code, posts, out.getvalue()
 
-    def test_only_a_course_with_no_list_is_sent_its_own_quest_name_and_topic(
+    def test_a_course_with_no_list_is_sent_its_own_quest_name_and_topic(
         self,
     ) -> None:
-        code, posts = self._run(
+        code, posts, _ = self._run(
             {
                 "!a:x": _space("q1"),
-                "!b:x": _space("q2", has_list=True),
+                "!b:x": _course(VALID_LIST),
                 "!c:x": _space(None),
+                "!d:x": _course({"version": 1, "revision": 1, "missions": []}),
+                "!e:x": _course({}, quest=None),
             },
-            commit=True,
         )
         self.assertEqual(code, 0)
         self.assertEqual(
@@ -91,30 +301,129 @@ class TestWriteCourseCopies(unittest.TestCase):
                     "expected_quest_id": "q1",
                     "title": "My class",
                     "description": "Mine",
-                    "dry_run": False,
+                    "dry_run": True,
                 }
             ],
         )
 
-    def test_the_default_is_a_dry_run(self) -> None:
-        _, posts = self._run({"!a:x": _space()})
-        self.assertTrue(posts[0]["dry_run"])
-
-    def test_a_refusal_or_an_unbuilt_list_exits_1(self) -> None:
-        unbuilt = (200, {"can_do_list": {"built": False}})
-        self.assertEqual(self._run({"!a:x": _space()}, answer=unbuilt)[0], 1)
+    def test_a_record_the_app_reads_as_no_list_is_replaced_by_its_event_id(
+        self,
+    ) -> None:
+        code, posts, out = self._run(
+            {
+                "!empty:x": _course({}, event_id="$e"),
+                "!bad:x": _course({"version": 2}, event_id="$m"),
+                "!student:x": _course(VALID_LIST, sender=STUDENT, event_id="$s"),
+                "!none:x": _course(),
+                "!ok:x": _course(VALID_LIST),
+            },
+        )
+        self.assertEqual(code, 0)
         self.assertEqual(
-            self._run({"!a:x": _space()}, answer=(409, {"error": "x"}))[0], 1
+            [(p["room_id"], p.get("replace_copy_event_id")) for p in posts],
+            [
+                ("!empty:x", "$e"),
+                ("!bad:x", "$m"),
+                ("!student:x", "$s"),
+                ("!none:x", None),
+            ],
+        )
+        self.assertTrue(all(p["dry_run"] for p in posts))
+        # The report keeps spaces with no record apart from unread ones.
+        self.assertIn("Spaces with no list record: 1\n  !none:x\n", out)
+        self.assertIn(
+            "Spaces whose list record the app does not read as a list: 3\n"
+            "  empty ({}): 1\n    !empty:x\n"
+            "  malformed: 1\n    !bad:x\n"
+            "  sent below power level 100: 1\n    !student:x\n",
+            out,
+        )
+        self.assertIn("!empty:x: record empty ({}) $e: quest q1 -> 3 Can-Dos", out)
+        self.assertIn("4 would be written, 1 left alone", out)
+
+    def test_commit_reads_back_and_leaves_undo_lines(self) -> None:
+        written = _course(VALID_LIST, event_id="$new")
+        undo = io.StringIO()
+        code, posts, out = self._run(
+            {
+                "!empty:x": (_course({}, event_id="$e"), written),
+                "!bad:x": (_course({"version": 2}, event_id="$m"), written),
+                "!none:x": (_course(), written),
+            },
+            commit=True,
+            undo_out=undo,
+        )
+        self.assertEqual(code, 0, out)
+        self.assertFalse(any(p["dry_run"] for p in posts))
+        # An empty record has nothing to restore; its line is a comment, which
+        # --undo skips. A space with no record has no undo line at all.
+        self.assertEqual(
+            undo.getvalue(),
+            "# was empty, nothing to restore: !empty:x $new $e\n!bad:x $new $m\n",
+        )
+        self.assertEqual(script.parse_undo(undo.getvalue()), [("!bad:x", "$new", "$m")])
+        self.assertIn("3 written", out)
+
+    def test_a_read_back_that_is_still_no_list_exits_1(self) -> None:
+        code, _, out = self._run(
+            {"!empty:x": (_course({}, event_id="$e"), _course({}, event_id="$e"))},
+            commit=True,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "READ-BACK FAILED: !empty:x: the app reads its record as empty", out
         )
 
+    def test_a_read_back_of_a_list_published_since_exits_1(self) -> None:
+        code, _, out = self._run(
+            {"!a:x": (_course(), _course(VALID_LIST, event_id="$teacher"))},
+            commit=True,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("its list is now $teacher, not the $new written", out)
+
+    def test_refusals_are_reported_and_exit_1(self) -> None:
+        for answer, said in (
+            ((409, {"code": "teacher_list", "error": "x"}), "only Content Studio"),
+            ((409, {"current_copy_event_id": "$t", "error": "x"}), "now $t"),
+            ((200, {"can_do_list": {"built": False}}), "HTTP 200"),
+            ((502, {"error": "cms down"}), "cms down"),
+        ):
+            with self.subTest(said):
+                code, _, out = self._run(
+                    {"!bad:x": _course({"version": 2})}, answer=answer
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(said, out)
+
+    def test_a_record_with_no_event_id_is_reported_not_sent(self) -> None:
+        code, posts, out = self._run({"!a:x": _course({}, event_id=None)})
+        self.assertEqual((code, posts), (1, []))
+        self.assertIn("no event id", out)
+
+    def test_the_default_is_a_dry_run(self) -> None:
+        _, posts, _ = self._run({"!a:x": _space()})
+        self.assertTrue(posts[0]["dry_run"])
+
     def test_an_unreadable_or_unnamed_space_exits_1_and_sends_nothing(self) -> None:
-        self.assertEqual(self._run({"!a:x": None}), (1, []))
-        self.assertEqual(self._run({"!a:x": _space(name="")}), (1, []))
+        self.assertEqual(self._run({"!a:x": None})[:2], (1, []))
+        self.assertEqual(self._run({"!a:x": _space(name="")})[:2], (1, []))
 
     def test_production_needs_confirmation(self) -> None:
         with mock.patch.dict(os.environ, {"MATRIX_ADMIN_TOKEN": "t"}):
             with self.assertRaises(SystemExit):
                 script.main(["--homeserver", "https://matrix.pangea.chat"])
+
+    def test_undo_out_is_passed_to_the_backfill(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"MATRIX_ADMIN_TOKEN": "t"}
+        ), mock.patch.object(script, "run", return_value=0) as run, mock.patch(
+            "builtins.open", mock.mock_open()
+        ), redirect_stdout(
+            io.StringIO()
+        ):
+            script.main(["--homeserver", HS, "--commit", "--undo-out", "u.txt"])
+        self.assertIsNotNone(run.call_args.kwargs["undo_out"])
 
 
 class TestReplaceListedRooms(unittest.TestCase):
