@@ -283,17 +283,53 @@ class TestDispatchWrapper(unittest.IsolatedAsyncioTestCase):
         ProfileHandler.dispatch_set_profile_field = self._real  # type: ignore[method-assign]
 
     def _handler(self) -> ProfileHandler:
-        return ProfileHandler.__new__(ProfileHandler)
+        handler = ProfileHandler.__new__(ProfileHandler)
+        handler.hs = SimpleNamespace(  # type: ignore[assignment]
+            is_mine=lambda user: user.domain == "test"
+        )
+        return handler
 
-    async def _dispatch(self, field_name: str, new_value: Any) -> None:
+    async def _dispatch(
+        self,
+        field_name: str,
+        new_value: Any,
+        *,
+        target_user: Optional[UserID] = None,
+        by_admin: bool = True,
+    ) -> None:
         await self._handler().dispatch_set_profile_field(
-            target_user=self.user,
+            target_user=target_user or self.user,
             requester=self.requester,
             field_name=field_name,
             new_value=new_value,
-            by_admin=True,
+            by_admin=by_admin,
             propagate=False,
         )
+
+    async def test_saves_synapse_refuses_skip_the_check(self) -> None:
+        # Another user's name, a remote user and an over-long name are left
+        # to Synapse's own error and never cost a moderation call.
+        checker = _checker(_scores(sexual=0.9))
+        install_name_check_patch(checker)
+        await self._dispatch(
+            DISPLAYNAME_FIELD,
+            "Ana",
+            target_user=UserID.from_string("@b:test"),
+            by_admin=False,
+        )
+        await self._dispatch(
+            DISPLAYNAME_FIELD, "Ana", target_user=UserID.from_string("@a:remote")
+        )
+        await self._dispatch(DISPLAYNAME_FIELD, "a" * 257)
+        self.assertEqual(checker._moderate.calls, [])  # type: ignore[attr-defined]
+        self.assertEqual(len(self.saved), 3)
+
+    async def test_own_name_without_admin_is_checked(self) -> None:
+        checker = _checker(_scores(sexual=0.9))
+        install_name_check_patch(checker)
+        with self.assertRaises(NameRefusedError):
+            await self._dispatch(DISPLAYNAME_FIELD, "Ana", by_admin=False)
+        self.assertEqual(self.saved, [])
 
     async def test_refused_display_name_is_not_saved(self) -> None:
         install_name_check_patch(_checker(_scores(sexual=0.9)))
@@ -433,6 +469,30 @@ class TestPinnedSynapse(unittest.TestCase):
         self.assertEqual(
             callers["set_field"],
             {"handlers/profile.py", "replication/http/profile.py"},
+        )
+
+
+class TestPinnedRegistrationPaths(unittest.TestCase):
+    """Names written at registration skip the wrapped save. These are every
+    route that passes one in Synapse 1.159; a new one fails here, so its
+    name gets checked or the gap gets recorded."""
+
+    def test_registration_name_callers(self) -> None:
+        root = pathlib.Path(synapse.__file__).parent
+        callers: Set[str] = set()
+        for path in root.rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            if re.search(r"default_display_name=(?!default_display_name\b)", text):
+                callers.add(str(path.relative_to(root)))
+        self.assertEqual(
+            callers,
+            {
+                "handlers/sso.py",
+                "module_api/__init__.py",
+                "rest/admin/users.py",
+                "rest/client/register.py",
+                "rest/synapse/mas/users.py",
+            },
         )
 
 

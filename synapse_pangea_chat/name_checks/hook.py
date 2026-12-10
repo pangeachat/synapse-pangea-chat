@@ -15,9 +15,18 @@ re-audited on every upgrade (`test_name_check_unit` pins the signature and the
 callers). On a worker that dispatches by replication, the wrapper runs on that
 worker before the request leaves it.
 
-**What it does not cover.** A display name written at registration (an SSO
-sign-up's name from the identity provider) is stored with the account, not
-through this method; that check is separate.
+**What it does not cover.** A display name written at registration is stored
+with the new account, not through this method: SSO sign-up, admin-API and
+module-API user creation, password providers and MAS all pass
+`default_display_name` to `register_user`. That check is separate, and
+`test_name_check_unit` pins the list of those callers. Per-chat names
+(`allow_per_room_profiles`) never reach the profile at all; the homeserver
+config turns them off.
+
+**SSO profile updates at login.** If `sso.update_profile_information` is ever
+turned on, a Google name this check refuses raises out of the login flow and
+blocks that person's login. It is off in our config; turning it on needs a
+fallback here first.
 """
 
 from __future__ import annotations
@@ -26,7 +35,7 @@ import logging
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Protocol
 
 from synapse.api.errors import Codes, SynapseError
-from synapse.handlers.profile import ProfileHandler
+from synapse.handlers.profile import MAX_DISPLAYNAME_LEN, ProfileHandler
 
 from synapse_pangea_chat.moderation.choreo_client import moderate_text
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
@@ -270,14 +279,33 @@ async def _checked_dispatch_set_profile_field(self: Any, **kwargs: Any) -> None:
     Keyword-only, as upstream's is, and forwarded unchanged. An empty name
     clears the display name and is not checked; Synapse strips the name
     before saving, so the stripped name is what is checked.
+
+    A save Synapse refuses on its own (another user's name, a remote user, a
+    name over its length limit) goes straight to Synapse, so it gets
+    Synapse's own error and costs no moderation call.
     """
     new_value = kwargs.get("new_value")
     if (
         kwargs.get("field_name") == DISPLAYNAME_FIELD
         and isinstance(new_value, str)
         and new_value.strip()
+        and _synapse_would_accept(self, kwargs, new_value)
     ):
         checker: NameChecker = getattr(type(self), _CHECKER_ATTR)
         await checker.require_allowed(new_value.strip())
     original = getattr(type(self), _ORIGINAL_DISPATCH_ATTR)
     await original(self, **kwargs)
+
+
+def _synapse_would_accept(handler: Any, kwargs: Mapping[str, Any], name: str) -> bool:
+    """Synapse's own preconditions in `set_displayname` (1.159), checked first
+    so a request it would refuse anyway never reaches moderation."""
+    # Both are required keywords upstream, so a missing one is a TypeError
+    # from Synapse rather than a case to handle here.
+    target_user = kwargs["target_user"]
+    requester = kwargs["requester"]
+    if not handler.hs.is_mine(target_user):
+        return False
+    if not kwargs.get("by_admin", False) and target_user != requester.user:
+        return False
+    return len(name) <= MAX_DISPLAYNAME_LEN
