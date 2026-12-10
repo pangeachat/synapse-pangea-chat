@@ -1197,7 +1197,8 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         )
         self.make_admin(course, t_token, invited)
         self.ok("POST", f"/_matrix/client/v3/join/{quote(course)}", i_token, body={})
-        self.membership_becomes(analytics, invited, s_token, "join")
+        for room, token in ((early_analytics, e_token), (analytics, s_token)):
+            self.membership_becomes(room, invited, token, "join")
 
         self.ok(
             "POST",
