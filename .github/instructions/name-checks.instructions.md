@@ -5,7 +5,7 @@ description: "How the homeserver checks a display name or username before it is 
 
 # Name Checks
 
-**Partly implemented** ([client#10023](https://github.com/pangeachat/client/issues/10023)): the display-name check is built and off until configured. Usernames, the Google sign-up name, the names prompt and self-harm incidents are **intended — not yet implemented**.
+**Partly implemented** ([client#10023](https://github.com/pangeachat/client/issues/10023)): display-name changes are checked by the word lists and scores. Usernames, names set at sign-up, the check written just for names and self-harm incidents are **intended — not yet implemented**.
 
 Classmates and teachers see a student's display name and username wherever the student appears. The homeserver checks each name before it saves it, so a student cannot show a slur or a sexual joke to a class. The why is the org [trust-and-safety doc](../../../.github/.github/instructions/trust-and-safety.instructions.md)'s.
 
@@ -27,7 +27,7 @@ Classmates and teachers see a student's display name and username wherever the s
 The server checks every name, because any Matrix app can change a name, and a check in the Pangea app alone would be easy to get around.
 
 - **Changing a display name:** Synapse saves every change to a display name through one internal step, whatever the app or route. The module wraps that step, so a refused name comes back from Synapse's standard endpoint as an ordinary error. That step is private Synapse code, so the hook follows the rule in [delayed push](delayed-push.instructions.md#synapse-private-api-requirement): off unless configured, pinned to a checked Synapse version, and checked again on every Synapse upgrade.
-- **A name set at sign-up** is stored with the new account and skips that step, so the module checks it when the account is created.
+- **A name set at sign-up** is stored with the new account and skips that step, whether it is the username at email sign-up, the Google name, or a name given by a server admin or the module. The module checks it when the account is created.
 - **Per-chat names are turned off** on the server. Matrix otherwise lets a person set a different name in one chat, which no check sees.
 - **Usernames:** the module's [sign-up endpoint](register-email.instructions.md) checks the username and says why it refused. Other sign-up routes are refused through Synapse's own username check, which can only answer with a vague error.
 
@@ -35,7 +35,7 @@ The server checks every name, because any Matrix app can change a name, and a ch
 
 Three checks, in order, and the first to refuse decides:
 
-1. **The word lists** chat [moderation](moderation.instructions.md) uses, both of them. Chat blocks only on the short list; a name is refused on either.
+1. **The word lists** chat [moderation](moderation.instructions.md) uses, both of them, and its phone-number rule. Chat blocks only on the short list; a name is refused on either.
 2. **The moderation service's scores**, at limits set for names. A bare name gives the service little to go on, so a bad name scores far lower than a bad sentence, and chat's limits would pass most bad names.
 3. **A check written just for names**, in the choreographer, for what the scores miss: joke names that sound rude, hate figures and codes, and insults.
 
