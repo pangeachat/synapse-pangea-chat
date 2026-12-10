@@ -27,11 +27,17 @@ incident is on record even though no course's Safety page lists it yet.
 **A managed student's incidents also reach their Protected courses**
 (pangeachat/.github#799, trust-and-safety "Protected courses"): every
 Protected course managing the sender is added to the chat's own courses,
-whichever chat it was. Only what AI moderation flags (Tier 2, call
-transcripts included) is routed so (managed-accounts doc); a Tier 1 block,
-and a report, which never comes through here, keep the chat's own courses. Management is the managed record read
-when the row is resolved, not room state at the incident's position. A
-lookup that fails is logged at ERROR and the row keeps the chat's courses.
+whichever chat it was: what AI moderation flags (Tier 2, call transcripts
+included) and a Tier 1 block alike, so a phone number blocked in a direct
+message reaches the teacher too (.github#799, Will 2026-12-10). A report never
+comes through here. Management is the managed record read when the row is
+resolved, not room state at the incident's position. A lookup that fails is
+logged at ERROR and the row keeps the chat's courses.
+
+**A possible self-harm message in a chat no course owns reaches every course
+the sender is in** (synapse#444), for any student, as the sender's courses
+stand when the row is resolved. Pangea's team is not told here: no channel to
+the team exists yet. In a chat a course owns it stays with that course.
 """
 
 from typing import Any, Awaitable, Callable, Optional, Tuple
@@ -49,7 +55,6 @@ from synapse_pangea_chat.moderation.compat import (
 )
 from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.moderation.incidents import (
-    ACTION_BLOCKED,
     SOURCE_MODERATION,
     Incident,
     IncidentStore,
@@ -120,6 +125,8 @@ class IncidentRecorder:
         if position is None:
             position = self.courses.position_now()
         courses = await self._courses_or_empty(incident, position)
+        if not courses and incident.self_harm:
+            courses = await self._senders_courses_or_empty(incident)
         courses = unique(courses + await self._managing_or_empty(incident))
         # Read with the courses and carried with them, so a retry does not
         # read it again. Best effort: None when it cannot be read.
@@ -160,12 +167,31 @@ class IncidentRecorder:
             )
             return ()
 
+    async def _senders_courses_or_empty(self, incident: Incident) -> Tuple[str, ...]:
+        """Every course the incident's sender is in, for a possible self-harm
+        message in a chat no course owns; none when the lookup fails."""
+        if incident.source != SOURCE_MODERATION or incident.subject_id is None:
+            return ()
+        try:
+            return await self.courses.for_user(incident.subject_id)
+        except Exception as exc:
+            reraise_if_cancelled(exc)
+            # silent-ok: the row is written with the chat's courses (none);
+            # logged at ERROR by type and site.
+            logger.error(
+                "safety incident %s sender's-courses lookup failed at %s (%s); "
+                "written with no courses",
+                incident.incident_id,
+                error_site(exc),
+                type(exc).__name__,
+            )
+            return ()
+
     async def _managing_or_empty(self, incident: Incident) -> Tuple[str, ...]:
         """The Protected courses managing the incident's sender."""
         if (
             self.managing_courses is None
             or incident.source != SOURCE_MODERATION
-            or incident.action == ACTION_BLOCKED
             or incident.subject_id is None
         ):
             return ()

@@ -14,7 +14,10 @@ toggle, which a Protected course always has on.
 
 An admin added later, by a power level change, gets the same access to every
 student the course manages then, so a co-teacher never has to ask (owner,
-2026-12-04). Admins already at that level are not granted again.
+2026-12-04). Admins already at that level are not granted again. Only a joined
+member is a course admin, so one raised while still invited gets it when they
+join (synapse#447); any admin's join of the course grants it again, which is
+how a share that failed is retried.
 
 Each invite it sends is marked with the course, so graduation takes this share
 back whenever it was made (``graduation.py``)."""
@@ -98,6 +101,32 @@ class ManagedAnalyticsShare:
             "pangea_managed_analytics_new_admins", self.new_admins, event
         )
 
+    def member_joined(self, room_id: str, user_id: str) -> None:
+        """Someone joined a Protected course (``ManagedMembership``)."""
+        self._api.run_as_background_process(
+            "pangea_managed_analytics_admin_joined",
+            self.admin_joined,
+            room_id,
+            user_id,
+        )
+
+    async def admin_joined(self, room_id: str, user_id: str) -> None:
+        """Grant ``user_id``, when a course admin of ``room_id``, access to
+        the analytics of every student the course manages. Never raises: a
+        failure is reported."""
+        try:
+            if (
+                not self._api.is_mine(user_id)
+                or is_probable_bot_user_id(user_id)
+                or not await self._admins.is_course_admin(room_id, user_id)
+            ):
+                return
+            records = await self._store.managed_in_room(room_id)
+        except Exception as error:
+            report_failure("managed analytics share", error, room=room_id)
+            return
+        await self._grant_admins(room_id, records, [user_id])
+
     async def share(self, room_id: str, user_id: str) -> None:
         """Grant the course's instructors access to the analytics of
         ``user_id``, managed by ``room_id``. Never raises: a failure is
@@ -147,6 +176,16 @@ class ManagedAnalyticsShare:
         except Exception as error:
             report_failure("managed analytics share", error, room=room_id)
             return
+        await self._grant_admins(room_id, records, admins)
+
+    async def _grant_admins(
+        self,
+        room_id: str,
+        records: Iterable[Mapping[str, Any]],
+        admins: List[str],
+    ) -> None:
+        """Each of ``admins`` into the analytics room of every student
+        ``records`` show managed; one failure does not stop the rest."""
         for record in records:
             student = record["user_id"]
             if record["status"] != MANAGED or student in admins:

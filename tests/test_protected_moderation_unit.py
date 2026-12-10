@@ -33,12 +33,19 @@ OWNERS: Dict[str, Tuple[str, ...]] = {
 }
 
 
+#: The course spaces each user is joined to.
+COURSES_OF: Dict[str, Tuple[str, ...]] = {STUDENT: (PROTECTED,), OTHER: (PLAIN,)}
+
+
 class _Courses:
     def position_now(self) -> int:
         return 7
 
     async def for_room(self, room_id: str, position: int) -> Tuple[str, ...]:
         return OWNERS[room_id]
+
+    async def for_user(self, user_id: str) -> Tuple[str, ...]:
+        return COURSES_OF.get(user_id, ())
 
 
 class _Names:
@@ -55,7 +62,10 @@ async def _broken(user_id: str) -> Tuple[str, ...]:
 
 
 def _incident(
-    room_id: str, sender: Optional[str] = STUDENT, action: str = ACTION_REDACTED
+    room_id: str,
+    sender: Optional[str] = STUDENT,
+    action: str = ACTION_REDACTED,
+    self_harm: bool = False,
 ) -> Incident:
     return Incident(
         incident_id="mod:$e",
@@ -68,7 +78,7 @@ def _incident(
         event_id="$e",
         course_ids=None,
         categories=("harassment",),
-        self_harm=False,
+        self_harm=self_harm,
         rule=None,
         top_score=0.9,
         text="text",
@@ -90,7 +100,10 @@ class ManagedFlagsRouteTest(unittest.IsolatedAsyncioTestCase):
     async def courses(self, room_id: str, **kw: Any) -> Any:
         sender = kw.pop("sender", STUDENT)
         action = kw.pop("action", ACTION_REDACTED)
-        resolved = await self.recorder(**kw).resolve(_incident(room_id, sender, action))
+        self_harm = kw.pop("self_harm", False)
+        resolved = await self.recorder(**kw).resolve(
+            _incident(room_id, sender, action, self_harm)
+        )
         return resolved.course_ids
 
     async def test_a_managed_students_flag_reaches_the_protected_course(
@@ -106,12 +119,28 @@ class ManagedFlagsRouteTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.courses(DM, sender=OTHER), ())
         self.assertEqual(await self.courses(PLAIN_CHAT, sender=OTHER), (PLAIN,))
 
-    async def test_a_tier1_block_keeps_own_chat_routing(self) -> None:
-        # Only what AI moderation flags reaches the Protected course.
-        self.assertEqual(await self.courses(DM, action=ACTION_BLOCKED), ())
+    async def test_a_managed_students_block_reaches_the_protected_course(
+        self,
+    ) -> None:
+        # A phone number blocked in a DM reaches the teacher too (.github#799).
+        self.assertEqual(await self.courses(DM, action=ACTION_BLOCKED), (PROTECTED,))
         self.assertEqual(
-            await self.courses(PLAIN_CHAT, action=ACTION_BLOCKED), (PLAIN,)
+            await self.courses(PROTECTED_CHAT, action=ACTION_BLOCKED), (PROTECTED,)
         )
+        self.assertEqual(
+            await self.courses(DM, sender=OTHER, action=ACTION_BLOCKED), ()
+        )
+
+    async def test_self_harm_in_a_dm_reaches_every_course_of_the_student(
+        self,
+    ) -> None:
+        # synapse#444, for any student; a course's own chat keeps its course.
+        self.assertEqual(await self.courses(DM, sender=OTHER, self_harm=True), (PLAIN,))
+        self.assertEqual(
+            await self.courses(PROTECTED_CHAT, sender=OTHER, self_harm=True),
+            (PROTECTED,),
+        )
+        self.assertEqual(await self.courses(DM, sender=OTHER), ())
 
     async def test_with_protected_courses_off_nothing_changes(self) -> None:
         self.assertEqual(await self.courses(DM, managing=None), ())

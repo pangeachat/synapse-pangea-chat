@@ -862,7 +862,10 @@ class Controls:
         """Kick ``user_id`` (not ban) from the rooms of ``course_id`` they are
         joined to, its space last, as a joined admin of each room: a member
         who declined management (``answer``); a later join by code or link
-        manages them.
+        manages them. Their own analytics room, which the app links into
+        their courses, is theirs and is left alone. A chat with no joined
+        admin to remove them (one every admin has left) they leave as
+        themselves (SYNAPSE-DV); the space itself needs an admin.
         Returns the rooms they were removed from; raises on a failure, so a
         retried decline finishes it."""
         rooms = sorted(await self._main.get_rooms_for_user(user_id))
@@ -870,12 +873,14 @@ class Controls:
         for room_id in sorted(rooms, key=lambda room: room == course_id):
             if course_id not in await self._owners(room_id):
                 continue
+            if await self._analytics_owner(room_id) == user_id:
+                continue
             remover = await get_inviter_user(self._api, room_id)
-            if remover is None:
+            if remover is None and room_id == course_id:
                 raise RuntimeError(f"no admin can remove a member from {room_id}")
             await set_membership(
                 self._api,
-                remover.to_string(),
+                remover.to_string() if remover is not None else user_id,
                 user_id,
                 room_id,
                 "leave",

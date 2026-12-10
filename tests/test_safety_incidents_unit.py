@@ -275,7 +275,15 @@ class CourseWorld:
 
     def courses(self) -> ChatCourses:
         return ChatCourses(
-            state_at=self.state_at, current_position=lambda: self.position
+            state_at=self.state_at,
+            current_position=lambda: self.position,
+            user_courses=self.user_courses,
+        )
+
+    async def user_courses(self, user_id: str) -> Tuple[str, ...]:
+        """The course spaces ``user_id`` is joined to now."""
+        return tuple(
+            sorted(r for r in self.joined.get(user_id, ()) if self.plans.get(r))
         )
 
 

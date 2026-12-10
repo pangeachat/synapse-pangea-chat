@@ -256,16 +256,34 @@ class TestReportSnapshot(ReportCase):
             "a report reached a course other than the chat's",
         )
 
-    async def test_a_report_in_a_chat_no_course_owns_reaches_no_course(
+    async def test_a_report_in_a_chat_no_course_owns_reaches_the_peoples_courses(
         self,
     ) -> None:
-        """The learner is a student of A, but the chat is no course's."""
+        """synapse#445: the course the two people share; with none, the
+        reporter's own courses; with no course, recorded only."""
         self.world.unlink(COURSE_A, ROOM)
+        self.world.join(OUTSIDER, COURSE_B)
+        for reporter in (OUTSIDER, "@nobody:example.org"):
+            self.world.join(reporter, ROOM)
+        for reporter, report_id, want in (
+            (TEACHER, "shared", (COURSE_A,)),
+            (OUTSIDER, "own", (COURSE_B,)),
+            ("@nobody:example.org", "none", ()),
+        ):
+            status, payload = await self._report(reporter, report_id=report_id)
+            self.assertEqual(status, 200, reporter)
+            row = await self.store.get(payload["incident_id"])
+            assert row is not None
+            self.assertEqual(row.course_ids, want, reporter)
+
+    async def test_a_report_in_a_course_chat_reaches_only_that_course(
+        self,
+    ) -> None:
+        """The teacher's other course (B) never sees it."""
         status, payload = await self._report()
-        self.assertEqual(status, 200)
         row = await self.store.get(payload["incident_id"])
         assert row is not None
-        self.assertEqual(row.course_ids, ())
+        self.assertEqual(row.course_ids, (COURSE_A,))
 
     async def test_a_retry_with_the_same_id_is_idempotent(self) -> None:
         first = await self._report()

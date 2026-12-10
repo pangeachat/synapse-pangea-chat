@@ -793,8 +793,13 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         server = teacher.split(":", 1)[1]
         space = self.course(t_token)
         chat = self.chat(space, t_token, server)
-        for room in (space, chat):
+        # A chat every admin has left: no one can remove the member there.
+        orphan = self.chat(space, t_token, server)
+        for room in (space, chat, orphan):
             self.ok("POST", f"/_matrix/client/v3/join/{quote(room)}", m_token, body={})
+        self.ok(
+            "POST", f"/_matrix/client/v3/rooms/{quote(orphan)}/leave", t_token, body={}
+        )
         code = f"d{uuid.uuid4().hex[:5]}7"
         self.ok(
             "PUT",
@@ -819,9 +824,11 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             ),
             {"status": "declined"},
         )
+        # Removed after the reply (client#10030), the orphaned chat left as
+        # themselves (SYNAPSE-DV).
         for room in (space, chat):
-            event = self.ok("GET", self.state(room, "m.room.member", member), t_token)
-            self.assertEqual(event["membership"], "leave", room)
+            self.membership_becomes(room, member, t_token, "leave")
+        self.membership_becomes(orphan, member, m_token, "leave")
         # Kicked by someone else, not left of their own accord, and not banned.
         events = self.ok(
             "GET", f"/_matrix/client/v3/rooms/{quote(space)}/state", t_token
@@ -1180,6 +1187,17 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.make_admin(course, t_token, late)
         for room, token in ((early_analytics, e_token), (analytics, s_token)):
             self.membership_becomes(room, late, token, "join")
+        # One made an admin while only invited gets it on joining (#447).
+        invited, i_token = await self.new_user("invited")
+        self.ok(
+            "POST",
+            f"/_matrix/client/v3/rooms/{quote(course)}/invite",
+            t_token,
+            body={"user_id": invited},
+        )
+        self.make_admin(course, t_token, invited)
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(course)}", i_token, body={})
+        self.membership_becomes(analytics, invited, s_token, "join")
 
         self.ok(
             "POST",
@@ -1188,7 +1206,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             body={"room_id": course, "user_ids": [early, student]},
         )
         # Graduation takes back what being managed shared, whenever.
-        for user in (teacher, coteacher, late):
+        for user in (teacher, coteacher, late, invited):
             self.membership_becomes(analytics, user, s_token, "leave")
         self.membership_becomes(early_analytics, late, e_token, "leave")
         # The early member's own share stays theirs.
@@ -1281,18 +1299,22 @@ class TestProtectedModerationE2E(ProtectedE2E):
         self.assertEqual(sent.status_code, 200, sent.text)
         return str(sent.json()["event_id"])
 
-    def course_ids(self, incident_id: str) -> List[str]:
-        """The row's stored courses, once Tier 2 has written it."""
+    def course_ids(self, incident_id: str, where: str = "incident_id") -> List[str]:
+        """The row's stored courses, once it is written; ``where`` names the
+        column ``incident_id`` is matched to (a block has no event, so it is
+        found by its room)."""
+        query = "SELECT course_ids FROM pangea_safety_incidents WHERE "
+        query += (
+            "room_id = %s AND action = 'blocked'"
+            if where == "room"
+            else ("incident_id = %s")
+        )
         conn = psycopg2.connect(self.database_url)
         try:
             conn.autocommit = True
             with conn.cursor() as cur:
                 for _ in range(120):
-                    cur.execute(
-                        "SELECT course_ids FROM pangea_safety_incidents"
-                        " WHERE incident_id = %s",
-                        (incident_id,),
-                    )
+                    cur.execute(query, (incident_id,))
                     row = cur.fetchone()
                     if row is not None:
                         return list(json.loads(row[0]))
@@ -1305,6 +1327,7 @@ class TestProtectedModerationE2E(ProtectedE2E):
         self,
     ) -> None:
         moderation = {
+            "tier1_enabled": True,
             "tier2_enabled": True,
             "choreo_base_url": self.moderation.base_url,
             "choreo_access_token": "syt_mock_service_token",
@@ -1341,6 +1364,16 @@ class TestProtectedModerationE2E(ProtectedE2E):
         in_dm = self.flag(dm, s_token)
         in_course = self.flag(course_chat, s_token)
         by_outsider = self.flag(other_chat, o_token)
+        # A phone number is blocked before send, in any chat (.github#799).
+        for room in (dm, course_chat):
+            blocked = self.call(
+                "PUT",
+                f"/_matrix/client/v3/rooms/{quote(room)}/send/m.room.message/"
+                f"{uuid.uuid4()}",
+                s_token,
+                body={"msgtype": "m.text", "body": "text me at 415-555-2671"},
+            )
+            self.assertEqual(blocked.status_code, 403, blocked.text)
         report = self.ok(
             "POST",
             P + "report",
@@ -1357,12 +1390,16 @@ class TestProtectedModerationE2E(ProtectedE2E):
         self.assertEqual(self.course_ids(f"mod:{in_dm}"), [course])
         self.assertEqual(self.course_ids(f"mod:{in_course}"), [course])
         self.assertEqual(self.course_ids(f"mod:{by_outsider}"), [other])
-        self.assertEqual(self.course_ids(report), [])
+        # The two share the course, so a report in their DM goes there (#445).
+        self.assertEqual(self.course_ids(report), [course])
+        # A block reaches the Protected course from a DM, and once from its own chat.
+        self.assertEqual(self.course_ids(dm, where="room"), [course])
+        self.assertEqual(self.course_ids(course_chat, where="room"), [course])
         # Read back as the Protected course's admin sees it.
         listed = self.ok(
             "GET", P + "safety_incidents", t_token, params={"space_id": course}
         )["incidents"]
         self.assertEqual(
-            sorted(i["event_id"] for i in listed),
-            sorted([in_other, in_dm, in_course]),
+            sorted(str(i["event_id"]) for i in listed),
+            sorted(str(e) for e in [in_other, in_dm, in_dm, in_course, None, None]),
         )
