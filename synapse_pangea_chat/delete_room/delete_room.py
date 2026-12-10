@@ -31,6 +31,7 @@ from synapse_pangea_chat.delete_room.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.delete_room.user_has_highest_power_level import (
     user_has_highest_power_level,
 )
+from synapse_pangea_chat.joined_via import module_write
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -129,17 +130,22 @@ class DeleteRoom(Resource):
             for user in room_members_ids:
                 try:
                     # Only works for local users; remote members can't be
-                    # removed from here (accepted: single-homeserver deployment)
-                    await self._api.update_room_membership(
-                        user,
-                        user,
-                        room_id,
-                        MEMBERSHIP_LEAVE,
-                        content={
-                            "reason": ROOM_DELETED_REASON,
-                            ROOM_DELETED_CONTENT_KEY: True,
-                        },
-                    )
+                    # removed from here (accepted: single-homeserver deployment).
+                    # A module write: the caller's power was checked above, and
+                    # a managed student, who may not leave a Protected course
+                    # on their own, must still leave a deleted one
+                    # (``ProtectedRules``).
+                    with module_write():
+                        await self._api.update_room_membership(
+                            user,
+                            user,
+                            room_id,
+                            MEMBERSHIP_LEAVE,
+                            content={
+                                "reason": ROOM_DELETED_REASON,
+                                ROOM_DELETED_CONTENT_KEY: True,
+                            },
+                        )
                 except Exception as e:
                     logger.warning(
                         "Failed to remove membership for %s in %s: %s", user, room_id, e

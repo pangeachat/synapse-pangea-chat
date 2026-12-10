@@ -383,6 +383,26 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             {"protected": True},
         )
 
+        # Deleting the course takes its managed students out, though none may
+        # leave it on their own.
+        self.assertEqual(
+            self.ok(
+                "POST",
+                "/_synapse/client/pangea/v1/delete_room",
+                t_token,
+                body={"room_id": room},
+            )["message"],
+            "Deleted",
+        )
+        self.becomes(
+            lambda: room
+            in self.ok("GET", "/_matrix/client/v3/joined_rooms", c_token)[
+                "joined_rooms"
+            ],
+            False,
+            "the managed student out of the deleted course",
+        )
+
     def join(self, room: str, token: str) -> requests.Response:
         return self.call(
             "POST", f"/_matrix/client/v3/join/{quote(room)}", token, body={}
