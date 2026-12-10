@@ -119,6 +119,67 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         ]
 
 
+class TestManagedStudentCannotLeave(_Base):
+    """A managed student cannot leave the course that manages them; support
+    removes them instead, and deleting the account still parts it from the
+    course (managed-accounts.instructions.md)."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.rules = ProtectedRules(self.h.api, self.store, self.h.admins)
+        self.deactivated: set = set()
+
+        async def deactivated(user_id: str) -> bool:
+            return user_id in self.deactivated
+
+        self.h.main.get_user_deactivated_status = deactivated
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="email", joined_at_ms=1, now_ms=2
+        )
+
+    async def allowed(
+        self, e: Any, *, protected: bool = True, joined: bool = True
+    ) -> bool:
+        given = state(protected)
+        if joined:
+            given[("m.room.member", e.state_key)] = member(e.state_key, "join")
+        ok, replacement = await self.rules.check_event_allowed(e, given)
+        self.assertIsNone(replacement)
+        return ok
+
+    async def test_their_own_leave_is_refused(self):
+        self.assertFalse(await self.allowed(member(STUDENT, "leave")))
+
+    async def test_what_is_still_allowed(self):
+        # Removed by an admin or support, an unmanaged member, a course that
+        # is not Protected, withdrawing a knock, and the module's own write.
+        self.assertTrue(await self.allowed(member(STUDENT, "leave", sender=TEACHER)))
+        self.assertTrue(await self.allowed(member(OTHER, "leave")))
+        self.assertTrue(await self.allowed(member(STUDENT, "leave"), protected=False))
+        self.assertTrue(await self.allowed(member(STUDENT, "leave"), joined=False))
+        with module_write():
+            self.assertTrue(await self.allowed(member(STUDENT, "leave")))
+
+    async def test_a_deleted_account_leaves(self):
+        self.deactivated.add(STUDENT)
+        self.assertTrue(await self.allowed(member(STUDENT, "leave")))
+
+    async def test_an_admin_or_a_graduate_leaves(self):
+        self.h.admins.admins.add((ROOM, STUDENT))
+        self.assertTrue(await self.allowed(member(STUDENT, "leave")))
+        self.h.admins.admins.discard((ROOM, STUDENT))
+        await self.store.graduate(ROOM, [STUDENT], TEACHER, 3)
+        self.assertTrue(await self.allowed(member(STUDENT, "leave")))
+
+    async def test_an_unreadable_record_refuses(self):
+        async def broken(*_: Any) -> None:
+            raise RuntimeError("db down")
+
+        self.store.managed_record = broken  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            await self.allowed(member(STUDENT, "leave"))
+
+
 class TestManagementContent(unittest.TestCase):
     def test_defaults_outside_off_in_course_on_and_malformed_values_ignored(self):
         self.assertEqual(
