@@ -336,8 +336,8 @@ class EnsureDirectMessage(Resource):
         fallback_room_id = None
 
         for room_id in shared_room_ids:
-            members = set(await store.get_users_in_room(room_id))
-            if members != set(user_ids):
+            if await self._joined_or_invited(room_id) != set(user_ids):
+                # A pending invite is a third person who could join later.
                 continue
 
             if self._room_in_direct_map(first_user_direct, user_ids[1], room_id):
@@ -363,6 +363,17 @@ class EnsureDirectMessage(Resource):
             first_user_direct=first_user_direct,
             second_user_direct=second_user_direct,
         )
+
+    async def _joined_or_invited(self, room_id: str) -> set[str]:
+        """Everyone joined to the room or invited to it."""
+        state = await self._api.get_room_state(
+            room_id, event_filter=[(EventTypes.Member, None)]
+        )
+        return {
+            state_key
+            for (_, state_key), event in state.items()
+            if event.content.get("membership") in ("join", "invite")
+        }
 
     async def _get_direct_map(self, user_id: str) -> dict[str, Sequence[str]]:
         direct_map = await self._api.account_data_manager.get_global(

@@ -136,3 +136,27 @@ class TestEnsureDirectMessageFastPath(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(updated)
         handler._get_direct_map.assert_not_awaited()
         handler._api.account_data_manager.put_global.assert_not_awaited()
+
+
+class TestFindExistingDirectRoom(unittest.IsolatedAsyncioTestCase):
+    async def _find(self, memberships: dict[str, str]) -> Any:
+        handler = _handler()
+        store = MagicMock()
+        store.get_rooms_for_user = AsyncMock(return_value={ROOM_ID})
+        handler._datastores = MagicMock(main=store)
+        handler._get_direct_map = AsyncMock(return_value={BOB: [ROOM_ID]})
+        handler._api.get_room_state = AsyncMock(
+            return_value={
+                ("m.room.member", user): MagicMock(content={"membership": m})
+                for (user, m) in memberships.items()
+            }
+        )
+        return await handler._find_existing_direct_room([ALICE, BOB])
+
+    async def test_a_room_with_a_pending_invite_is_not_reused(self) -> None:
+        # synapse#444: the invited person could join later and read the DM.
+        both = {ALICE: "join", BOB: "join"}
+        self.assertEqual((await self._find(both)).room_id, ROOM_ID)
+        carol = "@carol:my.domain.name"
+        self.assertIsNone(await self._find({**both, carol: "invite"}))
+        self.assertEqual((await self._find({**both, carol: "leave"})).room_id, ROOM_ID)

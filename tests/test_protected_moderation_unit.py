@@ -166,6 +166,7 @@ class ManagedFlagsRouteTest(unittest.IsolatedAsyncioTestCase):
             await recorder.resolve(_incident(room, OTHER, ACTION_REDACTED, self_harm))
         self.assertEqual(alerted, [DM])
 
+    async def test_with_protected_courses_off_nothing_changes(self) -> None:
         self.assertEqual(await self.courses(DM, managing=None), ())
         self.assertEqual(await self.courses(PLAIN_CHAT, managing=None), (PLAIN,))
 
