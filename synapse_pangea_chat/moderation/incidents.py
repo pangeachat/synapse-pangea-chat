@@ -52,9 +52,10 @@ serialisation error that `runInteraction` retries, and SQLite has one writer.
 
 import json
 import uuid
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import attr
+from synapse.storage.engines import PostgresEngine
 
 from synapse_pangea_chat.schema_lock import lock_schema
 
@@ -142,6 +143,11 @@ class Incident:
     #: The room's readable name when the incident happened; see
     #: `moderation.room_names`. Same U+0000 rule as `text`.
     room_name: Optional[str] = None
+    #: A private chat's joined members then, capped, and how many there were;
+    #: both None for a named room or when not recorded. See
+    #: `moderation.room_names`.
+    room_members: Optional[Tuple[str, ...]] = None
+    room_member_count: Optional[int] = None
     #: Which redaction attempt owns `outcome`. Internal: it is what stops a
     #: delayed result from one attempt overwriting a later attempt's. Minted
     #: by `new_attempt_id`, so it also says which process started it.
@@ -171,6 +177,10 @@ class Incident:
             "reporter_id": self.reporter_id,
             "room_id": self.room_id,
             "room_name": self.room_name,
+            "room_members": (
+                None if self.room_members is None else list(self.room_members)
+            ),
+            "room_member_count": self.room_member_count,
             "event_id": self.event_id,
             "categories": list(self.categories),
             "self_harm": self.self_harm,
@@ -252,6 +262,12 @@ def merge_incident(existing: Incident, new: Incident) -> Incident:
         if category not in categories:
             categories.append(category)
     outcome = merge_outcome(existing.outcome, new.outcome)
+    # The list and its count are one snapshot: never mixed across writes.
+    members = (
+        (existing.room_members, existing.room_member_count)
+        if existing.room_members is not None
+        else (new.room_members, new.room_member_count)
+    )
     attempt = (existing.attempt_id, existing.prior_outcome, existing.prior_attempt_id)
     if new.outcome == OUTCOME_PENDING and outcome == OUTCOME_PENDING:
         # A new attempt begins and owns the outcome from here on; what the row
@@ -276,6 +292,8 @@ def merge_incident(existing: Incident, new: Incident) -> Incident:
         room_name=(
             existing.room_name if existing.room_name is not None else new.room_name
         ),
+        room_members=members[0],
+        room_member_count=members[1],
     )
 
 
@@ -318,7 +336,9 @@ _CREATE_INCIDENTS_SQL = """
         attempt_id TEXT,
         prior_outcome TEXT,
         prior_attempt_id TEXT,
-        room_name TEXT
+        room_name TEXT,
+        room_members TEXT,
+        room_member_count BIGINT
     )
 """
 
@@ -364,7 +384,7 @@ _SELECT_ONE_SQL = """
     SELECT incident_id, source, action, outcome, subject_id, reporter_id,
         room_id, event_id, course_ids, categories, self_harm, rule, top_score,
         text, reason, created_ms, updated_ms, attempt_id, prior_outcome,
-        prior_attempt_id, room_name
+        prior_attempt_id, room_name, room_members, room_member_count
     FROM pangea_safety_incidents
     WHERE incident_id = ?
 """
@@ -374,8 +394,8 @@ _INSERT_SQL = """
         (incident_id, source, action, outcome, subject_id, reporter_id,
         room_id, event_id, course_ids, categories, self_harm, rule, top_score,
         text, reason, created_ms, updated_ms, attempt_id, prior_outcome,
-        prior_attempt_id, room_name)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        prior_attempt_id, room_name, room_members, room_member_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (incident_id) DO NOTHING
 """
 
@@ -389,7 +409,8 @@ _UPDATE_SQL = """
     UPDATE pangea_safety_incidents
     SET action = ?, outcome = ?, categories = ?, self_harm = ?, rule = ?,
         top_score = ?, text = ?, updated_ms = ?, attempt_id = ?,
-        prior_outcome = ?, prior_attempt_id = ?, room_name = ?, course_ids = ?
+        prior_outcome = ?, prior_attempt_id = ?, room_name = ?, course_ids = ?,
+        room_members = ?, room_member_count = ?
     WHERE incident_id = ?
 """
 
@@ -398,7 +419,7 @@ _SELECT_FOR_COURSE_SQL = """
         i.reporter_id, i.room_id, i.event_id, i.course_ids, i.categories,
         i.self_harm, i.rule, i.top_score, i.text, i.reason, i.created_ms,
         i.updated_ms, i.attempt_id, i.prior_outcome, i.prior_attempt_id,
-        i.room_name
+        i.room_name, i.room_members, i.room_member_count
     FROM pangea_safety_incidents AS i
     INNER JOIN pangea_safety_incident_courses AS c
         ON c.incident_id = i.incident_id
@@ -445,7 +466,7 @@ _SELECT_OUTBOX_SQL = """
         i.reporter_id, i.room_id, i.event_id, i.course_ids, i.categories,
         i.self_harm, i.rule, i.top_score, i.text, i.reason, i.created_ms,
         i.updated_ms, i.attempt_id, i.prior_outcome, i.prior_attempt_id,
-        i.room_name
+        i.room_name, i.room_members, i.room_member_count
     FROM pangea_safety_incident_outbox AS o
     LEFT JOIN pangea_safety_incidents AS i ON i.incident_id = o.incident_id
     WHERE o.dirty
@@ -535,6 +556,8 @@ def _row_to_incident(row: Sequence[Any]) -> Incident:
         prior_outcome=row[18],
         prior_attempt_id=row[19],
         room_name=row[20],
+        room_members=None if row[21] is None else tuple(json.loads(row[21])),
+        room_member_count=None if row[22] is None else int(row[22]),
     )
 
 
@@ -561,7 +584,14 @@ def _insert_args(incident: Incident) -> Tuple[Any, ...]:
         incident.prior_outcome,
         incident.prior_attempt_id,
         nul_safe(incident.room_name),
+        _members_json(incident),
+        incident.room_member_count,
     )
+
+
+def _members_json(incident: Incident) -> Optional[str]:
+    members = incident.room_members
+    return None if members is None else json.dumps(list(members))
 
 
 class IncidentStore:
@@ -846,6 +876,35 @@ def create_tables(txn: Any) -> None:
     lock_schema(txn)
     for sql in CREATE_STATEMENTS:
         txn.execute(sql)
+    postgres = isinstance(getattr(txn, "database_engine", None), PostgresEngine)
+    existing = _columns(txn, INCIDENTS_TABLE, postgres)
+    for column, kind in ADDED_COLUMNS:
+        if column in existing:
+            continue
+        # Every process runs this on first use; on Postgres one that loses the
+        # race waits on the table lock and must then find the column added.
+        txn.execute(
+            f"ALTER TABLE {INCIDENTS_TABLE} ADD COLUMN "
+            + ("IF NOT EXISTS " if postgres else "")
+            + f"{column} {kind}"
+        )
+
+
+#: Columns added after the table first shipped: a table created before them
+#: gets them here, one created since has them from its CREATE.
+ADDED_COLUMNS = (("room_members", "TEXT"), ("room_member_count", "BIGINT"))
+
+
+def _columns(txn: Any, table: str, postgres: bool) -> Set[str]:
+    if postgres:
+        txn.execute(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_schema = current_schema() AND table_name = ?",
+            (table,),
+        )
+    else:
+        txn.execute("SELECT name FROM pragma_table_info(?)", (table,))
+    return {row[0] for row in txn.fetchall()}
 
 
 def _mark_outbox(txn: Any, incident_id: str, changed_ms: int) -> None:
@@ -877,6 +936,8 @@ def _write_update(txn: Any, incident: Incident, updated_ms: int) -> None:
             incident.prior_attempt_id,
             nul_safe(incident.room_name),
             json.dumps(list(incident.course_ids or ())),
+            _members_json(incident),
+            incident.room_member_count,
             incident.incident_id,
         ),
     )

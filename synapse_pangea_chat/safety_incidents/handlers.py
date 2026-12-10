@@ -143,7 +143,7 @@ class ReportHandler:
         courses = await self._courses.for_room(room_id, position)
         if not courses:
             courses = await self._peoples_courses(reporter_id, subject_id)
-        room_name = await self._room_names.label(room_id, subject_id, position)
+        room = await self._room_names.snapshot(room_id, subject_id, position)
         now_ms = self._store.now_ms()
         incident_id = report_incident_id(report_id)
         written = await self._store.insert(
@@ -156,7 +156,9 @@ class ReportHandler:
                 reporter_id=reporter_id,
                 room_id=room_id,
                 event_id=event_id,
-                room_name=room_name,
+                room_name=room.name,
+                room_members=room.members,
+                room_member_count=room.member_count,
                 course_ids=courses,
                 categories=(),
                 self_harm=False,
