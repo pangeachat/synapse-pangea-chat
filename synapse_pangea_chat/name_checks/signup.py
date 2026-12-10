@@ -111,6 +111,7 @@ class SignupNameChecks:
         try:
             # Through the wrapped save, which checks the username as a name.
             await self._api.set_displayname(user_id, user_id.localpart)
+        # silent-ok: the refusal is acted on (the name is cleared) and reported to Sentry
         except NameRefusedError:
             # The username passed the sign-up check but not as a name (it
             # was checked with its separators as spaces, or moderation was
