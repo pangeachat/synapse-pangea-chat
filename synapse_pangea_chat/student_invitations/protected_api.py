@@ -34,6 +34,7 @@ from synapse_pangea_chat.student_invitations.protected import (
     COURSE_SETTINGS,
     DEFAULTS,
     KNOCK,
+    PROTECTED_START,
     REQUIRE_ANALYTICS,
     how_joined,
     management,
@@ -86,6 +87,13 @@ def _wanted(current: dict, body: dict) -> Optional[dict]:
         ):
             return None
         wanted[group] = {**current[group], **given}
+    if wanted["protected"] and not current["protected"]:
+        # A course made Protected now starts with images and videos off
+        # outside it and on in it; one Protected before the switches keeps
+        # them (no key: on).
+        for (group, name), on in PROTECTED_START.items():
+            if name not in body.get(group, {}):
+                wanted[group][name] = on
     return wanted
 
 
