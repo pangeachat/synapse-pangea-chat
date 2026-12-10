@@ -25,7 +25,7 @@ from synapse.types import UserID
 
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
 from synapse_pangea_chat.moderation.log_safety import report_failure
-from synapse_pangea_chat.name_checks.hook import NameChecker
+from synapse_pangea_chat.name_checks.hook import NameChecker, NameRefusedError
 
 #: The separators a localpart may use between words, read as spaces so the
 #: word lists see "mike_hawk" as two words.
@@ -106,6 +106,20 @@ class SignupNameChecks:
         verdict = await self._checker.reported_verdict(
             name.strip(), kind="sign-up display name"
         )
-        if verdict.refused:
-            # Through the wrapped save, so the username is the name it checks.
+        if not verdict.refused:
+            return
+        try:
+            # Through the wrapped save, which checks the username as a name.
             await self._api.set_displayname(user_id, user_id.localpart)
+        except NameRefusedError:
+            # The username passed the sign-up check but not as a name (it
+            # was checked with its separators as spaces, or moderation was
+            # down then). Clear the name rather than keep the refused one;
+            # an empty name is not checked.
+            report_failure(
+                "name_check_signup_username_refused_as_name",
+                "Name check: a sign-up name and the username that replaced it "
+                "were both refused; the name was cleared",
+                level="warning",
+            )
+            await self._api.set_displayname(user_id, "")

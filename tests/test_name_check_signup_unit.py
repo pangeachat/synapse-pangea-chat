@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from typing import Any, List, Optional, Tuple
+from typing import Any, Collection, List, Optional, Tuple
 from unittest.mock import patch
 
 from synapse.module_api.callbacks.spamchecker_callbacks import RegistrationBehaviour
 from synapse.types import UserID
 
-from synapse_pangea_chat.name_checks.hook import NameChecker
+from synapse_pangea_chat.name_checks.hook import NameChecker, NameRefusedError
 from synapse_pangea_chat.name_checks.signup import (
     SignupNameChecks,
     username_as_text,
@@ -23,8 +23,11 @@ SIGNUP = "synapse_pangea_chat.name_checks.signup"
 
 
 class FakeApi:
-    def __init__(self, display_name: Optional[str]) -> None:
+    def __init__(
+        self, display_name: Optional[str], *, refuse: Collection[str] = ()
+    ) -> None:
         self.display_name = display_name
+        self.refuse = set(refuse)
         self.set_calls: List[Tuple[str, str]] = []
 
     async def get_profile_for_user(self, localpart: str) -> Any:
@@ -32,6 +35,9 @@ class FakeApi:
 
     async def set_displayname(self, user_id: UserID, name: str) -> None:
         self.set_calls.append((user_id.to_string(), name))
+        if name in self.refuse:
+            # As the wrapped save answers a refused name.
+            raise NameRefusedError()
 
 
 def _moderate(checker: NameChecker) -> FakeModerate:
@@ -116,6 +122,16 @@ class TestFirstDisplayName(unittest.IsolatedAsyncioTestCase):
     async def test_refused_name_becomes_the_username(self) -> None:
         api = await self._register(_checker(_scores(sexual=0.9)), "Google Name")
         self.assertEqual(api.set_calls, [(self.USER, "ana_b")])
+
+    async def test_name_is_cleared_when_the_username_is_refused_too(self) -> None:
+        api = FakeApi("Google Name", refuse={"ana_b"})
+        checks = SignupNameChecks(api, _checker(_scores(sexual=0.9)))  # type: ignore[arg-type]
+        with patch(f"{SIGNUP}.report_failure") as report:
+            await checks.on_user_registration(self.USER)
+        self.assertEqual(api.set_calls, [(self.USER, "ana_b"), (self.USER, "")])
+        self.assertEqual(
+            report.call_args.args[0], "name_check_signup_username_refused_as_name"
+        )
 
     async def test_clean_name_stays(self) -> None:
         api = await self._register(_checker(_scores()), "Ana B")

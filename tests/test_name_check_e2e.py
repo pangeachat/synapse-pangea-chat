@@ -139,8 +139,10 @@ class TestNameCheckE2E(BaseSynapseE2ETest):
 
     async def test_other_sign_up_routes_refuse_the_username(self) -> None:
         await self._checked_homeserver()
-        # Shared-secret registration, through Synapse's own register_user.
-        with self.assertRaisesRegex(AssertionError, "failed"):
+        # Shared-secret registration, through Synapse's own register_user,
+        # which answers a refused username with its own 429.
+        await self.new_user("carl")  # control: a clean username registers
+        with self.assertRaisesRegex(AssertionError, "Rate limited"):
             await self.new_user(f"{FLAG_MARKER.lower()}_carl")
 
     async def test_refused_first_name_becomes_the_username(self) -> None:
