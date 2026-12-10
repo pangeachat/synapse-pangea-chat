@@ -40,6 +40,7 @@ from synapse_pangea_chat.student_invitations.report import log_id, report_failur
 from synapse_pangea_chat.student_invitations.store import (
     CLAIMED,
     DECISION_GRANTED,
+    MANAGED,
     NOT_ELIGIBLE,
     NOT_LIVE,
     STATE_INVITED,
@@ -206,6 +207,16 @@ class StudentClaims:
         if not await self._admins.is_protected(room_id):
             return False
         if await self.unmanaged(room_id, user_id):
+            return False
+        # Already in the course and managed by it (joined by class code or
+        # link): nothing to ask, and a decline could not take them out, since
+        # the course keeps them. One who has left is asked as before.
+        record = await self._store.managed_record(user_id, room_id)
+        if (
+            record is not None
+            and record["status"] == MANAGED
+            and await self._accounts.membership(room_id, user_id) == "join"
+        ):
             return False
         return await self._accounts.created_at_ms(user_id) < row["created_at_ms"]
 

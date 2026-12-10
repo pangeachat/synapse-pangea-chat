@@ -604,6 +604,18 @@ class TestExistingAccountConsent(_Base):
         assert record is not None
         self.assertEqual((record["status"], record["joined_via"]), ("managed", "email"))
 
+    async def test_an_account_already_managed_here_is_not_asked(self):
+        # Joined by class code first: the course already manages it, so the
+        # invitation claims at once rather than asking (and a decline could
+        # not take the student out).
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=1
+        )
+        self.h.main.membership[(ROOM, STUDENT)] = "join"
+        (inv,) = await self.h.add(INVITED)
+        status, body = await self.h.handlers.open(STUDENT, inv["invitation_id"])
+        self.assertEqual((status, body["result"]), (200, "claimed"))
+
     async def test_a_new_account_or_a_course_that_is_not_protected_claims_at_once(
         self,
     ):
