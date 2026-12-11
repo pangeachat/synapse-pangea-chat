@@ -9,6 +9,7 @@ message's on none - read back through the endpoint a course admin uses.
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from typing import Any, Dict, List
@@ -135,8 +136,17 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
             time.sleep(0.5)
         self.fail(f"no matching incident; last seen: {last}")
 
-    def _stored_course_ids(self, incident_id: str, timeout_s: float = 30.0) -> str:
+    def _stored_course_ids(self, incident_id: str) -> str:
         """The row's stored `course_ids`, once the row is written."""
+        return str(self._stored(incident_id, "course_ids")[0])
+
+    def _stored_members(self, incident_id: str) -> tuple:
+        """The row's stored `room_members` (decoded) and `room_member_count`."""
+        members, count = self._stored(incident_id, "room_members, room_member_count")
+        return (None if members is None else json.loads(members), count)
+
+    def _stored(self, incident_id: str, columns: str, timeout_s: float = 30.0) -> tuple:
+        """`columns` of the row, once the row is written."""
         deadline = time.monotonic() + timeout_s
         conn = psycopg2.connect(self.database_url)
         try:
@@ -144,13 +154,13 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
             with conn.cursor() as cur:
                 while time.monotonic() < deadline:
                     cur.execute(
-                        "SELECT course_ids FROM pangea_safety_incidents "
+                        f"SELECT {columns} FROM pangea_safety_incidents "
                         "WHERE incident_id = %s",
                         (incident_id,),
                     )
                     row = cur.fetchone()
                     if row is not None:
-                        return str(row[0])
+                        return tuple(row)
                     time.sleep(0.5)
         finally:
             conn.close()
@@ -282,6 +292,8 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
         self.assertEqual(reported["reason"], "unkind␀!")
         self.assertEqual(reported["action"], "reported")
         self.assertEqual(reported["room_name"], "Week 3 chat")
+        self.assertIsNone(reported["room_members"], "a named chat: its name only")
+        self.assertIsNone(reported["room_member_count"])
         self.assertNotIn("course_ids", reported)
         block = self._wait_for_incident(
             teacher, course, lambda i: i["action"] == "blocked"
@@ -312,6 +324,10 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
         self.assertEqual(
             self._stored_course_ids(f"report:{dm_report_id}"), "[]", "DM report"
         )
+        # An unnamed chat records who was joined then, the subject first.
+        dm_members = ([learner_id, classmate_id], 2)
+        self.assertEqual(self._stored_members(f"mod:{dm_flagged_id}"), dm_members)
+        self.assertEqual(self._stored_members(f"report:{dm_report_id}"), dm_members)
         rows = self._incidents(teacher, course).json()["incidents"]
         self.assertFalse([r for r in rows if r["event_id"] == dm_flagged_id])
 

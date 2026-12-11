@@ -65,7 +65,7 @@ from synapse_pangea_chat.moderation.log_safety import (
     report_failure,
     scrubbing_logger,
 )
-from synapse_pangea_chat.moderation.room_names import RoomNames
+from synapse_pangea_chat.moderation.room_names import RoomNames, RoomSnapshot
 
 logger = scrubbing_logger("synapse.modules.synapse_pangea_chat.moderation.recorder")
 
@@ -128,13 +128,20 @@ class IncidentRecorder:
         courses = unique(courses + await self._managing_or_empty(incident))
         # Read with the courses and carried with them, so a retry does not
         # read it again. Best effort: None when it cannot be read.
-        room_name = incident.room_name
-        if room_name is None:
-            room_name = await self.room_names.label(
+        room = RoomSnapshot(
+            incident.room_name, incident.room_members, incident.room_member_count
+        )
+        if room.name is None and room.members is None:
+            room = await self.room_names.snapshot(
                 incident.room_id, incident.subject_id, position
             )
         return attr.evolve(
-            incident, course_ids=courses, as_of=position, room_name=room_name
+            incident,
+            course_ids=courses,
+            as_of=position,
+            room_name=room.name,
+            room_members=room.members,
+            room_member_count=room.member_count,
         )
 
     async def _courses_or_empty(
