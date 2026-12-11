@@ -9,7 +9,6 @@ message's on none - read back through the endpoint a course admin uses.
 
 from __future__ import annotations
 
-import json
 import time
 import uuid
 from typing import Any, Dict, List
@@ -303,22 +302,18 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
         )
         # The teacher's other course gets none of it.
         self.assertEqual(self._incidents(teacher, other_course).json()["incidents"], [])
-        # The direct message is no course's chat: its flag is recorded on no
-        # course. Its report goes to the course the two learners share
-        # (synapse#445), and only there.
+        # The direct message is no course's chat and the course is not
+        # Protected, so it stays private (Will on synapse#450): its flag and
+        # its report are recorded, on no course, though the two learners share
+        # one, and the learner's course lists neither.
         self.assertEqual(
             self._stored_course_ids(f"mod:{dm_flagged_id}"), "[]", "flag in a DM"
         )
         self.assertEqual(
-            self._stored_course_ids(f"report:{dm_report_id}"),
-            json.dumps([course]),
-            "DM report",
+            self._stored_course_ids(f"report:{dm_report_id}"), "[]", "DM report"
         )
         rows = self._incidents(teacher, course).json()["incidents"]
-        self.assertEqual(
-            [r["incident_id"] for r in rows if r["event_id"] == dm_flagged_id],
-            [f"report:{dm_report_id}"],
-        )
+        self.assertFalse([r for r in rows if r["event_id"] == dm_flagged_id])
 
         # --- Refusals: the same 403 for each ---
         denied = self._incidents(learner, course)

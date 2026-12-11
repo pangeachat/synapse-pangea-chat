@@ -1408,13 +1408,28 @@ class TestProtectedModerationE2E(ProtectedE2E):
                 "reason": "rude",
             },
         )["incident_id"]
+        # A report about them in another course's chat reaches both.
+        elsewhere = self.ok(
+            "POST",
+            P + "report",
+            o_token,
+            body={
+                "report_id": str(uuid.uuid4()),
+                "room_id": other_chat,
+                "event_id": in_other,
+                "reason": "rude",
+            },
+        )["incident_id"]
 
         self.assertEqual(self.course_ids(f"mod:{in_other}"), [other, course])
         self.assertEqual(self.course_ids(f"mod:{in_dm}"), [course])
         self.assertEqual(self.course_ids(f"mod:{in_course}"), [course])
         self.assertEqual(self.course_ids(f"mod:{by_outsider}"), [other])
-        # The two share the course, so a report in their DM goes there (#445).
+        # A report in a DM goes only to the Protected course managing the
+        # reported student (Will on synapse#450), and one in another course's
+        # chat to that course and theirs.
         self.assertEqual(self.course_ids(report), [course])
+        self.assertEqual(self.course_ids(elsewhere), [other, course])
         # A block reaches the Protected course from a DM, and once from its own chat.
         self.assertEqual(self.course_ids(dm, where="room"), [course])
         self.assertEqual(self.course_ids(course_chat, where="room"), [course])
@@ -1424,5 +1439,8 @@ class TestProtectedModerationE2E(ProtectedE2E):
         )["incidents"]
         self.assertEqual(
             sorted(str(i["event_id"]) for i in listed),
-            sorted(str(e) for e in [in_other, in_dm, in_dm, in_course, None, None]),
+            sorted(
+                str(e)
+                for e in [in_other, in_other, in_dm, in_dm, in_course, None, None]
+            ),
         )

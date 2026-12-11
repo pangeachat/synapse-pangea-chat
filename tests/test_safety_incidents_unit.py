@@ -275,15 +275,7 @@ class CourseWorld:
 
     def courses(self) -> ChatCourses:
         return ChatCourses(
-            state_at=self.state_at,
-            current_position=lambda: self.position,
-            user_courses=self.user_courses,
-        )
-
-    async def user_courses(self, user_id: str) -> Tuple[str, ...]:
-        """The course spaces ``user_id`` is joined to now."""
-        return tuple(
-            sorted(r for r in self.joined.get(user_id, ()) if self.plans.get(r))
+            state_at=self.state_at, current_position=lambda: self.position
         )
 
 
@@ -566,9 +558,13 @@ class TestIncidentStore(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after.top_score, 0.95)
         self.assertGreater(after.updated_ms, before.updated_ms)
 
-    async def test_a_later_self_harm_verdict_adds_its_courses(self) -> None:
-        """synapse#444: a DM's first verdict reached no course; the one that
-        finds self-harm brings the sender's courses, on the row and the page."""
+    async def test_a_later_self_harm_verdict_keeps_the_first_writes_courses(
+        self,
+    ) -> None:
+        """A direct message is private (Will on synapse#450): a verdict that
+        first finds self-harm adds no course to a row its first write filed
+        under none. A managed sender's Protected courses are on that first
+        write already (`recorder`)."""
         store, _hs = _store()
         await store.upsert_verdict(_incident(course_ids=()))
         await store.upsert_verdict(
@@ -576,10 +572,9 @@ class TestIncidentStore(unittest.IsolatedAsyncioTestCase):
         )
         row = await store.get("mod:$e1")
         assert row is not None
-        self.assertEqual(row.course_ids, (COURSE_A,))
-        self.assertEqual(
-            [i.incident_id for i in await store.for_course(COURSE_A)], ["mod:$e1"]
-        )
+        self.assertTrue(row.self_harm)
+        self.assertEqual(row.course_ids, ())
+        self.assertEqual(await store.for_course(COURSE_A), [])
 
     async def test_upsert_returns_the_outcome_it_replaced(self) -> None:
         store, _hs = _store()
