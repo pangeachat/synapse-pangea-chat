@@ -340,3 +340,62 @@ class TestRemoteUsers(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestManagedStudentNotPublic(unittest.IsolatedAsyncioTestCase):
+    """A Protected course manages the candidate: public setting or not, they
+    are found only through a shared room."""
+
+    def _handler(self, *, managed, shared_room_rows):
+        config = _make_config()
+        api = _make_api(
+            global_account_data={
+                ("@kid:my.server", "profile"): {"user_settings": {"public": True}},
+            },
+            shared_room_rows=shared_room_rows,
+        )
+        with patch.object(api, "register_spam_checker_callbacks", MagicMock()):
+            return LimitUserDirectory(config, api, is_managed=managed)
+
+    async def test_managed_public_student_hidden_from_a_stranger(self):
+        handler = self._handler(
+            managed=AsyncMock(return_value=True), shared_room_rows=[]
+        )
+        self.assertTrue(
+            await handler.check_username_for_spam(
+                {"user_id": "@kid:my.server"}, "@stranger:my.server"
+            )
+        )
+
+    async def test_managed_public_student_found_by_a_classmate(self):
+        handler = self._handler(
+            managed=AsyncMock(return_value=True), shared_room_rows=[("!room",)]
+        )
+        self.assertFalse(
+            await handler.check_username_for_spam(
+                {"user_id": "@kid:my.server"}, "@classmate:my.server"
+            )
+        )
+
+    async def test_unmanaged_public_user_still_public(self):
+        handler = self._handler(
+            managed=AsyncMock(return_value=False), shared_room_rows=[]
+        )
+        self.assertFalse(
+            await handler.check_username_for_spam(
+                {"user_id": "@kid:my.server"}, "@stranger:my.server"
+            )
+        )
+
+    async def test_a_failed_read_counts_as_managed(self):
+        handler = self._handler(
+            managed=AsyncMock(side_effect=RuntimeError("db down")), shared_room_rows=[]
+        )
+        with self.assertLogs(
+            "synapse.modules.synapse_pangea_chat.limit_user_directory", "ERROR"
+        ):
+            self.assertTrue(
+                await handler.check_username_for_spam(
+                    {"user_id": "@kid:my.server"}, "@stranger:my.server"
+                )
+            )

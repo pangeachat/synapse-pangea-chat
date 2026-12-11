@@ -10,6 +10,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
+import psycopg2
 import requests
 
 from .base_e2e import BaseSynapseE2ETest
@@ -238,6 +239,65 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
             nudge_room_id=room_id,
         )
         self.assertIn(user_b, results_after)
+
+    def _set_managed(self, user_id: str, status: Optional[str]) -> None:
+        """Write (or, with None, delete) the student's managed record, as a
+        Protected course would."""
+        conn = psycopg2.connect(self.database_url)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM pangea_managed_account WHERE user_id = %s",
+                    (user_id,),
+                )
+                if status is not None:
+                    cur.execute(
+                        "INSERT INTO pangea_managed_account"
+                        " (user_id, course_room_id, created_at_ms, status)"
+                        " VALUES (%s, '!course:my.domain.name', 1, %s)",
+                        (user_id, status),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+
+    async def test_managed_student_found_only_through_a_shared_room(self) -> None:
+        await self.homeserver(
+            module_config=_module_config(),
+            synapse_config_overrides=_SYNAPSE_CONFIG,
+        )
+        (kid, kid_token) = await self.new_user("kidM")
+        (_, stranger_token) = await self.new_user("strangerM")
+        (_, classmate_token) = await self.new_user("classmateM")
+        await self._set_public(kid, True, kid_token)
+        self.assertIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
+
+        self._set_managed(kid, "managed")
+        self.assertNotIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
+
+        resp = requests.post(
+            f"{self.server_url}/_matrix/client/v3/createRoom",
+            headers={"Authorization": f"Bearer {kid_token}"},
+            json={"preset": "public_chat"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        room_id = resp.json()["room_id"]
+        requests.post(
+            f"{self.server_url}/_matrix/client/v3/join/{room_id}",
+            headers={"Authorization": f"Bearer {classmate_token}"},
+        )
+        found = await self._search_user_ids_with_retry(
+            self._term("kidM"),
+            classmate_token,
+            required_user_ids=[kid],
+            nudge_room_id=room_id,
+        )
+        self.assertIn(kid, found)
+        self.assertNotIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
+
+        # Graduated: their own setting decides again.
+        self._set_managed(kid, "graduated")
+        self.assertIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
 
     async def test_whitelisted_requester_sees_all(self) -> None:
         await self.homeserver(

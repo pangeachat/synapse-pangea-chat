@@ -36,6 +36,18 @@ _SHARED_ROOM_CONDITION = """
     )
 """
 
+# A Protected course manages the candidate: whatever their profile setting,
+# they are found only through a shared room (managed-accounts.instructions.md:
+# the app hides the public profile for a managed student, and the server
+# refuses what a control cannot confirm). A record is written only for a
+# Protected course, and graduating changes its status.
+_MANAGED_CONDITION = """
+    EXISTS (
+        SELECT 1 FROM pangea_managed_account ma
+        WHERE ma.user_id = d.user_id AND ma.status = 'managed'
+    )
+"""
+
 # ── tsquery helpers ──────────────────────────────────────────────────
 
 
@@ -253,6 +265,7 @@ async def _search_filtered(
     * Local + public attribute ``true``: always visible.
     * Local + missing public attribute: behaviour set by config flag.
     * Local + private (public != true): visible only via shared rooms.
+    * A managed student: visible only via shared rooms, whatever the above.
     """
     account_data_type = public_attribute_json_path[0]
     json_expr = _build_json_extraction_expr(public_attribute_json_path)
@@ -301,6 +314,8 @@ async def _search_filtered(
                 AND ({_SHARED_ROOM_CONDITION})
             )
           )
+          -- A managed student, only through a shared room
+          AND (NOT {_MANAGED_CONDITION} OR ({_SHARED_ROOM_CONDITION}))
         {_ORDER_BY}
         LIMIT ?
     """
@@ -319,6 +334,10 @@ async def _search_filtered(
         args.append(requester_id)
 
     # Params for the private-users shared-room condition
+    args.append(requester_id)
+    args.append(requester_id)
+
+    # Params for the managed-student shared-room condition
     args.append(requester_id)
     args.append(requester_id)
 

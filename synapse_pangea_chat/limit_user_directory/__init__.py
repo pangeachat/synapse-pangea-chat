@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import Any
+from typing import Any, Awaitable, Callable, Optional
 
 from synapse.module_api import ModuleApi, UserProfile
 
@@ -12,9 +12,17 @@ class LimitUserDirectory:
     # all consumers switch to the DB-filtered endpoint:
     # /_synapse/client/pangea/v1/user_directory/search
     # Keep logic aligned with user_directory_search/search_users.py until removal.
-    def __init__(self, config: Any, api: ModuleApi):
+    def __init__(
+        self,
+        config: Any,
+        api: ModuleApi,
+        is_managed: Optional[Callable[[str], Awaitable[bool]]] = None,
+    ):
         self._api = api
         self._config = config
+        # A Protected course manages the user: found only through a shared
+        # room, whatever their profile setting (managed-accounts).
+        self._is_managed = is_managed
 
         self._api.register_spam_checker_callbacks(
             check_username_for_spam=self.check_username_for_spam,
@@ -85,7 +93,7 @@ class LimitUserDirectory:
                 self._config.limit_user_directory_filter_search_if_missing_public_attribute
             )
 
-        if is_public:
+        if is_public and not await self._managed(user_id):
             return False
 
         # search if requester shares any room (private or public) with the requestee
@@ -114,3 +122,14 @@ class LimitUserDirectory:
 
         # otherwise filter the user since they do not share any room with the requester
         return True
+
+    async def _managed(self, user_id: str) -> bool:
+        """A failed read counts as managed: the user is then found only
+        through a shared room, never shown to strangers by mistake."""
+        if self._is_managed is None:
+            return False
+        try:
+            return await self._is_managed(user_id)
+        except Exception:
+            logger.exception("Could not read whether %s is managed", user_id)
+            return True

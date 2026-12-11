@@ -902,7 +902,9 @@ class PangeaChat:
             # TODO(phase-out): Remove LimitUserDirectory spam-checker callback after
             # all clients are migrated to /_synapse/client/pangea/v1/user_directory/search.
             # Keeping both paths temporarily preserves backwards compatibility.
-            self.limit_user_directory = LimitUserDirectory(config, api)
+            self.limit_user_directory = LimitUserDirectory(
+                config, api, is_managed=self.student_invitations.controls.is_managed
+            )
 
         # --- User Directory Search ---
         if config.limit_user_directory_public_attribute_search_path is not None:
