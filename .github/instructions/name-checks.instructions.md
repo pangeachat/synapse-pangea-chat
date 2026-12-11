@@ -5,7 +5,7 @@ description: "How the homeserver checks a display name or username before it is 
 
 # Name Checks
 
-**Partly implemented** ([client#10023](https://github.com/pangeachat/client/issues/10023)): display names, usernames and names set at sign-up go through all three checks below. The Google username page's own check and self-harm incidents are **intended — not yet implemented**.
+**Partly implemented** ([client#10023](https://github.com/pangeachat/client/issues/10023)): display names, usernames and names set at sign-up go through all three checks, and the Google username page checks as the person types. Self-harm incidents are **intended — not yet implemented**.
 
 Classmates and teachers see a student's display name and username wherever the student appears. The homeserver checks each name before it saves it, so a student cannot show a slur or a sexual joke to a class. The why is the org [trust-and-safety doc](../../../.github/.github/instructions/trust-and-safety.instructions.md)'s.
 

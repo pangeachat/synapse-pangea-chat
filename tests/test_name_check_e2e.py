@@ -174,6 +174,29 @@ class TestNameCheckE2E(BaseSynapseE2ETest):
         self.assertEqual(body[REASON_FIELD], NAME_REFUSED_RULE)
         self.assertIn("username", body["error"])
 
+    async def test_username_page_check_needs_a_sign_up_session(self) -> None:
+        # The happy path needs a live SSO sign-up session, which only an OIDC
+        # login creates; the unit tests cover it. This proves the route is
+        # registered and will not check a name for a caller outside sign-up.
+        await self._checked_homeserver()
+        response = requests.get(
+            f"{self.server_url}/_synapse/client/pangea/v1/username_check",
+            params={"username": f"{FLAG_MARKER.lower()}_bob"},
+            cookies={"username_mapping_session": "not-a-session"},
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertNotIn("allowed", response.json())
+        self.assertEqual(self.mock_moderation.seen_texts, [])
+        self.assertEqual(self.mock_moderation.seen_names, [])
+
+    async def test_no_username_page_check_when_name_checks_are_off(self) -> None:
+        await self.homeserver()
+        response = requests.get(
+            f"{self.server_url}/_synapse/client/pangea/v1/username_check",
+            params={"username": "bob"},
+        )
+        self.assertEqual(response.status_code, 404, response.text)
+
     async def test_other_sign_up_routes_refuse_the_username(self) -> None:
         await self._checked_homeserver()
         # Shared-secret registration, through Synapse's own register_user,

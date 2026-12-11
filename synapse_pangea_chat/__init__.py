@@ -95,6 +95,8 @@ from synapse_pangea_chat.name_checks.rule import (
     validate_score_limits as validate_name_score_limits,
 )
 from synapse_pangea_chat.name_checks.signup import SignupNameChecks
+from synapse_pangea_chat.name_checks.username_check import PATH as USERNAME_CHECK_PATH
+from synapse_pangea_chat.name_checks.username_check import UsernameCheck
 from synapse_pangea_chat.notice_delivery import (
     MISSED_MESSAGE_UNSUBSCRIBE_PATH,
     DeliverNotice,
@@ -406,6 +408,11 @@ class PangeaChat:
         self.name_checker = configure_name_checks(config, api)
         if self.name_checker is not None:
             SignupNameChecks(api, self.name_checker).register()
+            # The Google sign-up username page's live check (only with checks on).
+            self._api.register_web_resource(
+                path=USERNAME_CHECK_PATH,
+                resource=UsernameCheck(api, self.name_checker),
+            )
 
         # --- Public Courses ---
         self.public_courses = PublicCourses(api, config)
