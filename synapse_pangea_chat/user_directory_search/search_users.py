@@ -41,7 +41,8 @@ _SHARED_ROOM_CONDITION = """
 # the app hides the public profile for a managed student). The same rule as
 # ``Controls.is_managed``: a managed record whose course is Protected now. A
 # record is also kept for a seat claimed in an ordinary course, and a course
-# can stop being Protected, so the course's state is read too.
+# can stop being Protected, so the course's state is read too. Its management
+# event cannot be redacted (``ProtectedRules.check_event_allowed``).
 _MANAGED_CONDITION = """
     EXISTS (
         SELECT 1 FROM pangea_managed_account ma
@@ -53,10 +54,6 @@ _MANAGED_CONDITION = """
         WHERE ma.user_id = d.user_id
           AND ma.status = 'managed'
           AND (ej.json::jsonb -> 'content' -> 'protected') = 'true'::jsonb
-          -- A redacted event has lost its content, as the module reads it.
-          AND NOT EXISTS (
-            SELECT 1 FROM redactions r WHERE r.redacts = cse.event_id
-          )
     )
 """
 # ── tsquery helpers ──────────────────────────────────────────────────

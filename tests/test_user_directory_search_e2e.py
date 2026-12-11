@@ -165,10 +165,9 @@ class UserDirectorySearchHelpers:
 
     def _set_managed(
         self, user_id: str, status: Optional[str], *, protected: bool = True
-    ) -> str:
+    ) -> None:
         """Write (or, with None, delete) the student's managed record, in a
-        course whose management state says ``protected``. Returns the
-        management event's id."""
+        course whose management state says ``protected``."""
         course = f"!course_{uuid.uuid4().hex[:8]}:my.domain.name"
         event_id = f"$mgmt_{uuid.uuid4().hex}"
         content = json.dumps(
@@ -200,19 +199,6 @@ class UserDirectorySearchHelpers:
                         " VALUES (%s, %s, 1, %s)",
                         (user_id, course, status),
                     )
-            conn.commit()
-        finally:
-            conn.close()
-        return event_id
-
-    def _redact(self, event_id: str) -> None:
-        conn = psycopg2.connect(self.database_url)
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO redactions (event_id, redacts) VALUES (%s, %s)",
-                    (f"$redaction_{uuid.uuid4().hex}", event_id),
-                )
             conn.commit()
         finally:
             conn.close()
@@ -336,12 +322,6 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
         # A record in a course that is not Protected (a seat claimed in an
         # ordinary course) does not manage them.
         self._set_managed(kid, "managed", protected=False)
-        self.assertIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
-
-        # A course whose Protected setting was redacted no longer manages them.
-        event_id = self._set_managed(kid, "managed")
-        self.assertNotIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
-        self._redact(event_id)
         self.assertIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
 
     async def test_whitelisted_requester_sees_all(self) -> None:
