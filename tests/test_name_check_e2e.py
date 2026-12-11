@@ -16,7 +16,11 @@ from synapse_pangea_chat.moderation.refusal import AUTOMATED_FIELD, REASON_FIELD
 from synapse_pangea_chat.name_checks.hook import NAME_REFUSED_RULE
 
 from .base_e2e import BaseSynapseE2ETest
-from .mock_moderation_server import FLAG_MARKER, MockModerationServer
+from .mock_moderation_server import (
+    FLAG_MARKER,
+    JUDGE_MARKER,
+    MockModerationServer,
+)
 
 
 class TestNameCheckE2E(BaseSynapseE2ETest):
@@ -84,6 +88,29 @@ class TestNameCheckE2E(BaseSynapseE2ETest):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self._name(user_id), "Ana Lucía")
         self.assertIn("Ana Lucía", self.mock_moderation.seen_texts)
+
+    async def test_names_only_check_refuses_what_scores_pass(self) -> None:
+        await self._checked_homeserver()
+        user_id, token = await self.new_user("judged")
+        self.assertEqual(self._set_name(user_id, token, "Ana").status_code, 200)
+
+        response = self._set_name(user_id, token, f"{JUDGE_MARKER} Bob")
+
+        self.assertEqual(response.status_code, 403, response.text)
+        self.assertEqual(response.json()[REASON_FIELD], NAME_REFUSED_RULE)
+        self.assertEqual(self._name(user_id), "Ana")
+        self.assertIn(
+            (f"{JUDGE_MARKER} Bob", "display_name"), self.mock_moderation.seen_names
+        )
+
+    async def test_names_only_check_judges_a_username(self) -> None:
+        await self._checked_homeserver()
+        await self.new_user("erin")  # control: a clean username registers
+        with self.assertRaisesRegex(AssertionError, "Rate limited"):
+            await self.new_user(f"{JUDGE_MARKER.lower()}_erin")
+        self.assertTrue(
+            any(kind == "username" for _, kind in self.mock_moderation.seen_names)
+        )
 
     async def test_name_saves_on_word_lists_during_an_outage(self) -> None:
         await self._checked_homeserver()

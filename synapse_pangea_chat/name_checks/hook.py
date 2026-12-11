@@ -47,7 +47,12 @@ from typing import (
 from synapse.api.errors import Codes, SynapseError
 from synapse.handlers.profile import MAX_DISPLAYNAME_LEN, ProfileHandler
 
-from synapse_pangea_chat.moderation.choreo_client import moderate_text
+from synapse_pangea_chat.moderation.choreo_client import (
+    NAME_CHECK_NOT_CHECKED,
+    NAME_CHECK_REFUSED,
+    check_name,
+    moderate_text,
+)
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
 from synapse_pangea_chat.moderation.log_safety import report_failure
 from synapse_pangea_chat.moderation.refusal import AUTOMATED_FIELD, REASON_FIELD
@@ -132,6 +137,15 @@ class NameChecksConfigProtocol(Protocol):
 Moderate = Callable[[str], Awaitable[Optional[Mapping[str, Any]]]]
 """One moderation call: the service's result, or None when it gave no verdict."""
 
+#: What a name is, for `/choreo/name_check`: a username carries `_` and `.`
+#: where a display name has spaces.
+DISPLAY_NAME = "display_name"
+USERNAME = "username"
+
+JudgeName = Callable[[str, str], Awaitable[Optional[Mapping[str, Any]]]]
+"""One `/choreo/name_check` call for (name, kind): `{"verdict", "reason"}`
+with a verdict of allowed or refused, or None when it gave no verdict."""
+
 
 class NameRefusedError(SynapseError):
     """The standard endpoint's answer to a refused name: 403 M_FORBIDDEN,
@@ -148,22 +162,26 @@ class NameRefusedError(SynapseError):
 
 
 class NameChecker:
-    """Decides one name: the word lists first, then moderation's scores."""
+    """Decides one name: the word lists, then moderation's scores, then the
+    choreographer's check written for names. The first to refuse decides."""
 
     def __init__(
         self,
         *,
         moderate: Moderate,
+        judge: JudgeName,
         score_limits: Mapping[str, float],
         refuse_on_full_word_list: bool,
         phone_regions: Iterable[str],
     ) -> None:
         self._moderate = moderate
+        self._judge = judge
         self._score_limits = dict(score_limits)
         self._refuse_on_full_word_list = refuse_on_full_word_list
         self._phone_regions = list(phone_regions)
 
-    async def verdict(self, name: str) -> NameVerdict:
+    async def verdict(self, name: str, kind: str) -> NameVerdict:
+        """`kind` is `DISPLAY_NAME` or `USERNAME`."""
         listed = word_list_verdict(
             name,
             phone_regions=self._phone_regions,
@@ -171,20 +189,31 @@ class NameChecker:
         )
         if listed is not None:
             return listed
-        result = await self._moderate(name)
-        if result is None:
+        scored = await self._moderate(name)
+        if scored is not None:
+            by_score = score_verdict(scored, self._score_limits)
+            if by_score.refused:
+                return by_score
+        judged = await self._judge(name, kind)
+        if judged is not None and judged["verdict"] == NAME_CHECK_REFUSED:
+            if judged["reason"] == "self_harm":
+                return NameVerdict.REFUSED_NAME_CHECK_SELF_HARM
+            return NameVerdict.REFUSED_NAME_CHECK
+        if scored is None or judged is None:
+            # Something that should have looked at the name did not; what
+            # did look passed it.
             return NameVerdict.ALLOWED_UNVERIFIED
-        return score_verdict(result, self._score_limits)
+        return NameVerdict.ALLOWED
 
     async def reported_verdict(self, name: str, *, kind: str) -> NameVerdict:
         """`verdict`, with the outage path reported and a refusal logged by
         its code. Never logs or reports the name or the account."""
-        verdict = await self.verdict(name)
+        verdict = await self.verdict(name, kind)
         if verdict is NameVerdict.ALLOWED_UNVERIFIED:
             report_failure(
                 "name_check_unverified",
-                "Name check: moderation gave no verdict; name saved on the "
-                "word lists alone",
+                "Name check: a moderation check gave no verdict; name saved "
+                "on the checks that answered",
                 level="warning",
             )
         if verdict.refused:
@@ -193,7 +222,7 @@ class NameChecker:
 
     async def require_allowed(self, name: str) -> None:
         """Raise `NameRefusedError` for a refused display name."""
-        if (await self.reported_verdict(name, kind="display name")).refused:
+        if (await self.reported_verdict(name, kind=DISPLAY_NAME)).refused:
             raise NameRefusedError()
 
 
@@ -230,6 +259,37 @@ def choreo_moderate(
         return result
 
     return moderate
+
+
+def choreo_judge_name(
+    *, agent: Any, clock: Any, base_url: str, access_token: str, timeout_seconds: float
+) -> JudgeName:
+    """The choreographer's check written for names, with no verdict on any
+    failure or on `not_checked`. Like `choreo_moderate`, called directly so
+    name saves stay out of chat's moderation metrics and breaker."""
+
+    async def judge(name: str, kind: str) -> Optional[Mapping[str, Any]]:
+        try:
+            result = await check_name(
+                name,
+                kind,
+                base_url=base_url,
+                access_token=access_token,
+                agent=agent,
+                clock=clock,
+                timeout_seconds=timeout_seconds,
+            )
+        # silent-ok: no verdict is the documented outage path; the caller saves on the checks that answered and reports it
+        except Exception as exc:
+            reraise_if_cancelled(exc)
+            logger.warning("name check call failed (%s)", type(exc).__name__)
+            return None
+        if result["verdict"] == NAME_CHECK_NOT_CHECKED:
+            # No model judged the name: no verdict, not a clean one.
+            return None
+        return result
+
+    return judge
 
 
 def configure_name_checks(
@@ -272,6 +332,13 @@ def configure_name_checks(
         )
     checker = NameChecker(
         moderate=choreo_moderate(
+            agent=api.http_client.agent,
+            clock=api._hs.get_clock(),
+            base_url=config.moderation_choreo_base_url,
+            access_token=config.moderation_choreo_access_token,
+            timeout_seconds=config.name_checks_request_timeout_seconds,
+        ),
+        judge=choreo_judge_name(
             agent=api.http_client.agent,
             clock=api._hs.get_clock(),
             base_url=config.moderation_choreo_base_url,

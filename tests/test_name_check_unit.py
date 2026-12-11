@@ -12,7 +12,7 @@ import pathlib
 import re
 import unittest
 from types import SimpleNamespace
-from typing import Any, Dict, List, Mapping, Optional, Set
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 from unittest.mock import patch
 
 import synapse
@@ -25,11 +25,14 @@ from synapse_pangea_chat.moderation.refusal import AUTOMATED_FIELD, REASON_FIELD
 from synapse_pangea_chat.moderation.tier1_prefilter import Tier1RuleError
 from synapse_pangea_chat.name_checks.hook import (
     AUDITED_SYNAPSE_VERSION,
+    DISPLAY_NAME,
     DISPLAYNAME_FIELD,
     NAME_REFUSED_MESSAGE,
     NAME_REFUSED_RULE,
+    USERNAME,
     NameChecker,
     NameRefusedError,
+    choreo_judge_name,
     choreo_moderate,
     configure_name_checks,
     install_name_check_patch,
@@ -79,9 +82,27 @@ class FakeModerate:
         return self.result
 
 
-def _checker(result: Optional[Mapping[str, Any]], **kwargs: Any) -> NameChecker:
+ALLOWED_JUDGEMENT: Mapping[str, Any] = {"verdict": "allowed", "reason": None}
+
+
+class FakeJudge:
+    def __init__(self, result: Optional[Mapping[str, Any]]) -> None:
+        self.result = result
+        self.calls: List[Tuple[str, str]] = []
+
+    async def __call__(self, name: str, kind: str) -> Optional[Mapping[str, Any]]:
+        self.calls.append((name, kind))
+        return self.result
+
+
+def _checker(
+    result: Optional[Mapping[str, Any]],
+    judged: Optional[Mapping[str, Any]] = ALLOWED_JUDGEMENT,
+    **kwargs: Any,
+) -> NameChecker:
     return NameChecker(
         moderate=FakeModerate(result),
+        judge=FakeJudge(judged),
         score_limits=kwargs.get("score_limits", DEFAULT_SCORE_LIMITS),
         refuse_on_full_word_list=kwargs.get("refuse_on_full_word_list", True),
         phone_regions=["US"],
@@ -203,9 +224,11 @@ class TestNameChecker(unittest.IsolatedAsyncioTestCase):
     async def test_word_list_refusal_skips_moderation(self) -> None:
         checker = _checker(_scores())
         self.assertEqual(
-            await checker.verdict(PHONE_NAME), NameVerdict.REFUSED_SHORT_LIST
+            await checker.verdict(PHONE_NAME, DISPLAY_NAME),
+            NameVerdict.REFUSED_SHORT_LIST,
         )
         self.assertEqual(checker._moderate.calls, [])  # type: ignore[attr-defined]
+        self.assertEqual(checker._judge.calls, [])  # type: ignore[attr-defined]
 
     async def test_score_refusal_raises_forbidden_with_reason_fields(self) -> None:
         checker = _checker(_scores(hate=0.9))
@@ -229,6 +252,106 @@ class TestNameChecker(unittest.IsolatedAsyncioTestCase):
             await checker.require_allowed("Ana")
         report.assert_called_once()
         self.assertEqual(report.call_args.args[0], "name_check_unverified")
+
+
+class TestNamesOnlyCheck(unittest.IsolatedAsyncioTestCase):
+    """The choreographer's check written for names runs third (client#10023,
+    2-step-choreographer#3677)."""
+
+    async def test_refusal_after_clean_scores(self) -> None:
+        checker = _checker(_scores(), {"verdict": "refused", "reason": "insult"})
+        self.assertIs(
+            await checker.verdict("Ana", DISPLAY_NAME), NameVerdict.REFUSED_NAME_CHECK
+        )
+        with self.assertRaises(NameRefusedError):
+            await checker.require_allowed("Ana")
+
+    async def test_self_harm_refusal_is_kept_apart(self) -> None:
+        checker = _checker(_scores(), {"verdict": "refused", "reason": "self_harm"})
+        verdict = await checker.verdict("Ana", DISPLAY_NAME)
+        self.assertIs(verdict, NameVerdict.REFUSED_NAME_CHECK_SELF_HARM)
+        self.assertTrue(verdict.refused)
+
+    async def test_score_refusal_skips_the_check(self) -> None:
+        checker = _checker(_scores(hate=0.9))
+        await checker.verdict("Ana", DISPLAY_NAME)
+        self.assertEqual(checker._judge.calls, [])  # type: ignore[attr-defined]
+
+    async def test_check_is_told_the_kind(self) -> None:
+        checker = _checker(_scores())
+        self.assertIs(await checker.verdict("ana b", USERNAME), NameVerdict.ALLOWED)
+        self.assertEqual(
+            checker._judge.calls, [("ana b", USERNAME)]  # type: ignore[attr-defined]
+        )
+
+    async def test_no_check_verdict_saves_and_reports(self) -> None:
+        checker = _checker(_scores(), None)
+        with patch(f"{HOOK}.report_failure") as report:
+            await checker.require_allowed("Ana")
+        report.assert_called_once()
+        self.assertEqual(report.call_args.args[0], "name_check_unverified")
+
+    async def test_no_scores_but_check_refuses(self) -> None:
+        checker = _checker(None, {"verdict": "refused", "reason": "hate"})
+        self.assertIs(
+            await checker.verdict("Ana", DISPLAY_NAME), NameVerdict.REFUSED_NAME_CHECK
+        )
+
+
+class TestChoreoJudgeName(unittest.IsolatedAsyncioTestCase):
+    def _judge(self):
+        return choreo_judge_name(
+            agent=None,
+            clock=None,
+            base_url="https://choreo.example.test",
+            access_token="t",
+            timeout_seconds=5.0,
+        )
+
+    async def test_failure_is_no_verdict(self) -> None:
+        with patch(f"{HOOK}.check_name", side_effect=RuntimeError("down")):
+            self.assertIsNone(await self._judge()("Ana", DISPLAY_NAME))
+
+    async def test_not_checked_is_no_verdict(self) -> None:
+        async def unchecked(*_a: Any, **_k: Any) -> dict:
+            return {"verdict": "not_checked", "reason": None}
+
+        with patch(f"{HOOK}.check_name", side_effect=unchecked):
+            self.assertIsNone(await self._judge()("Ana", DISPLAY_NAME))
+
+    async def test_refusal_is_returned(self) -> None:
+        async def refused(*_a: Any, **_k: Any) -> dict:
+            return {"verdict": "refused", "reason": "sexual"}
+
+        with patch(f"{HOOK}.check_name", side_effect=refused):
+            self.assertEqual(
+                await self._judge()("Ana", DISPLAY_NAME),
+                {"verdict": "refused", "reason": "sexual"},
+            )
+
+
+class TestNameCheckShape(unittest.TestCase):
+    def test_vocabulary_is_enforced(self) -> None:
+        from synapse_pangea_chat.moderation.choreo_client import (
+            ModerationCheckError,
+            _validated_name_check,
+        )
+
+        self.assertEqual(
+            _validated_name_check({"verdict": "allowed", "reason": None}),
+            {"verdict": "allowed", "reason": None},
+        )
+        bad: object
+        for bad in (
+            [],
+            {},
+            {"verdict": "ok"},
+            {"verdict": "refused"},
+            {"verdict": "refused", "reason": "rude"},
+            {"verdict": "allowed", "reason": "insult"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ModerationCheckError):
+                _validated_name_check(bad)
 
 
 class TestChoreoModerate(unittest.IsolatedAsyncioTestCase):

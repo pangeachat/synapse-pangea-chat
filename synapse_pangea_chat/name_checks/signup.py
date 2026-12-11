@@ -25,7 +25,12 @@ from synapse.types import UserID
 
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
 from synapse_pangea_chat.moderation.log_safety import report_failure
-from synapse_pangea_chat.name_checks.hook import NameChecker, NameRefusedError
+from synapse_pangea_chat.name_checks.hook import (
+    DISPLAY_NAME,
+    USERNAME,
+    NameChecker,
+    NameRefusedError,
+)
 
 #: The separators a localpart may use between words, read as spaces so the
 #: word lists see "mike_hawk" as two words.
@@ -44,7 +49,7 @@ async def username_refused(checker: NameChecker, localpart: str) -> bool:
     if not text:
         return False
     try:
-        verdict = await checker.reported_verdict(text, kind="username")
+        verdict = await checker.reported_verdict(text, kind=USERNAME)
     # silent-ok: a failed check must not stop a sign-up; reported to Sentry
     except Exception as exc:
         reraise_if_cancelled(exc)
@@ -103,9 +108,7 @@ class SignupNameChecks:
         if not name or not name.strip() or name == user_id.localpart:
             # No name, or the username, which the spam check already judged.
             return
-        verdict = await self._checker.reported_verdict(
-            name.strip(), kind="sign-up display name"
-        )
+        verdict = await self._checker.reported_verdict(name.strip(), kind=DISPLAY_NAME)
         if not verdict.refused:
             return
         try:

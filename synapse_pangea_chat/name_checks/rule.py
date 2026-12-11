@@ -1,4 +1,5 @@
-"""Which display names are refused: the word lists, then the moderation scores.
+"""Which display names are refused: the word lists, then the moderation scores
+(the choreographer's names-only check runs after these; see `hook.py`).
 
 Design: .github/instructions/name-checks.instructions.md. The limits below are
 the first proposal from the client#10023 trial and wait on moderation's owner;
@@ -60,6 +61,11 @@ class NameVerdict(enum.Enum):
     REFUSED_SHORT_LIST = "refused_short_list"
     REFUSED_FULL_LIST = "refused_full_list"
     REFUSED_SCORE = "refused_score"
+    #: The choreographer's check written for names (`/choreo/name_check`).
+    REFUSED_NAME_CHECK = "refused_name_check"
+    #: The same check, for a name that reads as self-harm: kept apart so the
+    #: Safety-page incident (synapse-pangea-chat#455) can tell it from the rest.
+    REFUSED_NAME_CHECK_SELF_HARM = "refused_name_check_self_harm"
 
     @property
     def refused(self) -> bool:
