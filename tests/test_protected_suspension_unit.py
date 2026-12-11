@@ -273,6 +273,16 @@ class TestWhoMaySuspendWhom(_SuspensionBase):
             [a for _, _, a, _ in await self.actions()], ["suspended", "reinstated"]
         )
 
+    async def test_a_graduation_between_the_check_and_the_write_refuses(self):
+        # The route checks management first; the transaction reads it again,
+        # so a course that graduated the student meanwhile changes nothing.
+        await self.suspend(TEACHER)
+        await self.store.graduate(ROOM, [STUDENT], TEACHER, 5)
+        with patch.object(Suspensions, "_manages", return_value=True):
+            status, _ = await self.reinstate(TEACHER)
+        self.assertEqual(status, 404)
+        self.assertEqual(await self.native.suspended_now(), {STUDENT})
+
     async def test_a_malformed_body_is_refused(self):
         for body in (
             {"room_id": ROOM, "user_id": STUDENT},

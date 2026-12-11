@@ -1025,14 +1025,16 @@ class StudentInvitationStore:
         flag: "SuspensionFlag",
         *,
         detail: Optional[str] = None,
+        managing: bool = True,
     ) -> str:
         """Suspend or reinstate ``user_id`` for this course in one transaction:
         Synapse's own flag (``flag``), the course's row and the history row,
         so no two concurrent changes, on any process, leave them apart.
 
         Returns ``SUSPENDED_NOW`` or ``REINSTATED_NOW`` when it changed,
-        ``UNCHANGED`` when it already was so, ``NOT_MANAGED`` (suspending a
-        student this course does not manage now) or ``BY_PANGEA`` (the flag is
+        ``UNCHANGED`` when it already was so, ``NOT_MANAGED`` (this course
+        does not manage the student now, read in the transaction; graduation
+        ending a suspension passes ``managing=False``) or ``BY_PANGEA`` (the flag is
         set with no course's row: the team's, not a course's to change)."""
         await self.ensure()
 
@@ -1042,7 +1044,7 @@ class StudentInvitationStore:
             if row is None and flagged:
                 return BY_PANGEA
             record = _record(txn, user_id, room_id)
-            if suspended and (record is None or record["status"] != MANAGED):
+            if managing and (record is None or record["status"] != MANAGED):
                 return NOT_MANAGED
             if (row is not None) == suspended and flagged == suspended:
                 return UNCHANGED
