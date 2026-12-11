@@ -300,7 +300,7 @@ def register_student_invitations(
     # Protected courses: the event and directory rules and the controls on
     # every process; the membership records once, on the main process (the
     # hook fires on every process that sees the event).
-    ProtectedRules(api)
+    ProtectedRules(api, store, admins)
     controls.register()
     if api.worker_name is None:
         joins = ManagedMembership(
