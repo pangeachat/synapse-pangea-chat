@@ -46,6 +46,16 @@ from synapse_pangea_chat.student_invitations.rooms import (
 )
 from synapse_pangea_chat.student_invitations.scheduled_send import ScheduledInvites
 from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
+from synapse_pangea_chat.student_invitations.suspended_message import (
+    ROUTE as SUSPENDED_MESSAGE_ROUTE,
+)
+from synapse_pangea_chat.student_invitations.suspended_message import (
+    SuspendedMessageRoute,
+    SuspendedMessages,
+    SynapseRoomReads,
+    SynapseSender,
+    support_accounts,
+)
 from synapse_pangea_chat.student_invitations.suspension import Suspensions
 from synapse_pangea_chat.student_invitations.verified_educators import (
     VerifiedEducators,
@@ -289,6 +299,33 @@ def register_student_invitations(
                 ),
             ),
         )
+    # A suspended student's plain text to a managing course's admin or
+    # Pangea support (#1054, suspended_message.py). Its handler takes the
+    # whole requester, so it is not in the table above.
+    burst, seconds = limit_for(
+        config.student_invitation_rate_limits, SUSPENDED_MESSAGE_ROUTE
+    )
+    suspended_messages = SuspendedMessages(
+        is_suspended=suspensions.is_suspended,
+        managing=controls.managing,
+        is_course_admin=admins.is_course_admin,
+        support=support_accounts(config.protected_courses_always_reachable),
+        rooms=SynapseRoomReads(api),
+        sender=SynapseSender(api),
+    )
+    api.register_web_resource(
+        path=PREFIX + "course_management/suspended_message",
+        resource=SuspendedMessageRoute(
+            homeserver,
+            SUSPENDED_MESSAGE_ROUTE,
+            "POST",
+            "student",
+            suspended_messages.send,
+            SlidingWindowRateLimiter(
+                requests_per_burst=burst, burst_duration_seconds=seconds
+            ),
+        ),
+    )
     # S1 open: `student_invitations/{invitation_id}/open`. The fixed routes
     # above become children of this root, so only other segments reach it.
     burst, seconds = limit_for(

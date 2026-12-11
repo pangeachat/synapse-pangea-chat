@@ -49,6 +49,9 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     "course_management_suspend": (30, 60),
     # The app reads it with /mine; the choreographer per AI request, cached.
     "course_management_suspension": (120, 60),
+    # A suspended student's messages to a course admin or support; Synapse's
+    # own message limit applies too.
+    "course_management_suspended_message": (10, 60),
     # Canvas (CONTRACTS C5 L1-L2, C2 T10-T11). The link step may come without
     # a token (a bound ticket), so it counts per client IP.
     "lti_link": (30, 60),
