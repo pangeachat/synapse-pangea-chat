@@ -5,11 +5,13 @@ instance with the ``PangeaChat`` module loaded.
 """
 
 import asyncio
+import json
 import logging
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
+import psycopg2
 import requests
 
 from .base_e2e import BaseSynapseE2ETest
@@ -161,6 +163,46 @@ class UserDirectorySearchHelpers:
         )
         self.assertEqual(resp.status_code, 200, resp.text)
 
+    def _set_managed(
+        self, user_id: str, status: Optional[str], *, protected: bool = True
+    ) -> None:
+        """Write (or, with None, delete) the student's managed record, in a
+        course whose management state says ``protected``."""
+        course = f"!course_{uuid.uuid4().hex[:8]}:my.domain.name"
+        event_id = f"$mgmt_{uuid.uuid4().hex}"
+        content = json.dumps(
+            {"type": "pangea.course_management", "content": {"protected": protected}}
+        )
+        conn = psycopg2.connect(self.database_url)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM pangea_managed_account WHERE user_id = %s",
+                    (user_id,),
+                )
+                if status is not None:
+                    cur.execute(
+                        "INSERT INTO event_json"
+                        " (event_id, room_id, internal_metadata, json)"
+                        " VALUES (%s, %s, '{}', %s)",
+                        (event_id, course, content),
+                    )
+                    cur.execute(
+                        "INSERT INTO current_state_events"
+                        " (event_id, room_id, type, state_key)"
+                        " VALUES (%s, %s, 'pangea.course_management', '')",
+                        (event_id, course),
+                    )
+                    cur.execute(
+                        "INSERT INTO pangea_managed_account"
+                        " (user_id, course_room_id, created_at_ms, status)"
+                        " VALUES (%s, %s, 1, %s)",
+                        (user_id, course, status),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+
 
 class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2ETest):
     """Tests for ``POST /_synapse/client/pangea/v1/user_directory/search``."""
@@ -238,6 +280,49 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
             nudge_room_id=room_id,
         )
         self.assertIn(user_b, results_after)
+
+    async def test_managed_student_found_only_through_a_shared_room(self) -> None:
+        await self.homeserver(
+            module_config=_module_config(),
+            synapse_config_overrides=_SYNAPSE_CONFIG,
+        )
+        (kid, kid_token) = await self.new_user("kidM")
+        (_, stranger_token) = await self.new_user("strangerM")
+        (_, classmate_token) = await self.new_user("classmateM")
+        await self._set_public(kid, True, kid_token)
+        self.assertIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
+
+        self._set_managed(kid, "managed")
+        self.assertNotIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
+
+        resp = requests.post(
+            f"{self.server_url}/_matrix/client/v3/createRoom",
+            headers={"Authorization": f"Bearer {kid_token}"},
+            json={"preset": "public_chat"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        room_id = resp.json()["room_id"]
+        requests.post(
+            f"{self.server_url}/_matrix/client/v3/join/{room_id}",
+            headers={"Authorization": f"Bearer {classmate_token}"},
+        )
+        found = await self._search_user_ids_with_retry(
+            self._term("kidM"),
+            classmate_token,
+            required_user_ids=[kid],
+            nudge_room_id=room_id,
+        )
+        self.assertIn(kid, found)
+        self.assertNotIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
+
+        # Graduated: their own setting decides again.
+        self._set_managed(kid, "graduated")
+        self.assertIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
+
+        # A record in a course that is not Protected (a seat claimed in an
+        # ordinary course) does not manage them.
+        self._set_managed(kid, "managed", protected=False)
+        self.assertIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
 
     async def test_whitelisted_requester_sees_all(self) -> None:
         await self.homeserver(
@@ -364,6 +449,8 @@ class TestUserDirectorySearchWhitelistedCandidate(
         (bot_user, _) = await self.new_user("bot")
         (other_bot_user, _) = await self.new_user("botfriend")
         (_, searcher_token) = await self.new_user("candidate_searcher")
+        # Managed, and still visible: the allowlist wins.
+        self._set_managed(bot_user, "managed")
 
         results = await self._search_user_ids_with_retry(
             self._term("bot"),

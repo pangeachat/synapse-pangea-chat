@@ -36,6 +36,26 @@ _SHARED_ROOM_CONDITION = """
     )
 """
 
+# A Protected course manages the candidate: whatever their profile setting,
+# they are found only through a shared room (managed-accounts.instructions.md:
+# the app hides the public profile for a managed student). The same rule as
+# ``Controls.is_managed``: a managed record whose course is Protected now. A
+# record is also kept for a seat claimed in an ordinary course, and a course
+# can stop being Protected, so the course's state is read too. Its management
+# event cannot be redacted (``ProtectedRules.check_event_allowed``).
+_MANAGED_CONDITION = """
+    EXISTS (
+        SELECT 1 FROM pangea_managed_account ma
+        INNER JOIN current_state_events cse
+            ON cse.room_id = ma.course_room_id
+            AND cse.type = 'pangea.course_management'
+            AND cse.state_key = ''
+        INNER JOIN event_json ej ON ej.event_id = cse.event_id
+        WHERE ma.user_id = d.user_id
+          AND ma.status = 'managed'
+          AND (ej.json::jsonb -> 'content' -> 'protected') = 'true'::jsonb
+    )
+"""
 # ── tsquery helpers ──────────────────────────────────────────────────
 
 
@@ -253,6 +273,7 @@ async def _search_filtered(
     * Local + public attribute ``true``: always visible.
     * Local + missing public attribute: behaviour set by config flag.
     * Local + private (public != true): visible only via shared rooms.
+    * A managed student: visible only via shared rooms, whatever the above.
     """
     account_data_type = public_attribute_json_path[0]
     json_expr = _build_json_extraction_expr(public_attribute_json_path)
@@ -301,6 +322,14 @@ async def _search_filtered(
                 AND ({_SHARED_ROOM_CONDITION})
             )
           )
+          -- A managed student, only through a shared room; the candidate
+          -- allowlist and remote users still win, as in LimitUserDirectory.
+          AND (
+            {candidate_user_id_condition}
+            OR d.user_id NOT LIKE ?
+            OR NOT {_MANAGED_CONDITION}
+            OR ({_SHARED_ROOM_CONDITION})
+          )
         {_ORDER_BY}
         LIMIT ?
     """
@@ -319,6 +348,13 @@ async def _search_filtered(
         args.append(requester_id)
 
     # Params for the private-users shared-room condition
+    args.append(requester_id)
+    args.append(requester_id)
+
+    # Params for the managed-student condition: the allowlist, the local
+    # pattern, then the shared-room check
+    args.extend(whitelist_candidate_user_id_patterns)
+    args.append(local_pattern)
     args.append(requester_id)
     args.append(requester_id)
 
