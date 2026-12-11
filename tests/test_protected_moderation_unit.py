@@ -17,6 +17,7 @@ from synapse_pangea_chat.moderation.incidents import (
     Incident,
 )
 from synapse_pangea_chat.moderation.recorder import IncidentRecorder
+from synapse_pangea_chat.moderation.room_names import RoomSnapshot
 
 STUDENT = "@student:hs"
 OTHER = "@other:hs"
@@ -58,8 +59,8 @@ class _Courses:
 
 
 class _Names:
-    async def label(self, room_id: str, subject_id: Any, position: int) -> str:
-        return "Chat"
+    async def snapshot(self, room_id: str, subject_id: Any, position: int) -> Any:
+        return RoomSnapshot(name="Chat")
 
 
 async def _managing(user_id: str) -> Tuple[str, ...]:

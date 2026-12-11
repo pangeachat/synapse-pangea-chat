@@ -219,6 +219,25 @@
                 "null"
               ]
             },
+            "room_members": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 20,
+              "description": "Optional. A private chat's (no m.room.name) joined members when the incident happened, as Matrix ids, the subject first, at most 20. null or absent: a named room, or not recorded (an older incident); never 'nobody'."
+            },
+            "room_member_count": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "description": "Optional. How many were joined, which can exceed the room_members list. null exactly when room_members is."
+            },
             "event_id": {
               "type": [
                 "string",
@@ -516,6 +535,12 @@
         "reporter_id": null,
         "room_id": "!dm:pangea.chat",
         "room_name": null,
+        "room_members": [
+          "@student:pangea.chat",
+          "@friend:pangea.chat",
+          "@other:pangea.chat"
+        ],
+        "room_member_count": 3,
         "event_id": "$flagged",
         "categories": [
           "harassment"

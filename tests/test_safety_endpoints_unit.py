@@ -251,11 +251,25 @@ class TestReportSnapshot(ReportCase):
         self.assertEqual(row.text, "you are awful")
         self.assertEqual(row.reason, "this is bullying")
         self.assertEqual(row.room_name, "Week 3 chat")
+        self.assertIsNone(row.room_members, "a named chat records only its name")
         self.assertEqual(
             row.course_ids,
             (COURSE_A,),
             "a report reached a course other than the chat's",
         )
+
+    async def test_a_report_in_a_private_chat_records_who_was_in_it(self) -> None:
+        handler = ReportHandler(
+            self.hs, self.store, self.world.courses(), _classroom().room_names()
+        )
+        status, payload = await handler.report(
+            UserID.from_string(TEACHER), _report_body()
+        )
+        self.assertEqual(status, 200)
+        row = await self.store.get(payload["incident_id"])
+        assert row is not None
+        self.assertEqual(row.room_members, (STUDENT, TEACHER))
+        self.assertEqual(row.room_member_count, 2)
 
     async def test_a_report_in_a_course_chat_reaches_only_that_course(
         self,
@@ -468,6 +482,8 @@ class TestReadIsCourseAdminsOnly(unittest.IsolatedAsyncioTestCase):
                 "reporter_id",
                 "room_id",
                 "room_name",
+                "room_members",
+                "room_member_count",
                 "event_id",
                 "categories",
                 "self_harm",
@@ -755,6 +771,21 @@ class TestBackfill(StartupCase):
             (event_id, ROOM, disposition, category, 500, "claim"),
         )
         self.hs.store.db_pool.connection.commit()
+
+    async def test_a_legacy_decision_in_a_private_chat_records_its_members_then(
+        self,
+    ) -> None:
+        sent_at = self.world.position
+        self.world.join(OUTSIDER, ROOM)
+        self._event(
+            "$msg", ROOM, sent_at, content={"msgtype": "m.text", "body": "awful"}
+        )
+        self._decision("$msg", "redacted", "harassment")
+        self.assertEqual(await self._startup().backfill(), 1)
+        row = await self.store.get("mod:$msg")
+        assert row is not None
+        self.assertEqual(row.room_members, (STUDENT, TEACHER))
+        self.assertEqual(row.room_member_count, 2)
 
     async def test_the_legacy_decisions_are_copied_with_the_courses_of_their_time(
         self,

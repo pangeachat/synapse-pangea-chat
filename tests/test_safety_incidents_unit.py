@@ -81,9 +81,12 @@ from synapse_pangea_chat.moderation.incidents import (
 )
 from synapse_pangea_chat.moderation.recorder import IncidentRecorder
 from synapse_pangea_chat.moderation.room_names import (
+    MAX_MEMBERS,
     NAME_EVENT_TYPE,
     RoomNames,
+    RoomSnapshot,
     label_from_state,
+    snapshot_from_state,
 )
 
 from .moderation_doubles import (
@@ -2207,6 +2210,155 @@ class TestRoomNames(unittest.IsolatedAsyncioTestCase):
         world = _classroom()
         world.name_error = RuntimeError("state unreadable")
         self.assertIsNone(await world.room_names().label(ROOM, STUDENT, None))
+
+
+class TestPrivateChatMembers(unittest.IsolatedAsyncioTestCase):
+    """Only a chat with no name records who was in it; a named one records
+    only its name, and a list that was not read is None, never empty."""
+
+    def _state(self, name: Optional[str], *members: str) -> Any:
+        state: Dict[Any, Any] = {}
+        if name is not None:
+            state[(NAME_EVENT_TYPE, "")] = _state_event({"name": name})
+        for user in members:
+            state[(MEMBER_EVENT_TYPE, user)] = _state_event({"membership": "join"})
+        return state
+
+    def test_a_named_chat_records_no_members(self) -> None:
+        self.assertEqual(
+            snapshot_from_state(self._state("Week 3 chat", STUDENT, TEACHER), STUDENT),
+            RoomSnapshot(name="Week 3 chat"),
+        )
+
+    def test_a_private_chat_records_its_members_subject_first(self) -> None:
+        snap = snapshot_from_state(
+            self._state(None, TEACHER, OUTSIDER, STUDENT), STUDENT
+        )
+        self.assertIsNone(snap.name, "a group of three keeps no direct-chat label")
+        self.assertEqual(snap.members, (STUDENT, OUTSIDER, TEACHER))
+        self.assertEqual(snap.member_count, 3)
+
+    def test_a_direct_chat_keeps_its_label_and_records_both(self) -> None:
+        snap = snapshot_from_state(self._state("  ", STUDENT, TEACHER), STUDENT)
+        self.assertEqual(snap.name, f"Direct chat with {TEACHER}")
+        self.assertEqual(snap.members, (STUDENT, TEACHER))
+        self.assertEqual(snap.member_count, 2)
+
+    def test_only_joined_members_count(self) -> None:
+        state = self._state(None, STUDENT, TEACHER)
+        state[(MEMBER_EVENT_TYPE, OUTSIDER)] = _state_event({"membership": "leave"})
+        self.assertEqual(
+            snapshot_from_state(state, STUDENT).members, (STUDENT, TEACHER)
+        )
+
+    def test_a_large_chat_is_capped_and_counted(self) -> None:
+        others = [f"@u{n:03d}:example.org" for n in range(MAX_MEMBERS + 5)]
+        snap = snapshot_from_state(self._state(None, *others, STUDENT), STUDENT)
+        assert snap.members is not None
+        self.assertEqual(len(snap.members), MAX_MEMBERS)
+        self.assertEqual(snap.members[0], STUDENT, "the subject is never cut")
+        self.assertEqual(snap.member_count, MAX_MEMBERS + 6)
+
+    def test_no_members_read_is_not_recorded_never_nobody(self) -> None:
+        self.assertEqual(snapshot_from_state({}, STUDENT), RoomSnapshot())
+
+    async def test_an_unreadable_room_records_nothing(self) -> None:
+        world = _classroom()
+        world.name_error = RuntimeError("state unreadable")
+        self.assertEqual(
+            await world.room_names().snapshot(ROOM, STUDENT, None), RoomSnapshot()
+        )
+
+    async def test_members_are_read_at_the_incidents_position(self) -> None:
+        world = _classroom()
+        names = world.room_names()
+        at = world.position
+        world.join(OUTSIDER, ROOM)
+        self.assertEqual(
+            (await names.snapshot(ROOM, STUDENT, at)).members, (STUDENT, TEACHER)
+        )
+        self.assertEqual(
+            (await names.snapshot(ROOM, STUDENT, None)).members,
+            (STUDENT, OUTSIDER, TEACHER),
+        )
+
+    async def test_a_repeat_verdict_keeps_the_first_list_whole(self) -> None:
+        merged = merge_incident(
+            _incident(room_members=(STUDENT,), room_member_count=1),
+            _incident(room_members=(STUDENT, TEACHER), room_member_count=2),
+        )
+        self.assertEqual(
+            (merged.room_members, merged.room_member_count), ((STUDENT,), 1)
+        )
+        filled = merge_incident(
+            _incident(), _incident(room_members=(STUDENT, TEACHER), room_member_count=2)
+        )
+        self.assertEqual(
+            (filled.room_members, filled.room_member_count), ((STUDENT, TEACHER), 2)
+        )
+
+    async def test_a_named_rooms_incident_sends_null_members(self) -> None:
+        self.assertIsNone(_incident(room_name="Week 3 chat").to_json()["room_members"])
+
+    async def test_the_members_survive_a_round_trip(self) -> None:
+        store, _hs = _store(DbPoolDouble())
+        await store.insert(
+            _incident(room_members=(STUDENT, TEACHER), room_member_count=2)
+        )
+        row = await store.get("mod:$e1")
+        assert row is not None
+        self.assertEqual(
+            (row.room_members, row.room_member_count), ((STUDENT, TEACHER), 2)
+        )
+        await store.insert(_incident(incident_id="mod:$e2", event_id="$e2"))
+        legacy = await store.get("mod:$e2")
+        assert legacy is not None
+        self.assertIsNone(legacy.room_members, "not recorded reads as None")
+        self.assertIsNone(legacy.room_member_count)
+
+    async def test_a_table_from_before_the_columns_gains_them(self) -> None:
+        db_pool = DbPoolDouble()
+        legacy = _CREATE_INCIDENTS_SQL_BEFORE_MEMBERS
+        db_pool.connection.execute(legacy)
+        store, _hs = _store(db_pool)
+        await store.insert(_incident(room_members=(STUDENT,), room_member_count=1))
+        row = await store.get("mod:$e1")
+        assert row is not None
+        self.assertEqual(row.room_members, (STUDENT,))
+        # A second process finds the columns there and adds nothing.
+        again, _ = _store(db_pool)
+        await again.ensure_table()
+
+
+_CREATE_INCIDENTS_SQL_BEFORE_MEMBERS = """
+    CREATE TABLE pangea_safety_incidents (
+        incident_id TEXT PRIMARY KEY, source TEXT NOT NULL,
+        action TEXT NOT NULL, outcome TEXT, subject_id TEXT, reporter_id TEXT,
+        room_id TEXT NOT NULL, event_id TEXT, course_ids TEXT NOT NULL,
+        categories TEXT NOT NULL, self_harm BOOLEAN NOT NULL, rule TEXT,
+        top_score DOUBLE PRECISION, text TEXT, reason TEXT,
+        created_ms BIGINT NOT NULL, updated_ms BIGINT NOT NULL,
+        attempt_id TEXT, prior_outcome TEXT, prior_attempt_id TEXT,
+        room_name TEXT
+    )
+"""
+
+
+class TestTier2RecordsPrivateChatMembers(Tier2Case):
+    async def test_a_tier2_verdict_in_a_private_chat_stores_and_sends_members(
+        self,
+    ) -> None:
+        world = _classroom()
+        world.join(OUTSIDER, ROOM)
+        module, _api, _hs, _db = self._module(world)
+        with patch(MODERATE_TEXT, _verdict("harassment")):
+            await module._check_and_redact(_job())
+        row = await self._row(module)
+        self.assertEqual(row.room_members, (STUDENT, OUTSIDER, TEACHER))
+        self.assertEqual(row.room_member_count, 3)
+        wire = row.to_json()
+        self.assertEqual(wire["room_members"], [STUDENT, OUTSIDER, TEACHER])
+        self.assertEqual(wire["room_member_count"], 3)
 
 
 class TestIncidentsCarryTheRoomName(Tier2Case):
