@@ -54,8 +54,10 @@ Synapse's own send route gives it.
 
 The checks are read just before the send, not in one transaction with it:
 Synapse's event creation cannot share one. A room that stops qualifying in
-that moment is accepted: the chat is invite-only, so a third person needs an
-invitation from its other member, and the suspended student cannot invite.
+that moment is accepted. The chat is invite-only and the suspended student
+cannot invite, so only its other member can bring a third person in, and
+that person reads the chat's earlier messages anyway; a student who stops
+being managed in that moment is no longer a course's to pause either.
 
 Logs carry no Matrix ID, room ID or message text.
 """

@@ -15,6 +15,11 @@ An admin of any course managing the student may reinstate; graduating from
 the last managing course ends it too (``after_graduation``). A suspension
 Pangea's team set through Synapse's admin API has no row, and no course
 changes it.
+Synapse keeps one flag and the module learns of the team's changes only
+through it, so a team suspension made while a course's row exists (on top of
+the course's, or after the team lifted the course's through the admin API)
+still reads as the course's, and its admins may lift it. Accepted: the team
+suspends through the admin API rarely and can see the row.
 
 The flag, the row and the history row are written in one transaction
 (``store.set_suspended``), so concurrent changes on any process never leave
