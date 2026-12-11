@@ -26,6 +26,8 @@ The tables (SPEC §6):
   (``events.py``), written in the same transaction as each change.
 - ``pangea_managed_account_event``: the append-only managed-account ledger
   (``managed_events.py``), written with each managed record inserted.
+- ``pangea_managed_suspension``: a managed account a course suspended
+  (``suspension.py``), one row per account, deleted when reinstated.
 
 Every write that decides a claim locks the invitation row first (a no-op
 ``UPDATE``), so on Postgres's repeatable-read transactions a concurrent change
@@ -38,7 +40,18 @@ Emails never leave this file in a log line or an exception message.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+)
 
 from synapse.storage.engines import PostgresEngine
 
@@ -67,7 +80,9 @@ from synapse_pangea_chat.student_invitations.managed_events import (
     MANAGEMENT_DECLINED,
     MANAGEMENT_STARTED,
     MOVED,
+    REINSTATED,
     REMOVED,
+    SUSPENDED,
     VIA_CANVAS,
     VIA_EMAIL,
     VIA_GRANT,
@@ -140,6 +155,15 @@ SCHEMA = (
         graduated_at_ms BIGINT,
         graduation_seen_ms BIGINT,
         PRIMARY KEY (user_id, course_room_id))""",
+        # A managed account a course admin suspended, by which course, who
+        # and when (``suspension.py``). Synapse's own ``users.suspended``
+        # flag enforces it; this row says the suspension is a course's, so
+        # only a course reinstates it and graduation can end it.
+        """CREATE TABLE IF NOT EXISTS pangea_managed_suspension (
+        user_id TEXT PRIMARY KEY,
+        course_room_id TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        suspended_at_ms BIGINT NOT NULL)""",
     )
     + EVENT_SCHEMA
     + MANAGED_EVENT_SCHEMA
@@ -206,6 +230,24 @@ ASKED = "asked"
 DECLINED = "declined"
 GRADUATED = "graduated"
 EVENTS_PAGE = 100
+# ``set_suspended`` outcomes.
+SUSPENDED_NOW = "suspended"
+REINSTATED_NOW = "reinstated"
+UNCHANGED = "unchanged"
+NOT_MANAGED = "not_managed"
+BY_PANGEA = "by_pangea"
+
+
+class SuspensionFlag(Protocol):
+    """Synapse's ``users.suspended``, read and written inside a module
+    transaction (``suspension.py``)."""
+
+    def read_txn(self, txn: Any, user_id: str) -> bool:
+        ...
+
+    def set_txn(self, txn: Any, user_id: str, suspended: bool) -> None:
+        ...
+
 
 # (lti_issuer, lti_context_id, lti_user_id): a Canvas identity.
 CanvasIdentity = Tuple[str, str, str]
@@ -962,6 +1004,93 @@ class StudentInvitationStore:
             return True
 
         return await self.db.runInteraction("pangea_managed_account_move", write)
+
+    # --- suspension (suspension.py) ---
+
+    async def suspension(self, user_id: str) -> Optional[Dict[str, Any]]:
+        """The course suspension of ``user_id``: the course, who and when."""
+        await self.ensure()
+
+        def select(txn: Any) -> Optional[Dict[str, Any]]:
+            return _suspension(txn, user_id)
+
+        return await self.db.runInteraction("pangea_managed_suspension_get", select)
+
+    async def set_suspended(
+        self,
+        room_id: str,
+        user_id: str,
+        suspended: bool,
+        actor: str,
+        now_ms: int,
+        flag: "SuspensionFlag",
+        *,
+        detail: Optional[str] = None,
+        managing: bool = True,
+        unprotected: Optional[Collection[str]] = None,
+    ) -> str:
+        """Suspend or reinstate ``user_id`` for this course in one transaction:
+        Synapse's own flag (``flag``), the course's row and the history row,
+        so no two concurrent changes, on any process, leave them apart.
+
+        Returns ``SUSPENDED_NOW`` or ``REINSTATED_NOW`` when it changed,
+        ``UNCHANGED`` when it already was so, ``NOT_MANAGED`` (this course
+        does not manage the student now, read in the transaction; graduation
+        ending a suspension passes ``managing=False`` and ``unprotected``, the
+        courses whose records it read as not Protected: any other course
+        managing the student by now also answers ``NOT_MANAGED``) or
+        ``BY_PANGEA`` (the flag is
+        set with no course's row: the team's, not a course's to change)."""
+        await self.ensure()
+
+        def write(txn: Any) -> str:
+            row = _suspension(txn, user_id)
+            flagged = flag.read_txn(txn, user_id)
+            if row is None and flagged:
+                return BY_PANGEA
+            record = _record(txn, user_id, room_id)
+            if managing and (record is None or record["status"] != MANAGED):
+                return NOT_MANAGED
+            if unprotected is not None:
+                txn.execute(
+                    "SELECT course_room_id FROM pangea_managed_account"
+                    " WHERE user_id = ? AND status = 'managed'",
+                    (user_id,),
+                )
+                if any(room not in unprotected for (room,) in txn.fetchall()):
+                    return NOT_MANAGED
+            if (row is not None) == suspended and flagged == suspended:
+                return UNCHANGED
+            flag.set_txn(txn, user_id, suspended)
+            if suspended:
+                txn.execute(
+                    "INSERT INTO pangea_managed_suspension"
+                    " (user_id, course_room_id, actor, suspended_at_ms)"
+                    " VALUES (?, ?, ?, ?) ON CONFLICT (user_id) DO NOTHING",
+                    (user_id, room_id, actor, now_ms),
+                )
+            else:
+                txn.execute(
+                    "DELETE FROM pangea_managed_suspension WHERE user_id = ?",
+                    (user_id,),
+                )
+            if (row is not None) == suspended:
+                # Only the flag was out of step with the row: repaired, and
+                # nothing happened to record.
+                return UNCHANGED
+            record_managed_event(
+                txn,
+                room_id=room_id,
+                user_id=user_id,
+                actor=actor,
+                action=SUSPENDED if suspended else REINSTATED,
+                via=(record or {}).get("joined_via") or VIA_UNKNOWN,
+                now_ms=now_ms,
+                detail=detail,
+            )
+            return SUSPENDED_NOW if suspended else REINSTATED_NOW
+
+        return await self.db.runInteraction("pangea_managed_set_suspended", write)
 
     # --- writes ---
 
@@ -1786,6 +1915,17 @@ def _ledger_course_rows(txn: Any) -> None:
     )
     txn.execute("DROP TABLE pangea_managed_account_event_old")
     txn.execute(index)
+
+
+def _suspension(txn: Any, user_id: str) -> Optional[Dict[str, Any]]:
+    txn.execute(
+        "SELECT course_room_id, actor, suspended_at_ms"
+        " FROM pangea_managed_suspension WHERE user_id = ?",
+        (user_id,),
+    )
+    raw = txn.fetchone()
+    keys = ("room_id", "actor", "suspended_at_ms")
+    return dict(zip(keys, raw)) if raw is not None else None
 
 
 def _record(txn: Any, user_id: str, room_id: str) -> Optional[Dict[str, Any]]:

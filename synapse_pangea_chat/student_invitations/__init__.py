@@ -46,6 +46,17 @@ from synapse_pangea_chat.student_invitations.rooms import (
 )
 from synapse_pangea_chat.student_invitations.scheduled_send import ScheduledInvites
 from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
+from synapse_pangea_chat.student_invitations.suspended_message import (
+    ROUTE as SUSPENDED_MESSAGE_ROUTE,
+)
+from synapse_pangea_chat.student_invitations.suspended_message import (
+    SuspendedMessageRoute,
+    SuspendedMessages,
+    SynapseRoomReads,
+    SynapseSender,
+    support_accounts,
+)
+from synapse_pangea_chat.student_invitations.suspension import Suspensions
 from synapse_pangea_chat.student_invitations.verified_educators import (
     VerifiedEducators,
 )
@@ -94,7 +105,8 @@ def register_student_invitations(
         mailer=mailer,
     )
     h = handlers
-    graduation = Graduation(api, admins, store)
+    suspensions = Suspensions(api, store, admins, controls)
+    graduation = Graduation(api, admins, store, suspensions)
     share = ManagedAnalyticsShare(api, store, admins, graduation.later)
 
     def started(room_id: str, user_id: str) -> None:
@@ -114,6 +126,7 @@ def register_student_invitations(
         controls,
         graduation,
         share=share.later,
+        suspensions=suspensions,
     )
     routes: Dict[str, Tuple[str, str, str, Callable[..., Any]]] = {
         # route name: (path, method, kind, handler)
@@ -257,6 +270,19 @@ def register_student_invitations(
             "student",
             p.move,
         ),
+        # Account suspension (#1054, suspension.py).
+        "course_management_suspend": (
+            "course_management/suspend",
+            "POST",
+            "teacher",
+            suspensions.set,
+        ),
+        "course_management_suspension": (
+            "course_management/suspension",
+            "GET",
+            "student",
+            suspensions.mine,
+        ),
     }
     for name, (path, method, kind, handler) in routes.items():
         burst, seconds = limit_for(config.student_invitation_rate_limits, name)
@@ -273,6 +299,37 @@ def register_student_invitations(
                 ),
             ),
         )
+    # A suspended student's plain text to a managing course's admin or
+    # Pangea support (#1054, suspended_message.py). Its handler takes the
+    # whole requester, so it is not in the table above.
+    burst, seconds = limit_for(
+        config.student_invitation_rate_limits, SUSPENDED_MESSAGE_ROUTE
+    )
+    suspended_messages = SuspendedMessages(
+        is_suspended=suspensions.is_suspended,
+        managing=controls.managing,
+        is_course_admin=admins.is_course_admin,
+        support=support_accounts(config.protected_courses_always_reachable),
+        rooms=SynapseRoomReads(api),
+        sender=SynapseSender(api),
+    )
+    # Re-checks the room's shape at the moment Synapse authorises the send.
+    api.register_third_party_rules_callbacks(
+        check_event_allowed=suspended_messages.check_event_allowed
+    )
+    api.register_web_resource(
+        path=PREFIX + "course_management/suspended_message",
+        resource=SuspendedMessageRoute(
+            homeserver,
+            SUSPENDED_MESSAGE_ROUTE,
+            "POST",
+            "student",
+            suspended_messages.send,
+            SlidingWindowRateLimiter(
+                requests_per_burst=burst, burst_duration_seconds=seconds
+            ),
+        ),
+    )
     # S1 open: `student_invitations/{invitation_id}/open`. The fixed routes
     # above become children of this root, so only other segments reach it.
     burst, seconds = limit_for(
@@ -302,6 +359,7 @@ def register_student_invitations(
     # hook fires on every process that sees the event).
     ProtectedRules(api)
     controls.register()
+    suspensions.check()
     if api.worker_name is None:
         joins = ManagedMembership(
             api,
