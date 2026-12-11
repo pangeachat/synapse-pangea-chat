@@ -5,6 +5,7 @@ instance with the ``PangeaChat`` module loaded.
 """
 
 import asyncio
+import json
 import logging
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
@@ -240,9 +241,16 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
         )
         self.assertIn(user_b, results_after)
 
-    def _set_managed(self, user_id: str, status: Optional[str]) -> None:
-        """Write (or, with None, delete) the student's managed record, as a
-        Protected course would."""
+    def _set_managed(
+        self, user_id: str, status: Optional[str], *, protected: bool = True
+    ) -> None:
+        """Write (or, with None, delete) the student's managed record, in a
+        course whose management state says ``protected``."""
+        course = f"!course_{uuid.uuid4().hex[:8]}:my.domain.name"
+        event_id = f"$mgmt_{uuid.uuid4().hex}"
+        content = json.dumps(
+            {"type": "pangea.course_management", "content": {"protected": protected}}
+        )
         conn = psycopg2.connect(self.database_url)
         try:
             with conn.cursor() as cur:
@@ -252,10 +260,22 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
                 )
                 if status is not None:
                     cur.execute(
+                        "INSERT INTO event_json"
+                        " (event_id, room_id, internal_metadata, json)"
+                        " VALUES (%s, %s, '{}', %s)",
+                        (event_id, course, content),
+                    )
+                    cur.execute(
+                        "INSERT INTO current_state_events"
+                        " (event_id, room_id, type, state_key)"
+                        " VALUES (%s, %s, 'pangea.course_management', '')",
+                        (event_id, course),
+                    )
+                    cur.execute(
                         "INSERT INTO pangea_managed_account"
                         " (user_id, course_room_id, created_at_ms, status)"
-                        " VALUES (%s, '!course:my.domain.name', 1, %s)",
-                        (user_id, status),
+                        " VALUES (%s, %s, 1, %s)",
+                        (user_id, course, status),
                     )
             conn.commit()
         finally:
@@ -297,6 +317,11 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
 
         # Graduated: their own setting decides again.
         self._set_managed(kid, "graduated")
+        self.assertIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
+
+        # A record in a course that is not Protected (a seat claimed in an
+        # ordinary course) does not manage them.
+        self._set_managed(kid, "managed", protected=False)
         self.assertIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
 
     async def test_whitelisted_requester_sees_all(self) -> None:

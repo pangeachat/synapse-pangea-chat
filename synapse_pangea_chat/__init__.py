@@ -910,7 +910,9 @@ class PangeaChat:
         if config.limit_user_directory_public_attribute_search_path is not None:
             # TODO(phase-out): Once migration is complete, make this endpoint the
             # only supported directory search path and delete legacy callback wiring.
-            self.user_directory_search_resource = UserDirectorySearch(api, config)
+            self.user_directory_search_resource = UserDirectorySearch(
+                api, config, ensure_managed_table=self.student_invitations.store.ensure
+            )
             self._api.register_web_resource(
                 path="/_synapse/client/pangea/v1/user_directory/search",
                 resource=self.user_directory_search_resource,

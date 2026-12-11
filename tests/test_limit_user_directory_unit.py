@@ -399,3 +399,34 @@ class TestManagedStudentNotPublic(unittest.IsolatedAsyncioTestCase):
                     {"user_id": "@kid:my.server"}, "@stranger:my.server"
                 )
             )
+
+
+class TestManagedStudentMissingAttribute(unittest.IsolatedAsyncioTestCase):
+    """Managed and no public setting at all: hidden from a stranger even when
+    the config shows users with the setting missing."""
+
+    async def test_managed_student_without_the_setting_hidden(self):
+        config = _make_config(filter_if_missing=False)
+        api = _make_api(global_account_data=None, shared_room_rows=[])
+        with patch.object(api, "register_spam_checker_callbacks", MagicMock()):
+            handler = LimitUserDirectory(
+                config, api, is_managed=AsyncMock(return_value=True)
+            )
+        self.assertTrue(
+            await handler.check_username_for_spam(
+                {"user_id": "@kid:my.server"}, "@stranger:my.server"
+            )
+        )
+
+    async def test_allowlisted_candidate_still_visible_when_managed(self):
+        config = _make_config(candidate_patterns=[r"^@kid:my\.server$"])
+        api = _make_api(global_account_data=None, shared_room_rows=[])
+        with patch.object(api, "register_spam_checker_callbacks", MagicMock()):
+            handler = LimitUserDirectory(
+                config, api, is_managed=AsyncMock(return_value=True)
+            )
+        self.assertFalse(
+            await handler.check_username_for_spam(
+                {"user_id": "@kid:my.server"}, "@stranger:my.server"
+            )
+        )
