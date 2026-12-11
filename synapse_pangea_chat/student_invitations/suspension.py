@@ -1,0 +1,179 @@
+"""Suspending a managed student's account (pangeachat/.github#1054).
+
+A Protected course's admin suspends or reinstates a student that course
+manages, and nobody else: not another course's admin, not a student their
+course does not manage (or manages only by asking, or graduated), not one who
+is the course's admin. Synapse's own account suspension (MSC3823, the
+``users.suspended`` flag Synapse's admin API sets) enforces it: a suspended
+account can sign in, read, leave rooms, redact its own messages and report a
+message, and cannot send any event, join, knock, invite, create a room or
+change its profile. The module adds who may set it and the record of it.
+
+``pangea_managed_suspension`` says which course suspended the account, who
+and when; each suspend and reinstate is a row in the managed-account history.
+An admin of any course managing the student may reinstate; graduating from
+the last managing course ends it too (``after_graduation``). A suspension
+Pangea's team set through Synapse's admin API has no row, and no course
+changes it.
+
+The flag is written after the row when suspending and lifted before the row
+goes when reinstating, so a failed flag write leaves a row a retry finishes.
+"""
+
+from __future__ import annotations
+
+import inspect
+from typing import Any, Collection, Optional, Set
+
+from synapse.types import UserID
+from synapse.util.async_helpers import Linearizer
+
+from synapse_pangea_chat.student_invitations.api import (
+    FORBIDDEN,
+    NOT_FOUND,
+    Result,
+    _bad,
+    _conflict,
+    valid_room_id,
+)
+from synapse_pangea_chat.student_invitations.claim import now_ms
+from synapse_pangea_chat.student_invitations.events import SYSTEM
+from synapse_pangea_chat.student_invitations.report import report_failure
+
+NOT_PROTECTED = ("ORG.PANGEA.NOT_PROTECTED", "The course is not Protected")
+BY_PANGEA = (
+    "ORG.PANGEA.SUSPENDED_BY_PANGEA",
+    "The account was suspended by Pangea, not by a course",
+)
+UNAVAILABLE = (
+    503,
+    {
+        "error": "Could not change the account's suspension, try again",
+        "errcode": "ORG.PANGEA.SUSPENSION_UNAVAILABLE",
+    },
+)
+GRADUATED_DETAIL = "graduated"
+# Synapse's datastore methods for the flag, private to Synapse: checked at
+# startup so an upgrade that changes them stops the server instead of
+# suspending nobody. The read is ``@cached``, whose descriptor hides its
+# parameters, so only that it exists is checked.
+NATIVE = {
+    "get_user_suspended_status": (),
+    "set_user_suspended_status": ("user_id", "suspended"),
+}
+SYNAPSE_VERIFIED = "1.159.0"
+
+
+def check_native_suspension(main: Any) -> None:
+    for name, params in NATIVE.items():
+        method = getattr(main, name, None)
+        if not callable(method):
+            problem = "is missing"
+        elif tuple(inspect.signature(method).parameters)[: len(params)] != params:
+            problem = f"does not take {params}"
+        else:
+            continue
+        raise RuntimeError(
+            f"Account suspension: Synapse's datastore method {name} {problem}."
+            f" It was verified against matrix-synapse {SYNAPSE_VERIFIED}."
+        )
+
+
+def _user_id(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not UserID.is_valid(value):
+        return None
+    return value
+
+
+class Suspensions:
+    def __init__(self, api: Any, store: Any, admins: Any, controls: Any) -> None:
+        self._main = api._hs.get_datastores().main
+        self._store = store
+        self._admins = admins
+        self._controls = controls
+        self._locks = Linearizer("pangea_suspension", clock=api._hs.get_clock())
+
+    def check(self) -> None:
+        check_native_suspension(self._main)
+
+    async def is_suspended(self, user_id: str) -> bool:
+        """Synapse's flag, whoever set it. Cached by Synapse."""
+        return bool(await self._main.get_user_suspended_status(user_id))
+
+    async def suspended(self, user_ids: Collection[str]) -> Set[str]:
+        return {u for u in user_ids if await self.is_suspended(u)}
+
+    # --- the course admin's route ---
+
+    async def set(self, caller: str, body: Any) -> Result:
+        """``{"room_id", "user_id", "suspended": bool}``, with the course
+        admin's own token."""
+        args = body if isinstance(body, dict) else {}
+        room_id = valid_room_id(args.get("room_id"))
+        user_id = _user_id(args.get("user_id"))
+        wanted = args.get("suspended")
+        if room_id is None or user_id is None or not isinstance(wanted, bool):
+            return _bad("'room_id', 'user_id' and boolean 'suspended' are required")
+        if not await self._admins.is_course_admin(room_id, caller):
+            return 403, FORBIDDEN
+        if not await self._admins.is_protected(room_id):
+            return _conflict(*NOT_PROTECTED)
+        if not await self._manages(room_id, user_id):
+            return 404, NOT_FOUND
+        async with self._locks.queue(user_id):
+            record = await self._store.suspension(user_id)
+            if record is None and await self.is_suspended(user_id):
+                return _conflict(*BY_PANGEA)
+            try:
+                if wanted:
+                    if (
+                        await self._store.suspend(room_id, user_id, caller, now_ms())
+                        is None
+                    ):
+                        return 404, NOT_FOUND
+                    await self._main.set_user_suspended_status(user_id, True)
+                elif record is not None:
+                    await self._lift(room_id, user_id, caller)
+            except Exception as error:
+                report_failure("account suspension", error, room=room_id, user=user_id)
+                return UNAVAILABLE
+        return 200, {"user_id": user_id, "suspended": wanted}
+
+    async def _manages(self, room_id: str, user_id: str) -> bool:
+        """``room_id`` is a Protected course managing ``user_id``, who is not
+        its admin (its controls skip an admin)."""
+        courses = (await self._controls.managing([user_id])).get(user_id, [])
+        return any(c.room_id == room_id and not c.is_admin for c in courses)
+
+    async def _lift(
+        self, room_id: str, user_id: str, actor: str, detail: Optional[str] = None
+    ) -> None:
+        await self._main.set_user_suspended_status(user_id, False)
+        await self._store.reinstate(room_id, user_id, actor, now_ms(), detail)
+
+    # --- reads ---
+
+    async def mine(self, caller: str) -> Result:
+        """Whether the caller is suspended and, when a course did it, which,
+        so the app can say who to ask; the choreographer reads it too."""
+        suspended = await self.is_suspended(caller)
+        record = await self._store.suspension(caller) if suspended else None
+        return 200, {
+            "suspended": suspended,
+            "room_id": record["room_id"] if record is not None else None,
+        }
+
+    # --- graduation ---
+
+    async def after_graduation(self, room_id: str, user_id: str) -> None:
+        """Graduating from the last course managing the student ends a
+        course's suspension of them, recorded in the graduating course.
+        Raises on a failure; graduating again repairs it."""
+        async with self._locks.queue(user_id):
+            if await self._store.suspension(user_id) is None:
+                return
+            if (await self._controls.managing([user_id])).get(user_id):
+                return
+            record = await self._store.managed_record(user_id, room_id)
+            actor = (record or {}).get("graduated_by") or SYSTEM
+            await self._lift(room_id, user_id, actor, GRADUATED_DETAIL)

@@ -46,6 +46,7 @@ from synapse_pangea_chat.student_invitations.rooms import (
 )
 from synapse_pangea_chat.student_invitations.scheduled_send import ScheduledInvites
 from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
+from synapse_pangea_chat.student_invitations.suspension import Suspensions
 from synapse_pangea_chat.student_invitations.verified_educators import (
     VerifiedEducators,
 )
@@ -94,7 +95,8 @@ def register_student_invitations(
         mailer=mailer,
     )
     h = handlers
-    graduation = Graduation(api, admins, store)
+    suspensions = Suspensions(api, store, admins, controls)
+    graduation = Graduation(api, admins, store, suspensions)
     share = ManagedAnalyticsShare(api, store, admins, graduation.later)
 
     def started(room_id: str, user_id: str) -> None:
@@ -114,6 +116,7 @@ def register_student_invitations(
         controls,
         graduation,
         share=share.later,
+        suspensions=suspensions,
     )
     routes: Dict[str, Tuple[str, str, str, Callable[..., Any]]] = {
         # route name: (path, method, kind, handler)
@@ -257,6 +260,19 @@ def register_student_invitations(
             "student",
             p.move,
         ),
+        # Account suspension (#1054, suspension.py).
+        "course_management_suspend": (
+            "course_management/suspend",
+            "POST",
+            "teacher",
+            suspensions.set,
+        ),
+        "course_management_suspension": (
+            "course_management/suspension",
+            "GET",
+            "student",
+            suspensions.mine,
+        ),
     }
     for name, (path, method, kind, handler) in routes.items():
         burst, seconds = limit_for(config.student_invitation_rate_limits, name)
@@ -302,6 +318,7 @@ def register_student_invitations(
     # hook fires on every process that sees the event).
     ProtectedRules(api)
     controls.register()
+    suspensions.check()
     if api.worker_name is None:
         joins = ManagedMembership(
             api,

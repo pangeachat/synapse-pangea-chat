@@ -26,6 +26,8 @@ The tables (SPEC §6):
   (``events.py``), written in the same transaction as each change.
 - ``pangea_managed_account_event``: the append-only managed-account ledger
   (``managed_events.py``), written with each managed record inserted.
+- ``pangea_managed_suspension``: a managed account a course suspended
+  (``suspension.py``), one row per account, deleted when reinstated.
 
 Every write that decides a claim locks the invitation row first (a no-op
 ``UPDATE``), so on Postgres's repeatable-read transactions a concurrent change
@@ -67,7 +69,9 @@ from synapse_pangea_chat.student_invitations.managed_events import (
     MANAGEMENT_DECLINED,
     MANAGEMENT_STARTED,
     MOVED,
+    REINSTATED,
     REMOVED,
+    SUSPENDED,
     VIA_CANVAS,
     VIA_EMAIL,
     VIA_GRANT,
@@ -140,6 +144,15 @@ SCHEMA = (
         graduated_at_ms BIGINT,
         graduation_seen_ms BIGINT,
         PRIMARY KEY (user_id, course_room_id))""",
+        # A managed account a course admin suspended, by which course, who
+        # and when (``suspension.py``). Synapse's own ``users.suspended``
+        # flag enforces it; this row says the suspension is a course's, so
+        # only a course reinstates it and graduation can end it.
+        """CREATE TABLE IF NOT EXISTS pangea_managed_suspension (
+        user_id TEXT PRIMARY KEY,
+        course_room_id TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        suspended_at_ms BIGINT NOT NULL)""",
     )
     + EVENT_SCHEMA
     + MANAGED_EVENT_SCHEMA
@@ -962,6 +975,91 @@ class StudentInvitationStore:
             return True
 
         return await self.db.runInteraction("pangea_managed_account_move", write)
+
+    # --- suspension (suspension.py) ---
+
+    async def suspension(self, user_id: str) -> Optional[Dict[str, Any]]:
+        """The course suspension of ``user_id``: the course, who and when."""
+        await self.ensure()
+
+        def select(txn: Any) -> Optional[Dict[str, Any]]:
+            txn.execute(
+                "SELECT course_room_id, actor, suspended_at_ms"
+                " FROM pangea_managed_suspension WHERE user_id = ?",
+                (user_id,),
+            )
+            raw = txn.fetchone()
+            keys = ("room_id", "actor", "suspended_at_ms")
+            return dict(zip(keys, raw)) if raw is not None else None
+
+        return await self.db.runInteraction("pangea_managed_suspension_get", select)
+
+    async def suspend(
+        self, room_id: str, user_id: str, actor: str, now_ms: int
+    ) -> Optional[bool]:
+        """Record that this course suspended its managed student, with a
+        ``suspended`` row. None when the course does not manage them; False
+        when they already are suspended (nothing written)."""
+        await self.ensure()
+
+        def write(txn: Any) -> Optional[bool]:
+            record = _record(txn, user_id, room_id)
+            if record is None or record["status"] != MANAGED:
+                return None
+            txn.execute(
+                "INSERT INTO pangea_managed_suspension"
+                " (user_id, course_room_id, actor, suspended_at_ms)"
+                " VALUES (?, ?, ?, ?) ON CONFLICT (user_id) DO NOTHING",
+                (user_id, room_id, actor, now_ms),
+            )
+            if txn.rowcount != 1:
+                return False
+            record_managed_event(
+                txn,
+                room_id=room_id,
+                user_id=user_id,
+                actor=actor,
+                action=SUSPENDED,
+                via=record["joined_via"] or VIA_UNKNOWN,
+                now_ms=now_ms,
+            )
+            return True
+
+        return await self.db.runInteraction("pangea_managed_suspend", write)
+
+    async def reinstate(
+        self,
+        room_id: str,
+        user_id: str,
+        actor: str,
+        now_ms: int,
+        detail: Optional[str] = None,
+    ) -> bool:
+        """End the course suspension of ``user_id``, with a ``reinstated``
+        row in this course's history. False when there was none."""
+        await self.ensure()
+
+        def write(txn: Any) -> bool:
+            txn.execute(
+                "DELETE FROM pangea_managed_suspension WHERE user_id = ?",
+                (user_id,),
+            )
+            if txn.rowcount != 1:
+                return False
+            record = _record(txn, user_id, room_id) or {}
+            record_managed_event(
+                txn,
+                room_id=room_id,
+                user_id=user_id,
+                actor=actor,
+                action=REINSTATED,
+                via=record.get("joined_via") or VIA_UNKNOWN,
+                now_ms=now_ms,
+                detail=detail,
+            )
+            return True
+
+        return await self.db.runInteraction("pangea_managed_reinstate", write)
 
     # --- writes ---
 
