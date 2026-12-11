@@ -15,6 +15,18 @@ import attr
 
 from synapse_pangea_chat.analytics_forward.config import AnalyticsForwardConfig
 from synapse_pangea_chat.delayed_push.delayed_push import AUDITED_SYNAPSE_VERSION
+from synapse_pangea_chat.name_checks.hook import (
+    AUDITED_SYNAPSE_VERSION as NAME_CHECKS_AUDITED_SYNAPSE_VERSION,
+)
+from synapse_pangea_chat.name_checks.hook import (
+    DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS,
+)
+from synapse_pangea_chat.name_checks.hook import (
+    DEFAULT_REQUEST_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS,
+)
+from synapse_pangea_chat.name_checks.rule import (
+    DEFAULT_SCORE_LIMITS as NAME_CHECKS_DEFAULT_SCORE_LIMITS,
+)
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.lti.keys import LtiSettings
@@ -238,6 +250,20 @@ class PangeaChatConfig:
     delayed_push_delay_ms: int = 60_000
     delayed_push_max_delay_ms: int = 600_000
     delayed_push_require_synapse_version: str = AUDITED_SYNAPSE_VERSION
+
+    # --- name_checks config (client#10023) ---
+    # Off until configured. The limits wait on moderation's owner; see
+    # name_checks/rule.py.
+    name_checks_enabled: bool = False
+    name_checks_require_synapse_version: str = NAME_CHECKS_AUDITED_SYNAPSE_VERSION
+    name_checks_refuse_on_full_word_list: bool = True
+    name_checks_score_limits: Mapping[str, float] = attr.Factory(
+        lambda: dict(NAME_CHECKS_DEFAULT_SCORE_LIMITS)
+    )
+    name_checks_request_timeout_seconds: float = NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS
+    name_checks_names_check_timeout_seconds: float = (
+        NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS
+    )
 
     # --- blocked_join_gate config ---
     # Refuse knocks/joins from users every room admin has blocked. Off switch

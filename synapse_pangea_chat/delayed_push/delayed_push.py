@@ -3,11 +3,12 @@ from __future__ import annotations
 import logging
 from typing import Any, Protocol
 
-import synapse
 from synapse.push import httppusher
 from synapse.push.httppusher import HttpPusher
 from synapse.storage.database import LoggingTransaction
 from twisted.internet.error import AlreadyCalled, AlreadyCancelled
+
+from synapse_pangea_chat.synapse_version import require_audited_synapse_version
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.delayed_push.delayed_push"
@@ -60,7 +61,11 @@ def configure_delayed_push(config: DelayedPushConfigProtocol) -> None:
     if not config.delayed_push_enabled:
         return
 
-    _require_audited_synapse_version(config.delayed_push_require_synapse_version)
+    require_audited_synapse_version(
+        "delayed_push",
+        required_version=config.delayed_push_require_synapse_version,
+        audited_version=AUDITED_SYNAPSE_VERSION,
+    )
     _install_delayed_push_patch(config)
 
 
@@ -86,26 +91,6 @@ def reset_delayed_push_patch_for_tests() -> None:
     ):
         if hasattr(HttpPusher, attr_name):
             delattr(HttpPusher, attr_name)
-
-
-def _require_audited_synapse_version(required_version: str) -> None:
-    if required_version != AUDITED_SYNAPSE_VERSION:
-        raise ValueError(
-            "delayed_push is enabled with "
-            f"require_synapse_version={required_version!r}, but this "
-            "synapse-pangea-chat commit's patch body was audited for Synapse "
-            f"{AUDITED_SYNAPSE_VERSION}. Update the config to confirm the "
-            "audited version, or disable delayed_push"
-        )
-    # synapse.__version__ can carry a git suffix ("1.159.0 (b=main,abc1234)")
-    # when the install sits inside a git checkout; compare the base version.
-    actual_version = getattr(synapse, "__version__", "") or ""
-    if actual_version.split(" ")[0] != AUDITED_SYNAPSE_VERSION:
-        raise ValueError(
-            "delayed_push is enabled but this synapse-pangea-chat commit was "
-            f"audited for Synapse {AUDITED_SYNAPSE_VERSION}; running Synapse "
-            f"{actual_version or 'unknown'}"
-        )
 
 
 def _install_delayed_push_patch(config: DelayedPushConfigProtocol) -> None:
