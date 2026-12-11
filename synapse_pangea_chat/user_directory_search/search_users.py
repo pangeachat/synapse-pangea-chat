@@ -53,6 +53,10 @@ _MANAGED_CONDITION = """
         WHERE ma.user_id = d.user_id
           AND ma.status = 'managed'
           AND (ej.json::jsonb -> 'content' -> 'protected') = 'true'::jsonb
+          -- A redacted event has lost its content, as the module reads it.
+          AND NOT EXISTS (
+            SELECT 1 FROM redactions r WHERE r.redacts = cse.event_id
+          )
     )
 """
 # ── tsquery helpers ──────────────────────────────────────────────────
@@ -322,9 +326,10 @@ async def _search_filtered(
             )
           )
           -- A managed student, only through a shared room; the candidate
-          -- allowlist still wins, as it does in LimitUserDirectory.
+          -- allowlist and remote users still win, as in LimitUserDirectory.
           AND (
             {candidate_user_id_condition}
+            OR d.user_id NOT LIKE ?
             OR NOT {_MANAGED_CONDITION}
             OR ({_SHARED_ROOM_CONDITION})
           )
@@ -349,9 +354,10 @@ async def _search_filtered(
     args.append(requester_id)
     args.append(requester_id)
 
-    # Params for the managed-student condition: the allowlist, then the
-    # shared-room check
+    # Params for the managed-student condition: the allowlist, the local
+    # pattern, then the shared-room check
     args.extend(whitelist_candidate_user_id_patterns)
+    args.append(local_pattern)
     args.append(requester_id)
     args.append(requester_id)
 
