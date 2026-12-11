@@ -313,6 +313,10 @@ def register_student_invitations(
         rooms=SynapseRoomReads(api),
         sender=SynapseSender(api),
     )
+    # Re-checks the room's shape at the moment Synapse authorises the send.
+    api.register_third_party_rules_callbacks(
+        check_event_allowed=suspended_messages.check_event_allowed
+    )
     api.register_web_resource(
         path=PREFIX + "course_management/suspended_message",
         resource=SuspendedMessageRoute(

@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import logging
 import unittest
+from types import SimpleNamespace
 from typing import Any, Collection, Dict, List, Optional, Tuple
 
 from synapse.api.errors import Codes, LimitExceededError, ShadowBanError, SynapseError
+from synapse.synapse_rust.events import EventInternalMetadata
 from synapse.types import Requester, create_requester
 
 from synapse_pangea_chat.student_invitations.controls import Managing
 from synapse_pangea_chat.student_invitations.suspended_message import (
     MAX_BODY_CHARS,
     MAX_TXN_ID_CHARS,
+    Flight,
     RoomFacts,
     SuspendedMessages,
     support_accounts,
@@ -336,3 +339,151 @@ class TestSuspendedMessage(unittest.IsolatedAsyncioTestCase):
             for secret in (STUDENT, ADMIN, DM, "Can you help?", "database down"):
                 self.assertNotIn(secret, line)
             self.assertNotIn("lost", line)
+
+
+def state_event(content: Dict[str, Any]) -> Any:
+    return SimpleNamespace(content=content)
+
+
+def dm_state(members: Dict[str, str], rule: str = "invite") -> Dict[Any, Any]:
+    state: Dict[Any, Any] = {
+        ("m.room.create", ""): state_event({}),
+        ("m.room.join_rules", ""): state_event({"join_rule": rule}),
+    }
+    for user, membership in members.items():
+        state[("m.room.member", user)] = state_event({"membership": membership})
+    return state
+
+
+def message(
+    room: str = DM, sender: str = STUDENT, device: Any = "DEVICE", txn: Any = "t1"
+) -> Any:
+    return SimpleNamespace(
+        type="m.room.message",
+        room_id=room,
+        sender=sender,
+        internal_metadata=SimpleNamespace(device_id=device, txn_id=txn),
+    )
+
+
+class AuthorisingSender(Sender):
+    """Synapse's send: runs the module's ``check_event_allowed`` against the
+    room's state at that moment, and refuses as Synapse does on False."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: Optional[SuspendedMessages] = None
+        self.state_at_send: Dict[Any, Any] = dm_state({STUDENT: "join", ADMIN: "join"})
+
+    async def send(
+        self, requester: Requester, room_id: str, body: str, txn_id: str
+    ) -> str:
+        assert self.messages is not None
+        allowed, _ = await self.messages.check_event_allowed(
+            message(room_id, requester.user.to_string(), requester.device_id, txn_id),
+            self.state_at_send,
+        )
+        if not allowed:
+            raise SynapseError(403, "This event is not allowed", Codes.FORBIDDEN)
+        return await super().send(requester, room_id, body, txn_id)
+
+
+class TestRoomRecheckedAtSend(TestSuspendedMessage):
+    """The room's shape again, against the state Synapse authorises the send
+    with: what changed after the first check refuses it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sender = AuthorisingSender()
+        self.messages = SuspendedMessages(
+            is_suspended=self._is_suspended,
+            managing=self._managing,
+            is_course_admin=self._is_course_admin,
+            support=support_accounts([SUPPORT]),
+            rooms=self.rooms,
+            sender=self.sender,
+        )
+        self.sender.messages = self.messages
+
+    async def test_support_is_reachable_without_any_managing_course(self) -> None:
+        self.sender.state_at_send = dm_state({STUDENT: "join", SUPPORT: "join"})
+        await super().test_support_is_reachable_without_any_managing_course()
+
+    async def test_a_room_unchanged_at_send_is_sent(self) -> None:
+        self.assertEqual(await self.send(self.body()), (200, {"event_id": "$sent"}))
+
+    async def test_someone_arriving_before_the_send_refuses_it(self) -> None:
+        for membership in ("join", "invite", "knock"):
+            with self.subTest(membership=membership):
+                self.sender.state_at_send = dm_state(
+                    {STUDENT: "join", ADMIN: "join", MATE: membership}
+                )
+                self.refused(await self.send(self.body(txn_id=membership)))
+
+    async def test_a_room_otherwise_changed_before_the_send_refuses_it(self) -> None:
+        for state in (
+            dm_state({STUDENT: "join", MATE: "join"}),
+            dm_state({STUDENT: "join", ADMIN: "leave"}),
+            dm_state({STUDENT: "join", ADMIN: "join"}, rule="public"),
+            {
+                **dm_state({STUDENT: "join", ADMIN: "join"}),
+                ("m.room.encryption", ""): state_event({}),
+            },
+        ):
+            with self.subTest(state=state):
+                self.sender.state_at_send = state
+                self.refused(await self.send(self.body()))
+
+    async def test_other_events_are_left_alone(self) -> None:
+        crowded = dm_state({STUDENT: "join", ADMIN: "join", MATE: "join"})
+        # Nothing in flight; then in flight, but another event, sender,
+        # device or transaction.
+        self.assertEqual(
+            await self.messages.check_event_allowed(message(), crowded), (True, None)
+        )
+        self.messages._in_flight[(DM, STUDENT, "DEVICE", "t1")] = Flight(ADMIN)
+        for event in (
+            message(sender=ADMIN),
+            message(device="OTHER"),
+            message(txn="t2"),
+            message(device=None),
+            message(room="!other:x"),
+            SimpleNamespace(**{**vars(message()), "type": "m.reaction"}),
+        ):
+            with self.subTest(event=event):
+                self.assertEqual(
+                    await self.messages.check_event_allowed(event, crowded),
+                    (True, None),
+                )
+
+    async def test_the_same_send_twice_at_once_waits_for_the_first(self) -> None:
+        self.messages._in_flight[(DM, STUDENT, "DEVICE", "t1")] = Flight(ADMIN)
+        self.assertEqual((await self.send(self.body()))[0], 503)
+        self.assertEqual(self.sender.sent, [])
+
+    async def test_the_flight_ends_with_the_send(self) -> None:
+        await self.send(self.body())
+        self.sender.error = RuntimeError("down")
+        with self.assertLogs(LOGGER, logging.ERROR):
+            await self.send(self.body(txn_id="t2"))
+        self.assertEqual(self.messages._in_flight, {})
+
+    async def test_reads_synapses_own_event_metadata(self) -> None:
+        """The device and transaction are read off Synapse's real metadata,
+        as event creation sets them, so the re-check is never skipped."""
+        metadata = EventInternalMetadata({})
+        metadata.device_id = "DEVICE"
+        metadata.txn_id = "t1"
+        event = SimpleNamespace(**{**vars(message()), "internal_metadata": metadata})
+        self.messages._in_flight[(DM, STUDENT, "DEVICE", "t1")] = Flight(ADMIN)
+        crowded = dm_state({STUDENT: "join", ADMIN: "join", MATE: "join"})
+        self.assertEqual(
+            await self.messages.check_event_allowed(event, crowded), (False, None)
+        )
+        # Unset, as on an event no client sent: left alone.
+        bare = SimpleNamespace(
+            **{**vars(message()), "internal_metadata": EventInternalMetadata({})}
+        )
+        self.assertEqual(
+            await self.messages.check_event_allowed(bare, crowded), (True, None)
+        )

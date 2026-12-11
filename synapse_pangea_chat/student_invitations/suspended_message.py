@@ -52,12 +52,13 @@ is passed, by sending on the server's behalf (Synapse skips it for requests
 the server makes). A shadow-banned account gets a made-up event ID, as
 Synapse's own send route gives it.
 
-The checks are read just before the send, not in one transaction with it:
-Synapse's event creation cannot share one. A room that stops qualifying in
-that moment is accepted. The chat is invite-only and the suspended student
-cannot invite, so only its other member can bring a third person in, and
-that person reads the chat's earlier messages anyway; a student who stops
-being managed in that moment is no longer a course's to pause either.
+The room's shape is checked twice: before the send, to answer plainly, and
+again by ``check_event_allowed`` against the very state Synapse authorises
+the event with, so a third person invited or joining in between refuses the
+send. Whether the other person is still a managing course's admin or support
+is not room state and is read only before the send: a student a course
+stops managing in that moment writes to an admin who managed them a moment
+earlier, which is accepted.
 
 Logs carry no Matrix ID, room ID or message text.
 """
@@ -78,6 +79,7 @@ from typing import (
     NamedTuple,
     Optional,
     Protocol,
+    Tuple,
 )
 
 from synapse.api.constants import EventTypes, JoinRules, Membership
@@ -142,6 +144,54 @@ class RoomFacts(NamedTuple):
     present: Mapping[str, str]
 
 
+# A send in flight through this route: (room, sender, device, txn_id).
+FlightKey = Tuple[str, str, str, str]
+
+
+class Flight:
+    """What ``check_event_allowed`` checks a send in flight against, and
+    whether it refused it."""
+
+    def __init__(self, other: str) -> None:
+        self.other = other
+        self.refused = False
+
+
+def facts_from_state(state: Mapping[Tuple[str, str], Any]) -> Optional[RoomFacts]:
+    """The room's facts from its state events; None without a create event."""
+    create = state.get((EventTypes.Create, ""))
+    if create is None:
+        return None
+    rules = state.get((EventTypes.JoinRules, ""))
+    present: Dict[str, str] = {}
+    for (event_type, state_key), event in state.items():
+        if event_type != EventTypes.Member:
+            continue
+        membership = event.content.get("membership")
+        if membership in PRESENT:
+            present[state_key] = membership
+    return RoomFacts(
+        is_space=create.content.get("type") == SPACE_ROOM_TYPE,
+        join_rule=rules.content.get("join_rule") if rules is not None else None,
+        encrypted=(EventTypes.RoomEncryption, "") in state,
+        present=present,
+    )
+
+
+def one_to_one_with(facts: Optional[RoomFacts], caller: str) -> Optional[str]:
+    """The other person, when the room is an invite-only, unencrypted chat
+    that is not a space and whose only members are ``caller`` and them, both
+    joined."""
+    if facts is None or facts.is_space or facts.encrypted:
+        return None
+    if facts.join_rule != JoinRules.INVITE:
+        return None
+    if set(facts.present.values()) != {Membership.JOIN} or len(facts.present) != 2:
+        return None
+    others = [u for u in facts.present if u != caller]
+    return others[0] if len(others) == 1 else None
+
+
 class RoomReads(Protocol):
     async def facts(self, room_id: str) -> Optional[RoomFacts]:
         """None for a room this server does not know."""
@@ -185,23 +235,7 @@ class SynapseRoomReads:
                 (EventTypes.Member, None),
             ],
         )
-        create = state.get((EventTypes.Create, ""))
-        if create is None:
-            return None
-        rules = state.get((EventTypes.JoinRules, ""))
-        present: Dict[str, str] = {}
-        for (event_type, state_key), event in state.items():
-            if event_type != EventTypes.Member:
-                continue
-            membership = event.content.get("membership")
-            if membership in PRESENT:
-                present[state_key] = membership
-        return RoomFacts(
-            is_space=create.content.get("type") == SPACE_ROOM_TYPE,
-            join_rule=rules.content.get("join_rule") if rules is not None else None,
-            encrypted=(EventTypes.RoomEncryption, "") in state,
-            present=present,
-        )
+        return facts_from_state(state)
 
     async def direct(self, user_id: str) -> Any:
         return await self._api.account_data_manager.get_global(user_id, "m.direct")
@@ -259,6 +293,7 @@ class SuspendedMessages:
         self._support = frozenset(support)
         self._rooms = rooms
         self._sender = sender
+        self._in_flight: Dict[FlightKey, Flight] = {}
 
     async def send(self, requester: Requester, body: Any) -> Result:
         args = body if isinstance(body, dict) else {}
@@ -281,46 +316,74 @@ class SuspendedMessages:
         if not requester.device_id:
             return _bad("The access token must belong to a device")
         caller = requester.user.to_string()
+        key = (room_id, caller, requester.device_id, txn_id)
+        if key in self._in_flight:
+            # The same send is already on its way; a retry then finds it.
+            return UNAVAILABLE
         try:
             if not await self._is_suspended(caller):
                 return NOT_SUSPENDED
-            if not await self._may_write(caller, room_id):
-                logger.info("suspended message refused: not an allowed chat")
-                return NOT_ALLOWED
+            other = await self._may_write(caller, room_id)
         except Exception as error:
             # Fails closed: a check that could not be read sends nothing.
             report_failure("suspended message check", error)
             return UNAVAILABLE
+        if other is None:
+            logger.info("suspended message refused: not an allowed chat")
+            return NOT_ALLOWED
+        flight = self._in_flight[key] = Flight(other)
         try:
             event_id = await self._sender.send(requester, room_id, text, txn_id)
         except ShadowBanError:
             # silent-ok: a shadow-banned sender is answered as Synapse's own send route answers it
             return 200, {"event_id": "$" + random_string(43)}
         except SynapseError as error:
+            if flight.refused:
+                # silent-ok: the room changed before the send; refused as any other room
+                logger.info("suspended message refused: the chat changed")
+                return NOT_ALLOWED
             # silent-ok: Synapse or moderation refused the event; the sender gets its answer
             logger.info("suspended message refused by Synapse (%s)", error.errcode)
             return error.code, error.error_dict(None)
         except Exception as error:
             report_failure("suspended message send", error)
             return UNAVAILABLE
+        finally:
+            del self._in_flight[key]
         logger.info("suspended message sent")
         return 200, {"event_id": event_id}
 
-    async def _may_write(self, caller: str, room_id: str) -> bool:
-        facts = await self._rooms.facts(room_id)
-        if facts is None or facts.present.get(caller) != Membership.JOIN:
-            return False
-        if facts.is_space or facts.encrypted or facts.join_rule != JoinRules.INVITE:
-            return False
-        others = [u for u in facts.present if u != caller]
-        if len(others) != 1:
-            return False
-        other = others[0]
-        if facts.present[other] != Membership.JOIN:
-            return False
+    async def _may_write(self, caller: str, room_id: str) -> Optional[str]:
+        """The other person when the caller may write in the room."""
+        other = one_to_one_with(await self._rooms.facts(room_id), caller)
+        if other is None:
+            return None
         if not _lists(await self._rooms.direct(caller), other, room_id):
-            return False
-        return await self._reachable(caller, other)
+            return None
+        return other if await self._reachable(caller, other) else None
+
+    async def check_event_allowed(
+        self, event: Any, state_events: Mapping[Tuple[str, str], Any]
+    ) -> Tuple[bool, Optional[dict]]:
+        """Synapse's last check of every event, with the state it is
+        authorised against: a send in flight through this route is refused
+        unless the room is still the one-to-one chat with the same person."""
+        if not self._in_flight or event.type != EventTypes.Message:
+            return True, None
+        metadata = event.internal_metadata
+        device = getattr(metadata, "device_id", None)
+        txn_id = getattr(metadata, "txn_id", None)
+        if not isinstance(device, str) or not isinstance(txn_id, str):
+            return True, None
+        flight = self._in_flight.get((event.room_id, event.sender, device, txn_id))
+        if flight is None:
+            return True, None
+        if one_to_one_with(facts_from_state(state_events), event.sender) != (
+            flight.other
+        ):
+            flight.refused = True
+            return False, None
+        return True, None
 
     async def _reachable(self, caller: str, other: str) -> bool:
         """``other`` is Pangea support or an admin of a Protected course
