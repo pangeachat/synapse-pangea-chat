@@ -13,6 +13,11 @@ it now; an event already redacted is still recorded, with no text.
 `report:<report_id>` is idempotent: a retry with the same id is answered from
 the first write.
 
+A report goes to the course owning the chat, and also to each Protected
+course managing the reported student, in any chat. Otherwise a direct message
+stays private: a report in a chat no course owns about a student no Protected
+course manages is recorded and reaches no one (Will on synapse#450).
+
 **Read** (`GET /_synapse/client/pangea/v1/safety_incidents?space_id=`, a
 course admin's token). Fails closed unless `space_id` is a course space, the
 caller is currently joined, and their power level there is 100 or above.
@@ -40,7 +45,9 @@ from synapse_pangea_chat.moderation.incidents import (
     Incident,
     IncidentStore,
     report_incident_id,
+    unique,
 )
+from synapse_pangea_chat.moderation.recorder import ManagingCourses
 from synapse_pangea_chat.moderation.room_names import RoomNames
 
 JOIN = "join"
@@ -83,11 +90,14 @@ class ReportHandler:
         store: IncidentStore,
         courses: ChatCourses,
         room_names: Optional[RoomNames] = None,
+        managing_courses: Optional[ManagingCourses] = None,
     ) -> None:
         self._hs = homeserver
         self._store = store
         self._courses = courses
         self._room_names = room_names or RoomNames.from_homeserver(homeserver)
+        # The Protected courses managing a user (`Controls.protected_courses`).
+        self._managing_courses = managing_courses
 
     async def report(self, reporter: UserID, body: Any) -> Response:
         if not isinstance(body, dict):
@@ -141,8 +151,10 @@ class ReportHandler:
         # was never flagged.
         position = self._courses.position_now()
         courses = await self._courses.for_room(room_id, position)
-        if not courses:
-            courses = await self._peoples_courses(reporter_id, subject_id)
+        if self._managing_courses is not None:
+            # Read now; raises as the chat's lookup does, so the client's
+            # retry with the same id routes it rather than losing the course.
+            courses = unique(courses + await self._managing_courses(subject_id))
         room_name = await self._room_names.label(room_id, subject_id, position)
         now_ms = self._store.now_ms()
         incident_id = report_incident_id(report_id)
@@ -178,19 +190,6 @@ class ReportHandler:
                 "errcode": "M_UNKNOWN",
             }
         return 200, {"incident_id": incident_id}
-
-    async def _peoples_courses(
-        self, reporter_id: str, subject_id: str
-    ) -> Tuple[str, ...]:
-        """For a report in a chat no course owns (synapse#445): the courses
-        the reporter and the sender share; with none, the reporter's own; a
-        reporter in no course is recorded only. Read now; raises as the
-        chat's lookup does."""
-        mine = await self._courses.for_user(reporter_id)
-        if not mine:
-            return ()
-        theirs = set(await self._courses.for_user(subject_id))
-        return tuple(c for c in mine if c in theirs) or mine
 
     async def _displayed_text(self, event: Any) -> Optional[str]:
         """The text the reporter sees: the latest edit's `m.new_content` when
