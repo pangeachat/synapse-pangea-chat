@@ -106,7 +106,9 @@ class PangeaChatConfig:
 
     # --- discussion_room config ---
     # Students a discussion room takes before the next student gets a new room.
-    discussion_room_capacity: int = 12
+    # Four, the roleplay maximum: three students and the bot already felt
+    # crowded in the pilot (pangeachat/.github#977).
+    discussion_room_capacity: int = 4
     # The facilitator bot is user_activity_notification_bot_user_id (above),
     # shared with the user-activity filter: it creates every discussion room
     # and is the only writer of its seats. Unset, the endpoint answers 503.

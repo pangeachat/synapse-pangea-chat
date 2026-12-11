@@ -636,8 +636,13 @@ class PangeaChat:
 
         # --- Safety page: reports and the incident read ---
         # Always registered: a report is recorded whether or not moderation is
-        # on, and the read is how a course admin sees both.
-        register_safety_incidents(api, config)
+        # on, and the read is how a course admin sees both. A report about a
+        # managed student also reaches their Protected courses.
+        register_safety_incidents(
+            api,
+            config,
+            managing_courses=self.student_invitations.controls.protected_courses,
+        )
 
         # --- User Activity ---
         # The route reads a table the module keeps (user-activity.instructions.md, "DB query strategy"):
@@ -997,7 +1002,7 @@ class PangeaChat:
 
         # --- discussion_room config ---
         # Request limits are in the shared table (student_invitations/rate_limits.py).
-        discussion_room_capacity = config.get("discussion_room_capacity", 12)
+        discussion_room_capacity = config.get("discussion_room_capacity", 4)
         if (
             not isinstance(discussion_room_capacity, int)
             or isinstance(discussion_room_capacity, bool)

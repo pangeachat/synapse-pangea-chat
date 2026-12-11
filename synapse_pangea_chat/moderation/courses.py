@@ -5,10 +5,11 @@ course that owns the chat it happened in: the chat itself when it is a course
 space (a room carrying a `pangea.course_plan`), otherwise each course space
 the chat names in a live `m.space.parent` that lists it back in a live
 `m.space.child`. A chat no course owns, such as a direct message, belongs to
-no course of its own; a report there, and a possible self-harm message, go to
-the people's own courses instead (`for_user`; synapse#444, #445). The chat's
-links are read as they stood at the incident's position, so a chat moved to
-another course afterwards stays with the course it was in.
+no course and reaches no admin: direct messages are private (Will on
+synapse#450), save that a managed student's incidents also reach their
+Protected courses, which the callers add. The chat's links are read as they
+stood at the incident's position, so a chat moved to another course afterwards
+stays with the course it was in.
 
 A **course admin** of a space is a member currently joined at power level 100
 or above; only they may read its incidents. The rule over a room's state is a
@@ -116,9 +117,6 @@ StateKeys = Sequence[Tuple[str, Optional[str]]]
 #: yet at that position.
 StateAtPosition = Callable[[str, StateKeys, int], Awaitable[StateMap]]
 
-#: Reads `user_id` -> the course spaces they are joined to now, sorted.
-UserCourses = Callable[[str], Awaitable[Tuple[str, ...]]]
-
 
 def links_child(state: StateMap, room_id: str) -> bool:
     """The space lists `room_id` in a live `m.space.child`."""
@@ -136,32 +134,17 @@ class ChatCourses:
     """
 
     def __init__(
-        self,
-        *,
-        state_at: StateAtPosition,
-        current_position: Callable[[], int],
-        user_courses: Optional[UserCourses] = None,
+        self, *, state_at: StateAtPosition, current_position: Callable[[], int]
     ) -> None:
         self._state_at = state_at
         self._current_position = current_position
-        self._user_courses = user_courses
 
     @classmethod
     def from_homeserver(cls, homeserver: Any) -> "ChatCourses":
         return cls(
             state_at=_state_at_position(homeserver),
             current_position=homeserver.get_datastores().main.get_room_max_stream_ordering,
-            user_courses=_user_courses(homeserver),
         )
-
-    async def for_user(self, user_id: str) -> Tuple[str, ...]:
-        """The course spaces ``user_id`` is joined to now, sorted. For an
-        incident in a chat no course owns, whose admins are then the
-        people's own courses' (synapse#444, #445). Raises when it cannot be
-        read, as ``for_room`` does."""
-        if self._user_courses is None:
-            return ()
-        return await self._user_courses(user_id)
 
     def position_now(self) -> int:
         """The position to anchor an incident happening now.
@@ -227,21 +210,6 @@ def _state_at_position(homeserver: Any) -> StateAtPosition:
             # The room had no events yet, or this server holds none of it.
             return {}
         return await after_event(last, keys)
-
-    return _read
-
-
-def _user_courses(homeserver: Any) -> UserCourses:
-    read = current_state_reader(homeserver)
-
-    async def _read(user_id: str) -> Tuple[str, ...]:
-        rooms = await homeserver.get_datastores().main.get_rooms_for_user(user_id)
-        courses = []
-        for room_id in sorted(rooms):
-            state = await read(room_id, user_id)
-            if is_course(state) and is_joined(state, user_id):
-                courses.append(room_id)
-        return tuple(courses)
 
     return _read
 

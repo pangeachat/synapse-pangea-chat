@@ -253,9 +253,7 @@ def merge_incident(existing: Incident, new: Incident) -> Incident:
 
     The snapshot fields - subject, room, event, courses, text, the time it
     was first recorded - are the first write's and stay so. A text or a rule
-    the first write did not have is filled in, never replaced. One exception:
-    a verdict that first finds self-harm adds its courses, since in a chat no
-    course owns that is what sends it to the sender's courses (synapse#444).
+    the first write did not have is filled in, never replaced.
     """
     categories = list(existing.categories)
     for category in new.categories:
@@ -273,12 +271,8 @@ def merge_incident(existing: Incident, new: Incident) -> Incident:
         # A new attempt begins and owns the outcome from here on; what the row
         # said before it is kept, to be put back if the attempt is not sent.
         attempt = (new.attempt_id, existing.outcome, existing.attempt_id)
-    courses = existing.course_ids
-    if new.self_harm and not existing.self_harm:
-        courses = unique((existing.course_ids or ()) + (new.course_ids or ()))
     return attr.evolve(
         existing,
-        course_ids=courses,
         action=merge_action(existing.action, new.action),
         outcome=outcome,
         attempt_id=attempt[0],
@@ -409,7 +403,7 @@ _UPDATE_SQL = """
     UPDATE pangea_safety_incidents
     SET action = ?, outcome = ?, categories = ?, self_harm = ?, rule = ?,
         top_score = ?, text = ?, updated_ms = ?, attempt_id = ?,
-        prior_outcome = ?, prior_attempt_id = ?, room_name = ?, course_ids = ?,
+        prior_outcome = ?, prior_attempt_id = ?, room_name = ?,
         room_members = ?, room_member_count = ?
     WHERE incident_id = ?
 """
@@ -935,14 +929,11 @@ def _write_update(txn: Any, incident: Incident, updated_ms: int) -> None:
             incident.prior_outcome,
             incident.prior_attempt_id,
             nul_safe(incident.room_name),
-            json.dumps(list(incident.course_ids or ())),
             _members_json(incident),
             incident.room_member_count,
             incident.incident_id,
         ),
     )
-    for course_id in incident.course_ids or ():
-        txn.execute(_INSERT_COURSE_SQL, (course_id, incident.incident_id))
     _mark_outbox(txn, incident.incident_id, updated_ms)
 
 

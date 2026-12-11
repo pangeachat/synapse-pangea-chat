@@ -28,16 +28,16 @@ incident is on record even though no course's Safety page lists it yet.
 (pangeachat/.github#799, trust-and-safety "Protected courses"): every
 Protected course managing the sender is added to the chat's own courses,
 whichever chat it was: what AI moderation flags (Tier 2, call transcripts
-included) and a Tier 1 block alike, so a phone number blocked in a direct
-message reaches the teacher too (.github#799, Will 2026-12-10). A report never
-comes through here. Management is the managed record read when the row is
-resolved, not room state at the incident's position. A lookup that fails is
-logged at ERROR and the row keeps the chat's courses.
+included, possible self-harm among them) and a Tier 1 block alike, so a phone
+number blocked in a direct message reaches the teacher too (.github#799, Will
+2026-12-10). A report never comes through here. Management is the managed
+record read when the row is resolved, not room state at the incident's
+position. A lookup that fails is logged at ERROR and the row keeps the chat's
+courses.
 
-**A possible self-harm message in a chat no course owns reaches every course
-the sender is in** (synapse#444), for any student, as the sender's courses
-stand when the row is resolved. Pangea's team is not told here: no channel to
-the team exists yet. In a chat a course owns it stays with that course.
+**Otherwise a direct message stays private** (Will on synapse#450): an
+incident in a chat no course owns reaches no course, possible self-harm
+included, unless its sender is managed.
 """
 
 from typing import Any, Awaitable, Callable, Optional, Tuple
@@ -124,11 +124,7 @@ class IncidentRecorder:
         position = incident.as_of
         if position is None:
             position = self.courses.position_now()
-        owners = await self._courses_or_none(incident, position)
-        courses = owners or ()
-        if owners == () and incident.self_harm:
-            # Only a chat no course owns, never a lookup that failed.
-            courses = await self._senders_courses_or_empty(incident)
+        courses = await self._courses_or_empty(incident, position)
         courses = unique(courses + await self._managing_or_empty(incident))
         # Read with the courses and carried with them, so a retry does not
         # read it again. Best effort: None when it cannot be read.
@@ -148,12 +144,12 @@ class IncidentRecorder:
             room_member_count=room.member_count,
         )
 
-    async def _courses_or_none(
+    async def _courses_or_empty(
         self, incident: Incident, position: int
-    ) -> Optional[Tuple[str, ...]]:
-        """The incident's courses, or None when the lookup fails - the row is
-        written either way, with no courses, because an incident with no
-        course is still an incident."""
+    ) -> Tuple[str, ...]:
+        """The incident's courses, or none when the lookup fails - the row is
+        written either way, because an incident with no course is still an
+        incident."""
         try:
             return await self.courses.for_room(incident.room_id, position)
         except Exception as exc:
@@ -173,26 +169,6 @@ class IncidentRecorder:
                 "a safety incident's course lookup failed; it is on no course's "
                 "Safety page",
                 exc,
-            )
-            return None
-
-    async def _senders_courses_or_empty(self, incident: Incident) -> Tuple[str, ...]:
-        """Every course the incident's sender is in, for a possible self-harm
-        message in a chat no course owns; none when the lookup fails."""
-        if incident.source != SOURCE_MODERATION or incident.subject_id is None:
-            return ()
-        try:
-            return await self.courses.for_user(incident.subject_id)
-        except Exception as exc:
-            reraise_if_cancelled(exc)
-            # silent-ok: the row is written with the chat's courses (none);
-            # logged at ERROR by type and site.
-            logger.error(
-                "safety incident %s sender's-courses lookup failed at %s (%s); "
-                "written with no courses",
-                incident.incident_id,
-                error_site(exc),
-                type(exc).__name__,
             )
             return ()
 
