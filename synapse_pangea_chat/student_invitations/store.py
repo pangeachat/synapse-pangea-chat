@@ -43,6 +43,7 @@ from __future__ import annotations
 from typing import (
     Any,
     Callable,
+    Collection,
     Dict,
     Iterable,
     List,
@@ -1026,6 +1027,7 @@ class StudentInvitationStore:
         *,
         detail: Optional[str] = None,
         managing: bool = True,
+        unprotected: Optional[Collection[str]] = None,
     ) -> str:
         """Suspend or reinstate ``user_id`` for this course in one transaction:
         Synapse's own flag (``flag``), the course's row and the history row,
@@ -1034,7 +1036,10 @@ class StudentInvitationStore:
         Returns ``SUSPENDED_NOW`` or ``REINSTATED_NOW`` when it changed,
         ``UNCHANGED`` when it already was so, ``NOT_MANAGED`` (this course
         does not manage the student now, read in the transaction; graduation
-        ending a suspension passes ``managing=False``) or ``BY_PANGEA`` (the flag is
+        ending a suspension passes ``managing=False`` and ``unprotected``, the
+        courses whose records it read as not Protected: any other course
+        managing the student by now also answers ``NOT_MANAGED``) or
+        ``BY_PANGEA`` (the flag is
         set with no course's row: the team's, not a course's to change)."""
         await self.ensure()
 
@@ -1046,6 +1051,14 @@ class StudentInvitationStore:
             record = _record(txn, user_id, room_id)
             if managing and (record is None or record["status"] != MANAGED):
                 return NOT_MANAGED
+            if unprotected is not None:
+                txn.execute(
+                    "SELECT course_room_id FROM pangea_managed_account"
+                    " WHERE user_id = ? AND status = 'managed'",
+                    (user_id,),
+                )
+                if any(room not in unprotected for (room,) in txn.fetchall()):
+                    return NOT_MANAGED
             if (row is not None) == suspended and flagged == suspended:
                 return UNCHANGED
             flag.set_txn(txn, user_id, suspended)

@@ -283,6 +283,19 @@ class TestWhoMaySuspendWhom(_SuspensionBase):
         self.assertEqual(status, 404)
         self.assertEqual(await self.native.suspended_now(), {STUDENT})
 
+    async def test_another_servers_account_is_refused(self):
+        self.h.api.is_mine = lambda user_id: not user_id.endswith(":remote")
+        self.s = Suspensions(
+            self.h.api,
+            self.store,
+            self.h.admins,
+            cast(Controls, ManagingFromStore(self.store, self.h.admins)),
+        )
+        await self.manage(ROOM, "@far:remote")
+        status, _ = await self.suspend(TEACHER, "@far:remote")
+        self.assertEqual(status, 400)
+        self.assertEqual((await self.suspend(TEACHER))[0], 200)
+
     async def test_a_malformed_body_is_refused(self):
         for body in (
             {"room_id": ROOM, "user_id": STUDENT},
@@ -336,6 +349,36 @@ class TestGraduation(_SuspensionBase):
         # Nothing left to end: a retry writes nothing.
         await self.s.after_graduation(OTHER_ROOM, STUDENT)
         self.assertEqual(len(await self.actions(OTHER_ROOM)), 1)
+
+    async def test_a_course_managing_them_meanwhile_keeps_it(self):
+        await self.suspend(TEACHER)
+        await self.store.graduate(ROOM, [STUDENT], TEACHER, 10)
+        real = self.s._store.managing_courses
+        reads: List[Any] = []
+
+        async def then_managed_elsewhere(user_ids: Any) -> Any:
+            # Both reads before the write find nothing managing them; another
+            # Protected course starts managing them after the second.
+            rows = await real(user_ids)
+            reads.append(rows)
+            if len(reads) == 2:
+                await self.manage(OTHER_ROOM, STUDENT)
+            return rows
+
+        with patch.object(
+            self.s._store, "managing_courses", side_effect=then_managed_elsewhere
+        ):
+            await self.s.after_graduation(ROOM, STUDENT)
+        self.assertEqual(await self.native.suspended_now(), {STUDENT})
+
+    async def test_a_record_in_a_course_that_is_not_protected_does_not_keep_it(
+        self,
+    ):
+        await self.manage("!plain:x", STUDENT)
+        await self.suspend(TEACHER)
+        await self.store.graduate(ROOM, [STUDENT], TEACHER, 10)
+        await self.s.after_graduation(ROOM, STUDENT)
+        self.assertEqual(await self.native.suspended_now(), set())
 
     async def test_graduation_leaves_the_teams_suspension(self):
         await self.native.set_by_team(STUDENT)

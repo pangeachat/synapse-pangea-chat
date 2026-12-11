@@ -110,6 +110,7 @@ class Suspensions:
         self._admins = admins
         self._controls = controls
         self._flag = NativeFlag(self._main)
+        self._is_mine = api.is_mine
 
     def check(self) -> None:
         check_native_suspension(self._main)
@@ -132,6 +133,9 @@ class Suspensions:
         wanted = args.get("suspended")
         if room_id is None or user_id is None or not isinstance(wanted, bool):
             return _bad("'room_id', 'user_id' and boolean 'suspended' are required")
+        if not self._is_mine(user_id):
+            # Synapse suspends only its own accounts.
+            return _bad("'user_id' must be an account on this server")
         if not await self._admins.is_course_admin(room_id, caller):
             return 403, FORBIDDEN
         if not await self._admins.is_protected(room_id):
@@ -174,12 +178,17 @@ class Suspensions:
 
     async def after_graduation(self, room_id: str, user_id: str) -> None:
         """Graduating from the last course managing the student ends a
-        course's suspension of them, recorded in the graduating course.
-        Raises on a failure; graduating again repairs it."""
+        course's suspension of them, recorded in the graduating course. A
+        course that starts managing them meanwhile keeps it: the write
+        re-reads their records. Raises on a failure; graduating again
+        repairs it."""
         if await self._store.suspension(user_id) is None:
             return
         if (await self._controls.managing([user_id])).get(user_id):
             return
+        # The managed records read just now as not Protected (a claim in any
+        # course writes one); any other found by the write keeps the pause.
+        rows = await self._store.managing_courses([user_id])
         record = await self._store.managed_record(user_id, room_id)
         actor = (record or {}).get("graduated_by") or SYSTEM
         await self._store.set_suspended(
@@ -191,4 +200,5 @@ class Suspensions:
             self._flag,
             detail=GRADUATED_DETAIL,
             managing=False,
+            unprotected=frozenset(rows.get(user_id, [])),
         )
