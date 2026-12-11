@@ -53,7 +53,7 @@ Re-decider in brackets.
 - **Captured at the incident, never recomputed**: sender, full text, room name, the chat's course then. [unassigned]
 - **Moderation never waits on the record**: enforcement first, the row after; repeat verdicts merge and never erase. [unassigned]
 - **Every incident write marks the forward outbox in the same transaction**, so the analytics forwarder pushes it to the dashboard and no write lands unmarked (admin-dash#300). [unassigned]
-- **An incident goes only to the course owning its chat**, the space itself or one linked to it as parent and child; a direct message reaches no admin ([#874](https://github.com/pangeachat/.github/issues/874)); an AI flag from a managed student also goes to each Protected course managing them ([#799](https://github.com/pangeachat/.github/issues/799)). [owner]
+- **An incident goes only to the course owning its chat**, the space itself or one linked to it as parent and child; a direct message reaches no admin ([#874](https://github.com/pangeachat/.github/issues/874)), except that anything blocked, flagged or reported about a managed student, in any chat, also goes to each Protected course managing them ([#799](https://github.com/pangeachat/.github/issues/799)). [owner]
 - **An admin sees only their course's incidents**; every refusal looks the same. [unassigned]
 - **Accepted limits**: a row lost to a restart mid-retry or long outage; a course misattributed in rare room-graph cases. Revisit if lost rows (`pangea_safety_incident_lost_total`) are ever non-zero; other reopening conditions sit beside the code. [owner]
 - **Out of scope**: notifications, retention, opt-out and age-based strictness are the org doc's.
