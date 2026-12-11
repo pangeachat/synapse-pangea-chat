@@ -49,7 +49,9 @@ async def username_refused(checker: NameChecker, localpart: str) -> bool:
     if not text:
         return False
     try:
-        verdict = await checker.reported_verdict(text, kind=USERNAME)
+        verdict = await checker.reported_verdict(
+            text, kind=USERNAME, as_written=localpart
+        )
     # silent-ok: a failed check must not stop a sign-up; reported to Sentry
     except Exception as exc:
         reraise_if_cancelled(exc)

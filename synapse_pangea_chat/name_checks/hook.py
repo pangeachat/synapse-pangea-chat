@@ -50,6 +50,7 @@ from synapse.handlers.profile import MAX_DISPLAYNAME_LEN, ProfileHandler
 from synapse_pangea_chat.moderation.choreo_client import (
     NAME_CHECK_NOT_CHECKED,
     NAME_CHECK_REFUSED,
+    NAME_CHECK_UNKNOWN_REASON,
     check_name,
     moderate_text,
 )
@@ -95,6 +96,11 @@ USERNAME_REFUSED_MESSAGE = (
 #: How long a name save waits for moderation before it saves on the word
 #: lists alone. Shorter than chat's background timeout: a person is waiting.
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 5.0
+#: How long a save waits for the choreographer's names-only check. Its own
+#: model call takes about 1.6 s and gets far longer on the choreographer's
+#: side, so it needs more room than the scores call (about 1 s); past this
+#: the name is saved on the checks that answered, and reported.
+DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS = 8.0
 
 _ORIGINAL_DISPATCH_ATTR = "_pangea_name_checks_original_dispatch"
 _CHECKER_ATTR = "_pangea_name_checker"
@@ -119,6 +125,10 @@ class NameChecksConfigProtocol(Protocol):
 
     @property
     def name_checks_request_timeout_seconds(self) -> float:
+        ...
+
+    @property
+    def name_checks_names_check_timeout_seconds(self) -> float:
         ...
 
     @property
@@ -176,12 +186,21 @@ class NameChecker:
     ) -> None:
         self._moderate = moderate
         self._judge = judge
+        #: Which call gave no verdict on the last unverified name, for its
+        #: Sentry tag. Set and read within one `reported_verdict`.
+        self._unanswered = ""
         self._score_limits = dict(score_limits)
         self._refuse_on_full_word_list = refuse_on_full_word_list
         self._phone_regions = list(phone_regions)
 
-    async def verdict(self, name: str, kind: str) -> NameVerdict:
-        """`kind` is `DISPLAY_NAME` or `USERNAME`."""
+    async def verdict(
+        self, name: str, kind: str, *, as_written: Optional[str] = None
+    ) -> NameVerdict:
+        """`kind` is `DISPLAY_NAME` or `USERNAME`. `name` is what the word
+        lists and scores read; `as_written`, when given, is what the
+        names-only check reads instead: a username as the person typed it
+        ("mike_hawk"), the form that check was built and measured on, where
+        the lists need its words apart ("mike hawk")."""
         listed = word_list_verdict(
             name,
             phone_regions=self._phone_regions,
@@ -194,27 +213,34 @@ class NameChecker:
             by_score = score_verdict(scored, self._score_limits)
             if by_score.refused:
                 return by_score
-        judged = await self._judge(name, kind)
+        judged = await self._judge(as_written or name, kind)
         if judged is not None and judged["verdict"] == NAME_CHECK_REFUSED:
             if judged["reason"] == "self_harm":
                 return NameVerdict.REFUSED_NAME_CHECK_SELF_HARM
             return NameVerdict.REFUSED_NAME_CHECK
         if scored is None or judged is None:
             # Something that should have looked at the name did not; what
-            # did look passed it.
+            # did look passed it. Which one is a tag, never the name.
+            self._unanswered = "scores" if scored is None else "names_check"
+            if scored is None and judged is None:
+                self._unanswered = "both"
             return NameVerdict.ALLOWED_UNVERIFIED
         return NameVerdict.ALLOWED
 
-    async def reported_verdict(self, name: str, *, kind: str) -> NameVerdict:
+    async def reported_verdict(
+        self, name: str, *, kind: str, as_written: Optional[str] = None
+    ) -> NameVerdict:
         """`verdict`, with the outage path reported and a refusal logged by
         its code. Never logs or reports the name or the account."""
-        verdict = await self.verdict(name, kind)
+        self._unanswered = ""
+        verdict = await self.verdict(name, kind, as_written=as_written)
         if verdict is NameVerdict.ALLOWED_UNVERIFIED:
             report_failure(
                 "name_check_unverified",
                 "Name check: a moderation check gave no verdict; name saved "
                 "on the checks that answered",
                 level="warning",
+                tags={"unanswered": self._unanswered or "unknown"},
             )
         if verdict.refused:
             logger.info("name check refused a %s: %s", kind, verdict.value)
@@ -287,6 +313,15 @@ def choreo_judge_name(
         if result["verdict"] == NAME_CHECK_NOT_CHECKED:
             # No model judged the name: no verdict, not a clean one.
             return None
+        if result["reason"] == NAME_CHECK_UNKNOWN_REASON:
+            # A model refused the name for a reason newer than this module.
+            # The refusal stands; the vocabulary gap is reported.
+            report_failure(
+                "name_check_unknown_reason",
+                "Name check: the names-only check refused with a reason this "
+                "module does not know; refusal kept",
+                level="warning",
+            )
         return result
 
     return judge
@@ -343,7 +378,7 @@ def configure_name_checks(
             clock=api._hs.get_clock(),
             base_url=config.moderation_choreo_base_url,
             access_token=config.moderation_choreo_access_token,
-            timeout_seconds=config.name_checks_request_timeout_seconds,
+            timeout_seconds=config.name_checks_names_check_timeout_seconds,
         ),
         score_limits=config.name_checks_score_limits,
         refuse_on_full_word_list=config.name_checks_refuse_on_full_word_list,

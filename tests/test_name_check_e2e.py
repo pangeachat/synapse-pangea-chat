@@ -8,6 +8,7 @@ on the service's own verdict.
 
 from __future__ import annotations
 
+from typing import Any
 from urllib.parse import quote
 
 import requests
@@ -36,14 +37,14 @@ class TestNameCheckE2E(BaseSynapseE2ETest):
         super().setUp()
         self.mock_moderation.reset()
 
-    async def _checked_homeserver(self) -> None:
+    async def _checked_homeserver(self, **name_checks: Any) -> None:
         await self.homeserver(
             module_config={
                 "moderation": {
                     "choreo_base_url": self.mock_moderation.base_url,
                     "choreo_access_token": "syt_mock_service_token",
                 },
-                "name_checks": {"enabled": True},
+                "name_checks": {"enabled": True, **name_checks},
             },
             # As production: the module refuses to start without it.
             synapse_config_overrides={"allow_per_room_profiles": False},
@@ -103,14 +104,23 @@ class TestNameCheckE2E(BaseSynapseE2ETest):
             (f"{JUDGE_MARKER} Bob", "display_name"), self.mock_moderation.seen_names
         )
 
+    async def test_names_only_check_timeout_saves_on_the_other_checks(self) -> None:
+        await self._checked_homeserver(names_check_timeout_seconds=0.5)
+        user_id, token = await self.new_user("slow")
+        self.mock_moderation.hold_name_checks_for(2.0)
+
+        response = self._set_name(user_id, token, f"{JUDGE_MARKER} Bob")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self._name(user_id), f"{JUDGE_MARKER} Bob")
+
     async def test_names_only_check_judges_a_username(self) -> None:
         await self._checked_homeserver()
         await self.new_user("erin")  # control: a clean username registers
         with self.assertRaisesRegex(AssertionError, "Rate limited"):
             await self.new_user(f"{JUDGE_MARKER.lower()}_erin")
-        self.assertTrue(
-            any(kind == "username" for _, kind in self.mock_moderation.seen_names)
-        )
+        username = self.localpart(f"{JUDGE_MARKER.lower()}_erin")
+        self.assertIn((username, "username"), self.mock_moderation.seen_names)
 
     async def test_name_saves_on_word_lists_during_an_outage(self) -> None:
         await self._checked_homeserver()

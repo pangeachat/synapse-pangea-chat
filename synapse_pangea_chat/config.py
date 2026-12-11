@@ -19,6 +19,9 @@ from synapse_pangea_chat.name_checks.hook import (
     AUDITED_SYNAPSE_VERSION as NAME_CHECKS_AUDITED_SYNAPSE_VERSION,
 )
 from synapse_pangea_chat.name_checks.hook import (
+    DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS,
+)
+from synapse_pangea_chat.name_checks.hook import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS,
 )
 from synapse_pangea_chat.name_checks.rule import (
@@ -256,6 +259,9 @@ class PangeaChatConfig:
         lambda: dict(NAME_CHECKS_DEFAULT_SCORE_LIMITS)
     )
     name_checks_request_timeout_seconds: float = NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS
+    name_checks_names_check_timeout_seconds: float = (
+        NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS
+    )
 
     # --- blocked_join_gate config ---
     # Refuse knocks/joins from users every room admin has blocked. Off switch

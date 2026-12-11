@@ -86,6 +86,9 @@ from synapse_pangea_chat.name_checks.hook import (
     AUDITED_SYNAPSE_VERSION as NAME_CHECKS_AUDITED_SYNAPSE_VERSION,
 )
 from synapse_pangea_chat.name_checks.hook import (
+    DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS,
+)
+from synapse_pangea_chat.name_checks.hook import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS,
 )
 from synapse_pangea_chat.name_checks.rule import (
@@ -367,8 +370,17 @@ _NAME_CHECKS_KEYS = frozenset(
         "refuse_on_full_word_list",
         "score_limits",
         "request_timeout_seconds",
+        "names_check_timeout_seconds",
     }
 )
+
+
+def _positive_seconds(block: dict, block_name: str, key: str, default: float) -> float:
+    """A positive number of seconds from a config block, or raise."""
+    value = block.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError(f'Config "{block_name}.{key}" must be a positive number')
+    return float(value)
 
 
 class PangeaChat:
@@ -1836,18 +1848,18 @@ class PangeaChat:
         name_checks_score_limits = validate_name_score_limits(
             name_checks.get("score_limits", None)
         )
-        name_checks_request_timeout_seconds = name_checks.get(
-            "request_timeout_seconds", NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS
+        name_checks_request_timeout_seconds = _positive_seconds(
+            name_checks,
+            "name_checks",
+            "request_timeout_seconds",
+            NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS,
         )
-        if (
-            isinstance(name_checks_request_timeout_seconds, bool)
-            or not isinstance(name_checks_request_timeout_seconds, (int, float))
-            or name_checks_request_timeout_seconds <= 0
-        ):
-            raise ValueError(
-                'Config "name_checks.request_timeout_seconds" must be a '
-                "positive number"
-            )
+        name_checks_names_check_timeout_seconds = _positive_seconds(
+            name_checks,
+            "name_checks",
+            "names_check_timeout_seconds",
+            NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS,
+        )
         if name_checks_enabled:
             # The check calls the moderation service chat uses; refuse a
             # half-configured one at startup rather than saving every name
@@ -1987,8 +1999,9 @@ class PangeaChat:
             name_checks_require_synapse_version=name_checks_require_synapse_version,
             name_checks_refuse_on_full_word_list=name_checks_refuse_on_full_word_list,
             name_checks_score_limits=name_checks_score_limits,
-            name_checks_request_timeout_seconds=float(
-                name_checks_request_timeout_seconds
+            name_checks_request_timeout_seconds=name_checks_request_timeout_seconds,
+            name_checks_names_check_timeout_seconds=(
+                name_checks_names_check_timeout_seconds
             ),
             blocked_join_gate_enabled=blocked_join_gate_enabled,
             protected_courses_always_reachable=always_reachable,

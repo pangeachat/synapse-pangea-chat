@@ -56,6 +56,14 @@ class _RecordingHTTPServer(ThreadingHTTPServer):
         # Answer every request with this status instead of a verdict, so a
         # test can put the service in an outage. 0 answers normally.
         self.fail_status = 0
+        # Held /choreo/name_check answers only, so a test can time out the
+        # names-only check while the scores still answer.
+        self.name_check_delay_seconds = 0.0
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # A kept-alive connection the homeserver drops between tests resets
+        # here; that is not a failure of anything under test.
+        pass
 
 
 class _MockModerationHandler(BaseHTTPRequestHandler):
@@ -117,6 +125,8 @@ class _MockModerationHandler(BaseHTTPRequestHandler):
     def _name_check(self, server: "_RecordingHTTPServer", body: Any) -> None:
         name = body.get("name", "")
         server.seen_names.append((name, body.get("kind", "")))
+        if server.name_check_delay_seconds:
+            time.sleep(server.name_check_delay_seconds)
         if server.fail_status:
             self._send(server.fail_status, {"detail": "outage"})
             return
@@ -155,6 +165,10 @@ class MockModerationServer:
         homeserver with checks genuinely in flight."""
         self._httpd.delay_seconds = seconds
 
+    def hold_name_checks_for(self, seconds: float) -> None:
+        """Make every later /choreo/name_check answer take ``seconds``."""
+        self._httpd.name_check_delay_seconds = seconds
+
     def fail_with(self, status: int) -> None:
         """Answer every later request with ``status`` (0 to answer normally)."""
         self._httpd.fail_status = status
@@ -164,6 +178,7 @@ class MockModerationServer:
         server that outlives one test."""
         self._httpd.seen_texts.clear()
         self._httpd.seen_names.clear()
+        self._httpd.name_check_delay_seconds = 0.0
         self._httpd.delay_seconds = 0.0
         self._httpd.fail_status = 0
 

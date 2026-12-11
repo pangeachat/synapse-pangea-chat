@@ -720,6 +720,8 @@ NAME_CHECK_VERDICTS = frozenset(
 NAME_CHECK_REASONS = frozenset(
     {"sexual", "profanity", "hate", "drugs_violence", "insult", "self_harm"}
 )
+#: A refusal whose reason is not in `NAME_CHECK_REASONS`: still a refusal.
+NAME_CHECK_UNKNOWN_REASON = "unknown"
 
 
 async def check_name(
@@ -761,8 +763,10 @@ async def check_name(
 
 def _validated_name_check(result: Any) -> Dict[str, Any]:
     """The name check's answer, shape-checked at the trust boundary: a
-    verdict from its vocabulary, and a reason from its vocabulary exactly
-    when the verdict is a refusal. Anything else is no verdict."""
+    verdict from its vocabulary, and a reason only with a refusal. A
+    refusal's reason outside the vocabulary (a reason added after this
+    module) becomes `NAME_CHECK_UNKNOWN_REASON`: a model refused the name, and
+    that stands. Anything else is no verdict."""
     if not isinstance(result, dict):
         raise ModerationCheckError("name check returned a non-object", KIND_SHAPE)
     verdict = result.get("verdict")
@@ -771,9 +775,7 @@ def _validated_name_check(result: Any) -> Dict[str, Any]:
     reason = result.get("reason")
     if verdict == NAME_CHECK_REFUSED:
         if reason not in NAME_CHECK_REASONS:
-            raise ModerationCheckError(
-                "name check refused with no known reason", KIND_SHAPE
-            )
+            reason = NAME_CHECK_UNKNOWN_REASON
     elif reason is not None:
         raise ModerationCheckError(
             "name check gave a reason without refusing", KIND_SHAPE

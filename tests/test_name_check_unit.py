@@ -290,6 +290,20 @@ class TestNamesOnlyCheck(unittest.IsolatedAsyncioTestCase):
             await checker.require_allowed("Ana")
         report.assert_called_once()
         self.assertEqual(report.call_args.args[0], "name_check_unverified")
+        self.assertEqual(report.call_args.kwargs["tags"], {"unanswered": "names_check"})
+
+    async def test_report_names_which_call_gave_no_verdict(self) -> None:
+        for scored, judged, expected in (
+            (None, ALLOWED_JUDGEMENT, "scores"),
+            (None, None, "both"),
+        ):
+            with self.subTest(expected=expected):
+                checker = _checker(scored, judged)
+                with patch(f"{HOOK}.report_failure") as report:
+                    await checker.require_allowed("Ana")
+                self.assertEqual(
+                    report.call_args.kwargs["tags"], {"unanswered": expected}
+                )
 
     async def test_no_scores_but_check_refuses(self) -> None:
         checker = _checker(None, {"verdict": "refused", "reason": "hate"})
@@ -319,6 +333,18 @@ class TestChoreoJudgeName(unittest.IsolatedAsyncioTestCase):
         with patch(f"{HOOK}.check_name", side_effect=unchecked):
             self.assertIsNone(await self._judge()("Ana", DISPLAY_NAME))
 
+    async def test_unknown_reason_keeps_the_refusal_and_reports(self) -> None:
+        async def refused(*_a: Any, **_k: Any) -> dict:
+            return {"verdict": "refused", "reason": "unknown"}
+
+        with (
+            patch(f"{HOOK}.check_name", side_effect=refused),
+            patch(f"{HOOK}.report_failure") as report,
+        ):
+            result = await self._judge()("Ana", DISPLAY_NAME)
+        self.assertEqual(result, {"verdict": "refused", "reason": "unknown"})
+        self.assertEqual(report.call_args.args[0], "name_check_unknown_reason")
+
     async def test_refusal_is_returned(self) -> None:
         async def refused(*_a: Any, **_k: Any) -> dict:
             return {"verdict": "refused", "reason": "sexual"}
@@ -342,12 +368,15 @@ class TestNameCheckShape(unittest.TestCase):
             {"verdict": "allowed", "reason": None},
         )
         bad: object
+        # A refusal for a reason added after this module stays a refusal.
+        self.assertEqual(
+            _validated_name_check({"verdict": "refused", "reason": "spam"}),
+            {"verdict": "refused", "reason": "unknown"},
+        )
         for bad in (
             [],
             {},
             {"verdict": "ok"},
-            {"verdict": "refused"},
-            {"verdict": "refused", "reason": "rude"},
             {"verdict": "allowed", "reason": "insult"},
         ):
             with self.subTest(bad=bad), self.assertRaises(ModerationCheckError):
@@ -546,9 +575,17 @@ class TestNameCheckConfig(unittest.TestCase):
             PangeaChat.parse_config(config)
 
     def test_rejects_bad_timeout(self) -> None:
-        for bad in (0, -1, True, "5"):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                PangeaChat.parse_config(_base_config(request_timeout_seconds=bad))
+        for key in ("request_timeout_seconds", "names_check_timeout_seconds"):
+            for bad in (0, -1, True, "5"):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    PangeaChat.parse_config(_base_config(**{key: bad}))
+
+    def test_names_check_has_its_own_longer_timeout(self) -> None:
+        config = PangeaChat.parse_config(_base_config())
+        self.assertEqual(config.name_checks_request_timeout_seconds, 5.0)
+        self.assertEqual(config.name_checks_names_check_timeout_seconds, 8.0)
+        config = PangeaChat.parse_config(_base_config(names_check_timeout_seconds=3))
+        self.assertEqual(config.name_checks_names_check_timeout_seconds, 3.0)
 
     def test_refuses_unaudited_synapse(self) -> None:
         config = PangeaChat.parse_config(_base_config(enabled=True))

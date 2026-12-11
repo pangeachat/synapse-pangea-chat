@@ -62,6 +62,16 @@ class TestUsernameRefused(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await username_refused(checker, "ana_b"))
         self.assertEqual(_moderate(checker).calls, ["ana b"])
 
+    async def test_names_only_check_reads_the_username_as_written(self) -> None:
+        # The word lists and scores read the words apart; the names-only
+        # check reads the username as typed, the form it was measured on.
+        checker = _checker(_scores())
+        await username_refused(checker, "ana_b")
+        self.assertEqual(_moderate(checker).calls, ["ana b"])
+        self.assertEqual(
+            checker._judge.calls, [("ana_b", "username")]  # type: ignore[attr-defined]
+        )
+
     async def test_clean_username(self) -> None:
         self.assertFalse(await username_refused(_checker(_scores()), "ana_b"))
 
