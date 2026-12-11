@@ -5,7 +5,7 @@ description: "How the homeserver checks a display name or username before it is 
 
 # Name Checks
 
-**Partly implemented** ([client#10023](https://github.com/pangeachat/client/issues/10023)): display names, usernames and names set at sign-up are checked by the word lists and scores. The Google username page's own check, the check written just for names and self-harm incidents are **intended — not yet implemented**.
+**Partly implemented** ([client#10023](https://github.com/pangeachat/client/issues/10023)): display names, usernames and names set at sign-up go through all three checks below. The Google username page's own check and self-harm incidents are **intended — not yet implemented**.
 
 Classmates and teachers see a student's display name and username wherever the student appears. The homeserver checks each name before it saves it, so a student cannot show a slur or a sexual joke to a class. The why is the org [trust-and-safety doc](../../../.github/.github/instructions/trust-and-safety.instructions.md)'s.
 
@@ -43,7 +43,7 @@ Three checks, in order, and the first to refuse decides:
 
 ## When the check cannot run
 
-When the moderation service is down, the name is checked against the word lists only. If it passes, it is saved, and the miss is reported to Sentry. Sign-up and renaming keep working during an outage, as activity rating comments do.
+When the moderation service or the check written for names is down, the name is checked by the checks that still answer, the word lists at least. If it passes them, it is saved, and the miss is reported to Sentry. Sign-up and renaming keep working during an outage, as activity rating comments do.
 
 ## Open questions
 
