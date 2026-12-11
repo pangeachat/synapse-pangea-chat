@@ -52,6 +52,11 @@ is passed, by sending on the server's behalf (Synapse skips it for requests
 the server makes). A shadow-banned account gets a made-up event ID, as
 Synapse's own send route gives it.
 
+The checks are read just before the send, not in one transaction with it:
+Synapse's event creation cannot share one. A room that stops qualifying in
+that moment is accepted: the chat is invite-only, so a third person needs an
+invitation from its other member, and the suspended student cannot invite.
+
 Logs carry no Matrix ID, room ID or message text.
 """
 

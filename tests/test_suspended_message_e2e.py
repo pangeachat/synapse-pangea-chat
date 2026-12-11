@@ -13,6 +13,7 @@ from typing import Any, Dict
 from urllib.parse import quote
 
 from synapse_pangea_chat.moderation import refusal
+from tests.mock_moderation_server import MockModerationServer
 from tests.test_protected_courses_e2e import LIMITS, P, ProtectedE2E
 
 ROUTE = P + "course_management/suspended_message"
@@ -20,6 +21,22 @@ NOT_ALLOWED = "ORG.PANGEA.SUSPENDED_MESSAGE_NOT_ALLOWED"
 
 
 class TestSuspendedMessageE2E(ProtectedE2E):
+    moderation: MockModerationServer
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.moderation = MockModerationServer().start()
+        cls.addClassCleanup(cls.moderation.stop)
+
+    def redacted(self, room: str, event_id: str, token: str) -> bool:
+        event = self.ok(
+            "GET",
+            f"/_matrix/client/v3/rooms/{quote(room)}/event/{quote(event_id)}",
+            token,
+        )
+        return not event.get("content")
+
     def dm(self, token: str, other: str, o_token: str) -> str:
         """A direct chat as the app makes one, listed in ``m.direct``."""
         room = self.ok(
@@ -67,7 +84,15 @@ class TestSuspendedMessageE2E(ProtectedE2E):
 
     async def test_suspended_student_writes_to_the_course_admin(self) -> None:
         await self.homeserver(
-            module_config={**self.config(), "moderation": {"tier1_enabled": True}},
+            module_config={
+                **self.config(),
+                "moderation": {
+                    "tier1_enabled": True,
+                    "tier2_enabled": True,
+                    "choreo_base_url": self.moderation.base_url,
+                    "choreo_access_token": "syt_mock_service_token",
+                },
+            },
             synapse_config_overrides=LIMITS,
         )
         teacher, t_token = await self.teacher()
@@ -139,6 +164,16 @@ class TestSuspendedMessageE2E(ProtectedE2E):
         self.assertEqual(blocked.status_code, 403, blocked.text)
         self.assertEqual(blocked.json()["errcode"], "M_FORBIDDEN")
         self.assertIs(blocked.json().get(refusal.AUTOMATED_FIELD), True)
+
+        # Tier 2 still checks it after it is stored, and removes it.
+        flagged = self.write(s_token, with_admin, "FLAGME you are awful", "t4")
+        self.assertEqual(flagged.status_code, 200, flagged.text)
+        for _ in range(120):
+            if self.redacted(with_admin, flagged.json()["event_id"], t_token):
+                break
+            time.sleep(0.5)
+        else:
+            self.fail("Tier 2 never removed the flagged message")
 
         # A classmate's direct chat, a course chat and the course itself
         # are not chats a paused account may write in.

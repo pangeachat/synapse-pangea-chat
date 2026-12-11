@@ -1,8 +1,9 @@
 """Suspending a managed student's account (pangeachat/.github#1054) against a
 real Synapse: the course admin's route sets Synapse's own suspension, which
-stops the student sending, joining and changing their profile, and leaves
-reading and reporting; only the managing course's admin may; the student and
-the roster read it; reinstating and graduation end it."""
+stops the student sending, joining, inviting, starting a chat and changing
+their profile, and leaves leaving, reading and reporting; only the managing
+course's admin may; the student and the roster read it; reinstating and
+graduation end it."""
 
 from __future__ import annotations
 
@@ -80,6 +81,13 @@ class TestSuspensionE2E(ProtectedE2E):
             "the student's record",
         )
         sent = self.send(chat, t_token).json()["event_id"]
+        side = self.ok(
+            "POST",
+            "/_matrix/client/v3/createRoom",
+            t_token,
+            body={"preset": "private_chat", "invite": [student]},
+        )["room_id"]
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(side)}", s_token, body={})
         unprotected = self.course(o_token)
 
         # Nobody but the managing course's admin; not a course that is not
@@ -100,7 +108,27 @@ class TestSuspensionE2E(ProtectedE2E):
                 body={"displayname": "new"},
             )
         )
-        # Still reads, and still reports a message.
+        # No inviting, and no starting a chat.
+        self.refused_suspended(
+            self.call(
+                "POST",
+                f"/_matrix/client/v3/rooms/{quote(chat)}/invite",
+                s_token,
+                body={"user_id": teacher},
+            )
+        )
+        self.refused_suspended(
+            self.call(
+                "POST",
+                "/_matrix/client/v3/createRoom",
+                s_token,
+                body={"preset": "private_chat"},
+            )
+        )
+        # Still leaves a chat, reads, and reports a message.
+        self.ok(
+            "POST", f"/_matrix/client/v3/rooms/{quote(side)}/leave", s_token, body={}
+        )
         self.ok(
             "GET",
             f"/_matrix/client/v3/rooms/{quote(chat)}/messages",
