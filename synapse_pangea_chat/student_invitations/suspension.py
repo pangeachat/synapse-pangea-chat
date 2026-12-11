@@ -16,8 +16,9 @@ the last managing course ends it too (``after_graduation``). A suspension
 Pangea's team set through Synapse's admin API has no row, and no course
 changes it.
 
-The flag is written after the row when suspending and lifted before the row
-goes when reinstating, so a failed flag write leaves a row a retry finishes.
+The flag, the row and the history row are written in one transaction
+(``store.set_suspended``), so concurrent changes on any process never leave
+them apart.
 """
 
 from __future__ import annotations
@@ -26,7 +27,6 @@ import inspect
 from typing import Any, Collection, Optional, Set
 
 from synapse.types import UserID
-from synapse.util.async_helpers import Linearizer
 
 from synapse_pangea_chat.student_invitations.api import (
     FORBIDDEN,
@@ -39,9 +39,10 @@ from synapse_pangea_chat.student_invitations.api import (
 from synapse_pangea_chat.student_invitations.claim import now_ms
 from synapse_pangea_chat.student_invitations.events import SYSTEM
 from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.store import BY_PANGEA, NOT_MANAGED
 
 NOT_PROTECTED = ("ORG.PANGEA.NOT_PROTECTED", "The course is not Protected")
-BY_PANGEA = (
+BY_PANGEA_ERROR = (
     "ORG.PANGEA.SUSPENDED_BY_PANGEA",
     "The account was suspended by Pangea, not by a course",
 )
@@ -59,7 +60,7 @@ GRADUATED_DETAIL = "graduated"
 # parameters, so only that it exists is checked.
 NATIVE = {
     "get_user_suspended_status": (),
-    "set_user_suspended_status": ("user_id", "suspended"),
+    "set_user_suspended_status_txn": ("txn", "user_id", "suspended"),
 }
 SYNAPSE_VERIFIED = "1.159.0"
 
@@ -85,13 +86,30 @@ def _user_id(value: Any) -> Optional[str]:
     return value
 
 
+class NativeFlag:
+    """Synapse's ``users.suspended``, inside a module transaction: read from
+    the table, written through Synapse's own transaction method, which also
+    drops its cached answer on every process."""
+
+    def __init__(self, main: Any) -> None:
+        self._main = main
+
+    def read_txn(self, txn: Any, user_id: str) -> bool:
+        txn.execute("SELECT suspended FROM users WHERE name = ?", (user_id,))
+        raw = txn.fetchone()
+        return bool(raw[0]) if raw is not None else False
+
+    def set_txn(self, txn: Any, user_id: str, suspended: bool) -> None:
+        self._main.set_user_suspended_status_txn(txn, user_id, suspended)
+
+
 class Suspensions:
     def __init__(self, api: Any, store: Any, admins: Any, controls: Any) -> None:
         self._main = api._hs.get_datastores().main
         self._store = store
         self._admins = admins
         self._controls = controls
-        self._locks = Linearizer("pangea_suspension", clock=api._hs.get_clock())
+        self._flag = NativeFlag(self._main)
 
     def check(self) -> None:
         check_native_suspension(self._main)
@@ -120,23 +138,18 @@ class Suspensions:
             return _conflict(*NOT_PROTECTED)
         if not await self._manages(room_id, user_id):
             return 404, NOT_FOUND
-        async with self._locks.queue(user_id):
-            record = await self._store.suspension(user_id)
-            if record is None and await self.is_suspended(user_id):
-                return _conflict(*BY_PANGEA)
-            try:
-                if wanted:
-                    if (
-                        await self._store.suspend(room_id, user_id, caller, now_ms())
-                        is None
-                    ):
-                        return 404, NOT_FOUND
-                    await self._main.set_user_suspended_status(user_id, True)
-                elif record is not None:
-                    await self._lift(room_id, user_id, caller)
-            except Exception as error:
-                report_failure("account suspension", error, room=room_id, user=user_id)
-                return UNAVAILABLE
+        try:
+            outcome = await self._store.set_suspended(
+                room_id, user_id, wanted, caller, now_ms(), self._flag
+            )
+        except Exception as error:
+            report_failure("account suspension", error, room=room_id, user=user_id)
+            return UNAVAILABLE
+        if outcome == BY_PANGEA:
+            return _conflict(*BY_PANGEA_ERROR)
+        if outcome == NOT_MANAGED:
+            # Graduated or moved since the check above.
+            return 404, NOT_FOUND
         return 200, {"user_id": user_id, "suspended": wanted}
 
     async def _manages(self, room_id: str, user_id: str) -> bool:
@@ -144,12 +157,6 @@ class Suspensions:
         its admin (its controls skip an admin)."""
         courses = (await self._controls.managing([user_id])).get(user_id, [])
         return any(c.room_id == room_id and not c.is_admin for c in courses)
-
-    async def _lift(
-        self, room_id: str, user_id: str, actor: str, detail: Optional[str] = None
-    ) -> None:
-        await self._main.set_user_suspended_status(user_id, False)
-        await self._store.reinstate(room_id, user_id, actor, now_ms(), detail)
 
     # --- reads ---
 
@@ -169,11 +176,18 @@ class Suspensions:
         """Graduating from the last course managing the student ends a
         course's suspension of them, recorded in the graduating course.
         Raises on a failure; graduating again repairs it."""
-        async with self._locks.queue(user_id):
-            if await self._store.suspension(user_id) is None:
-                return
-            if (await self._controls.managing([user_id])).get(user_id):
-                return
-            record = await self._store.managed_record(user_id, room_id)
-            actor = (record or {}).get("graduated_by") or SYSTEM
-            await self._lift(room_id, user_id, actor, GRADUATED_DETAIL)
+        if await self._store.suspension(user_id) is None:
+            return
+        if (await self._controls.managing([user_id])).get(user_id):
+            return
+        record = await self._store.managed_record(user_id, room_id)
+        actor = (record or {}).get("graduated_by") or SYSTEM
+        await self._store.set_suspended(
+            room_id,
+            user_id,
+            False,
+            actor,
+            now_ms(),
+            self._flag,
+            detail=GRADUATED_DETAIL,
+        )

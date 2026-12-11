@@ -31,24 +31,53 @@ OTHER_TEACHER = "@other-teacher:x"
 
 
 class NativeFlag:
-    """Synapse's ``users.suspended``, on the harness's main store."""
+    """Synapse's ``users`` table and its suspension methods, on the harness's
+    in-memory database, so the module's transaction writes it as on a real
+    homeserver."""
 
     def __init__(self, main: Any) -> None:
-        self.suspended: Set[str] = set()
+        self._db = main.db_pool
         self.fail_set = False
         main.get_user_suspended_status = self.get
-        main.set_user_suspended_status = self.set
+        main.set_user_suspended_status_txn = self.set_txn
+
+    async def ready(self, *user_ids: str) -> None:
+        def create(txn: Any) -> None:
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS users"
+                " (name TEXT PRIMARY KEY, suspended BOOLEAN NOT NULL DEFAULT FALSE)"
+            )
+            for user_id in user_ids:
+                txn.execute("INSERT INTO users (name) VALUES (?)", (user_id,))
+
+        await self._db.runInteraction("test_users", create)
 
     async def get(self, user_id: str) -> bool:
-        return user_id in self.suspended
+        def select(txn: Any) -> bool:
+            txn.execute("SELECT suspended FROM users WHERE name = ?", (user_id,))
+            raw = txn.fetchone()
+            return bool(raw and raw[0])
 
-    async def set(self, user_id: str, suspended: bool) -> None:
+        return bool(await self._db.runInteraction("test_get", select))
+
+    def set_txn(self, txn: Any, user_id: str, suspended: bool) -> None:
+        txn.execute(
+            "UPDATE users SET suspended = ? WHERE name = ?", (suspended, user_id)
+        )
         if self.fail_set:
             raise RuntimeError("database down")
-        if suspended:
-            self.suspended.add(user_id)
-        else:
-            self.suspended.discard(user_id)
+
+    async def set_by_team(self, user_id: str) -> None:
+        await self._db.runInteraction(
+            "test_team", lambda txn: self.set_txn(txn, user_id, True)
+        )
+
+    async def suspended_now(self) -> Set[str]:
+        def select(txn: Any) -> Set[str]:
+            txn.execute("SELECT name FROM users WHERE suspended")
+            return {name for (name,) in txn.fetchall()}
+
+        return cast(Set[str], await self._db.runInteraction("test_all", select))
 
 
 class ManagingFromStore:
@@ -80,6 +109,8 @@ class _SuspensionBase(_Base):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
         self.native = NativeFlag(self.h.main)
+        await self.store.ensure()
+        await self.native.ready(STUDENT, OTHER, THIRD, "@asked:x", "@nobody:x")
         self.h.admins.protected = {ROOM, OTHER_ROOM}
         self.h.admins.admins.add((OTHER_ROOM, OTHER_TEACHER))
         self.s = Suspensions(
@@ -126,12 +157,12 @@ class TestWhoMaySuspendWhom(_SuspensionBase):
             await self.suspend(TEACHER),
             (200, {"user_id": STUDENT, "suspended": True}),
         )
-        self.assertEqual(self.native.suspended, {STUDENT})
+        self.assertEqual(await self.native.suspended_now(), {STUDENT})
         self.assertEqual(
             await self.reinstate(TEACHER),
             (200, {"user_id": STUDENT, "suspended": False}),
         )
-        self.assertEqual(self.native.suspended, set())
+        self.assertEqual(await self.native.suspended_now(), set())
         self.assertEqual(
             await self.actions(),
             [
@@ -145,14 +176,14 @@ class TestWhoMaySuspendWhom(_SuspensionBase):
             with self.subTest(caller=caller):
                 status, body = await self.suspend(caller)
                 self.assertEqual((status, body["errcode"]), (403, "M_FORBIDDEN"))
-        self.assertEqual(self.native.suspended, set())
+        self.assertEqual(await self.native.suspended_now(), set())
         self.assertEqual(await self.actions(), [])
 
     async def test_a_course_that_is_not_protected_cannot_suspend(self):
         self.h.admins.protected = {OTHER_ROOM}
         status, body = await self.suspend(TEACHER)
         self.assertEqual((status, body["errcode"]), (409, "ORG.PANGEA.NOT_PROTECTED"))
-        self.assertEqual(self.native.suspended, set())
+        self.assertEqual(await self.native.suspended_now(), set())
 
     async def test_a_student_this_course_does_not_manage_is_refused(self):
         # Not managed anywhere; managed only by another course; once managed
@@ -165,14 +196,14 @@ class TestWhoMaySuspendWhom(_SuspensionBase):
             with self.subTest(user_id=user_id):
                 status, body = await self.suspend(TEACHER, user_id)
                 self.assertEqual((status, body["errcode"]), (404, "M_NOT_FOUND"))
-        self.assertEqual(self.native.suspended, set())
+        self.assertEqual(await self.native.suspended_now(), set())
         self.assertEqual(await self.actions(), [])
 
     async def test_a_managed_student_made_the_courses_admin_is_refused(self):
         self.h.admins.admins.add((ROOM, STUDENT))
         status, _ = await self.suspend(TEACHER)
         self.assertEqual(status, 404)
-        self.assertEqual(self.native.suspended, set())
+        self.assertEqual(await self.native.suspended_now(), set())
 
     async def test_an_admin_of_any_managing_course_reinstates(self):
         await self.manage(OTHER_ROOM, STUDENT)
@@ -181,10 +212,10 @@ class TestWhoMaySuspendWhom(_SuspensionBase):
         # not admin, but can through their own.
         status, _ = await self.reinstate(OTHER_TEACHER, room_id=ROOM)
         self.assertEqual(status, 403)
-        self.assertEqual(self.native.suspended, {STUDENT})
+        self.assertEqual(await self.native.suspended_now(), {STUDENT})
         status, body = await self.reinstate(OTHER_TEACHER, room_id=OTHER_ROOM)
         self.assertEqual((status, body["suspended"]), (200, False))
-        self.assertEqual(self.native.suspended, set())
+        self.assertEqual(await self.native.suspended_now(), set())
         self.assertEqual(
             await self.actions(OTHER_ROOM),
             [(STUDENT, OTHER_TEACHER, "reinstated", None)],
@@ -193,7 +224,7 @@ class TestWhoMaySuspendWhom(_SuspensionBase):
     async def test_a_suspension_the_team_made_is_not_the_courses_to_change(self):
         # Suspended by a server admin through Synapse's own admin API: no
         # course record, so a course admin neither takes it over nor lifts it.
-        self.native.suspended.add(STUDENT)
+        await self.native.set_by_team(STUDENT)
         status, body = await self.suspend(TEACHER)
         self.assertEqual(
             (status, body["errcode"]), (409, "ORG.PANGEA.SUSPENDED_BY_PANGEA")
@@ -202,7 +233,7 @@ class TestWhoMaySuspendWhom(_SuspensionBase):
         self.assertEqual(
             (status, body["errcode"]), (409, "ORG.PANGEA.SUSPENDED_BY_PANGEA")
         )
-        self.assertEqual(self.native.suspended, {STUDENT})
+        self.assertEqual(await self.native.suspended_now(), {STUDENT})
         self.assertEqual(await self.actions(), [])
 
     async def test_repeats_are_safe_and_write_one_row_each(self):
@@ -217,25 +248,27 @@ class TestWhoMaySuspendWhom(_SuspensionBase):
             [a for _, _, a, _ in await self.actions()], ["suspended", "reinstated"]
         )
 
-    async def test_a_failed_flag_write_is_finished_by_a_retry(self):
+    async def test_a_failed_flag_write_leaves_nothing_written(self):
+        # The flag, the course's row and the history row are one transaction.
         self.native.fail_set = True
         with patch.object(suspension_module, "report_failure") as report:
             status, body = await self.suspend(TEACHER)
         self.assertEqual(status, 503)
         self.assertEqual(body["errcode"], "ORG.PANGEA.SUSPENSION_UNAVAILABLE")
         report.assert_called_once()
+        self.assertEqual(await self.native.suspended_now(), set())
+        self.assertIsNone(await self.store.suspension(STUDENT))
+        self.assertEqual(await self.actions(), [])
         self.native.fail_set = False
         self.assertEqual((await self.suspend(TEACHER))[0], 200)
-        self.assertEqual(self.native.suspended, {STUDENT})
-        # Reinstating: the flag is lifted before the record goes, so a failed
-        # lift keeps the record and a retry finishes it.
         self.native.fail_set = True
         with patch.object(suspension_module, "report_failure"):
             self.assertEqual((await self.reinstate(TEACHER))[0], 503)
-        self.assertEqual(self.native.suspended, {STUDENT})
+        self.assertEqual(await self.native.suspended_now(), {STUDENT})
+        self.assertIsNotNone(await self.store.suspension(STUDENT))
         self.native.fail_set = False
         self.assertEqual((await self.reinstate(TEACHER))[0], 200)
-        self.assertEqual(self.native.suspended, set())
+        self.assertEqual(await self.native.suspended_now(), set())
         self.assertEqual(
             [a for _, _, a, _ in await self.actions()], ["suspended", "reinstated"]
         )
@@ -264,7 +297,7 @@ class TestReads(_SuspensionBase):
             await self.s.mine(STUDENT), (200, {"suspended": True, "room_id": ROOM})
         )
         # The team's suspension is a suspension too, with no course to ask.
-        self.native.suspended.add(OTHER)
+        await self.native.set_by_team(OTHER)
         self.assertEqual(
             await self.s.mine(OTHER), (200, {"suspended": True, "room_id": None})
         )
@@ -282,10 +315,10 @@ class TestGraduation(_SuspensionBase):
         await self.store.graduate(ROOM, [STUDENT], TEACHER, 10)
         await self.s.after_graduation(ROOM, STUDENT)
         # Another course still manages them: still suspended.
-        self.assertEqual(self.native.suspended, {STUDENT})
+        self.assertEqual(await self.native.suspended_now(), {STUDENT})
         await self.store.graduate(OTHER_ROOM, [STUDENT], OTHER_TEACHER, 20)
         await self.s.after_graduation(OTHER_ROOM, STUDENT)
-        self.assertEqual(self.native.suspended, set())
+        self.assertEqual(await self.native.suspended_now(), set())
         self.assertEqual(
             await self.actions(OTHER_ROOM),
             [(STUDENT, OTHER_TEACHER, "reinstated", "graduated")],
@@ -295,15 +328,15 @@ class TestGraduation(_SuspensionBase):
         self.assertEqual(len(await self.actions(OTHER_ROOM)), 1)
 
     async def test_graduation_leaves_the_teams_suspension(self):
-        self.native.suspended.add(STUDENT)
+        await self.native.set_by_team(STUDENT)
         await self.store.graduate(ROOM, [STUDENT], TEACHER, 10)
         await self.s.after_graduation(ROOM, STUDENT)
-        self.assertEqual(self.native.suspended, {STUDENT})
+        self.assertEqual(await self.native.suspended_now(), {STUDENT})
 
 
 class TestStartupCheck(_SuspensionBase):
     def test_a_synapse_without_the_flag_stops_the_server(self):
         check_native_suspension(self.h.main)
-        del self.h.main.set_user_suspended_status
+        del self.h.main.set_user_suspended_status_txn
         with self.assertRaises(RuntimeError):
             check_native_suspension(self.h.main)
