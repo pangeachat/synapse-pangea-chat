@@ -59,7 +59,7 @@ OTHER_COURSE = "!other-course:example.com"
 ROOM = "!room:example.com"
 ACTIVITY = "act-1"
 TEACHER = "@teacher:example.com"
-CAPACITY = 12
+CAPACITY = 4
 COURSE_MISSIONS_LOGGER = (
     "synapse.module.synapse_pangea_chat.email_invite.course_missions"
 )
@@ -382,15 +382,15 @@ class TestRoomCount(unittest.TestCase):
 
 
 class TestPickRoom(unittest.TestCase):
-    def test_eleven_admits_one_more(self):
-        self.assertEqual(pick_room([("!a", 11)], CAPACITY), "!a")
+    def test_three_admits_one_more(self):
+        self.assertEqual(pick_room([("!a", 3)], CAPACITY), "!a")
 
-    def test_twelve_opens_a_new_room(self):
-        self.assertIsNone(pick_room([("!a", 12)], CAPACITY))
+    def test_four_opens_a_new_room(self):
+        self.assertIsNone(pick_room([("!a", 4)], CAPACITY))
         self.assertIsNone(pick_room([], CAPACITY))
 
     def test_the_fullest_room_with_space_ties_to_the_first_listed(self):
-        rooms = [("!a", 3), ("!b", 12), ("!c", 7), ("!d", 7)]
+        rooms = [("!a", 1), ("!b", 4), ("!c", 2), ("!d", 2)]
         self.assertEqual(pick_room(rooms, CAPACITY), "!c")
 
 
