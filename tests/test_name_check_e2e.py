@@ -189,6 +189,14 @@ class TestNameCheckE2E(BaseSynapseE2ETest):
         self.assertEqual(self.mock_moderation.seen_texts, [])
         self.assertEqual(self.mock_moderation.seen_names, [])
 
+    async def test_no_username_page_check_when_name_checks_are_off(self) -> None:
+        await self.homeserver()
+        response = requests.get(
+            f"{self.server_url}/_synapse/client/pangea/v1/username_check",
+            params={"username": "bob"},
+        )
+        self.assertEqual(response.status_code, 404, response.text)
+
     async def test_other_sign_up_routes_refuse_the_username(self) -> None:
         await self._checked_homeserver()
         # Shared-secret registration, through Synapse's own register_user,
