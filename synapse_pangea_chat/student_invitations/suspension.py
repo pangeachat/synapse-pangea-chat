@@ -192,7 +192,10 @@ class Suspensions:
         if (await self._controls.managing([user_id])).get(user_id):
             return
         # The managed records read just now as not Protected (a claim in any
-        # course writes one); any other found by the write keeps the pause.
+        # course writes one); any other found by the write keeps the pause. A
+        # course among them turning Protected in this instant is not re-read:
+        # the pause ends with the course that set it, and the newly Protected
+        # course may suspend the student itself.
         rows = await self._store.managing_courses([user_id])
         record = await self._store.managed_record(user_id, room_id)
         actor = (record or {}).get("graduated_by") or SYSTEM
