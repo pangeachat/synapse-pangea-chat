@@ -706,6 +706,83 @@ async def moderate_text(
         raise
 
 
+#: `/choreo/name_check`'s vocabulary (2-step-choreographer
+#: name-checks.instructions.md). A value outside it is a shape failure, never
+#: read as a verdict.
+NAME_CHECK_PATH = "/choreo/name_check"
+NAME_CHECK_KINDS = frozenset({"display_name", "username"})
+NAME_CHECK_ALLOWED = "allowed"
+NAME_CHECK_REFUSED = "refused"
+NAME_CHECK_NOT_CHECKED = "not_checked"
+NAME_CHECK_VERDICTS = frozenset(
+    {NAME_CHECK_ALLOWED, NAME_CHECK_REFUSED, NAME_CHECK_NOT_CHECKED}
+)
+NAME_CHECK_REASONS = frozenset(
+    {"sexual", "profanity", "hate", "drugs_violence", "insult", "self_harm"}
+)
+#: A refusal whose reason is not in `NAME_CHECK_REASONS`: still a refusal.
+NAME_CHECK_UNKNOWN_REASON = "unknown"
+
+
+async def check_name(
+    name: str,
+    kind: str,
+    base_url: str,
+    access_token: str,
+    *,
+    agent: Any,
+    clock: Any,
+    timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
+) -> Dict[str, Any]:
+    """Return `/choreo/name_check`'s answer for one display name or username:
+    `{"verdict": ..., "reason": ...}`, shape-checked.
+
+    Same exchange as `moderate_text` (deadlines, bounded body, chain
+    severing), a different route. Raises ModerationCheckError on any
+    transport, HTTP, decode or shape failure; the caller owns what that means.
+    """
+    if kind not in NAME_CHECK_KINDS:
+        raise ValueError(f"unknown name kind {kind!r}")
+    try:
+        result = await _exchange(
+            {"name": name, "kind": kind},
+            base_url,
+            access_token,
+            agent,
+            clock,
+            timeout_seconds,
+            batched=False,
+            path=NAME_CHECK_PATH,
+        )
+        return _validated_name_check(result)
+    except ModerationCheckError as error:
+        # Severed one frame out from every raise site, as in `moderate_text`.
+        _severed(error)
+        raise
+
+
+def _validated_name_check(result: Any) -> Dict[str, Any]:
+    """The name check's answer, shape-checked at the trust boundary: a
+    verdict from its vocabulary, and a reason only with a refusal. A
+    refusal's reason outside the vocabulary (a reason added after this
+    module) becomes `NAME_CHECK_UNKNOWN_REASON`: a model refused the name, and
+    that stands. Anything else is no verdict."""
+    if not isinstance(result, dict):
+        raise ModerationCheckError("name check returned a non-object", KIND_SHAPE)
+    verdict = result.get("verdict")
+    if verdict not in NAME_CHECK_VERDICTS:
+        raise ModerationCheckError("name check returned no known verdict", KIND_SHAPE)
+    reason = result.get("reason")
+    if verdict == NAME_CHECK_REFUSED:
+        if reason not in NAME_CHECK_REASONS:
+            reason = NAME_CHECK_UNKNOWN_REASON
+    elif reason is not None:
+        raise ModerationCheckError(
+            "name check gave a reason without refusing", KIND_SHAPE
+        )
+    return {"verdict": verdict, "reason": reason}
+
+
 async def moderate_texts(
     texts: Sequence[str],
     base_url: str,
@@ -791,8 +868,10 @@ async def _exchange(
     timeout_seconds: float,
     *,
     batched: bool,
+    path: str = "/choreo/moderate",
 ) -> Any:
-    """One POST to `/choreo/moderate`, decoded but not yet interpreted.
+    """One POST to a choreographer moderation route (`/choreo/moderate`
+    unless `path` names another), decoded but not yet interpreted.
 
     Shared by the single and batched callers so that the two deadlines, the
     bounded body read, the status-before-body ordering and the chain severing
@@ -812,7 +891,7 @@ async def _exchange(
             b"Content-Type": [b"application/json"],
         }
     )
-    uri = f"{base_url.rstrip('/')}/choreo/moderate".encode("utf-8")
+    uri = f"{base_url.rstrip('/')}{path}".encode("utf-8")
 
     deadline = clock.time() + timeout_seconds
     # Set by whichever deadline fires, and read by the classifier below. The
