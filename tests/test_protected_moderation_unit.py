@@ -17,6 +17,7 @@ from synapse_pangea_chat.moderation.incidents import (
     Incident,
 )
 from synapse_pangea_chat.moderation.recorder import IncidentRecorder
+from synapse_pangea_chat.moderation.room_names import RoomSnapshot
 
 STUDENT = "@student:hs"
 OTHER = "@other:hs"
@@ -34,8 +35,13 @@ OWNERS: Dict[str, Tuple[str, ...]] = {
 }
 
 
-#: The course spaces each user is joined to.
-COURSES_OF: Dict[str, Tuple[str, ...]] = {STUDENT: (PROTECTED,), OTHER: (PLAIN,)}
+#: The course spaces each user is joined to. A direct message is private, so
+#: none of these is reached by being joined (Will on synapse#450); offered so a
+#: recorder that routed by membership would be caught.
+COURSES_OF: Dict[str, Tuple[str, ...]] = {
+    STUDENT: (PLAIN, PROTECTED),
+    OTHER: (PLAIN,),
+}
 
 
 class _Courses:
@@ -48,12 +54,13 @@ class _Courses:
         return OWNERS[room_id]
 
     async def for_user(self, user_id: str) -> Tuple[str, ...]:
+        """Membership-based routing, which must never be consulted."""
         return COURSES_OF.get(user_id, ())
 
 
 class _Names:
-    async def label(self, room_id: str, subject_id: Any, position: int) -> str:
-        return "Chat"
+    async def snapshot(self, room_id: str, subject_id: Any, position: int) -> Any:
+        return RoomSnapshot(name="Chat")
 
 
 async def _managing(user_id: str) -> Tuple[str, ...]:
@@ -136,18 +143,23 @@ class ManagedFlagsRouteTest(unittest.IsolatedAsyncioTestCase):
             await self.courses(DM, sender=OTHER, action=ACTION_BLOCKED), ()
         )
 
-    async def test_self_harm_in_a_dm_reaches_every_course_of_the_student(
+    async def test_self_harm_in_a_dm_from_an_unmanaged_sender_reaches_no_course(
         self,
     ) -> None:
-        # synapse#444, for any student; a course's own chat keeps its course.
-        self.assertEqual(await self.courses(DM, sender=OTHER, self_harm=True), (PLAIN,))
+        # A direct message is private (Will on synapse#450): the sender's own
+        # course (PLAIN) is not told.
+        self.assertEqual(await self.courses(DM, sender=OTHER, self_harm=True), ())
+        # A course's own chat keeps its course.
         self.assertEqual(
-            await self.courses(PROTECTED_CHAT, sender=OTHER, self_harm=True),
-            (PROTECTED,),
+            await self.courses(PLAIN_CHAT, sender=OTHER, self_harm=True), (PLAIN,)
         )
-        self.assertEqual(await self.courses(DM, sender=OTHER), ())
-        # A chat whose courses cannot be read is not a chat no course owns.
-        self.assertEqual(await self.courses(BROKEN, sender=OTHER, self_harm=True), ())
+
+    async def test_self_harm_in_a_dm_from_a_managed_sender_reaches_only_protected(
+        self,
+    ) -> None:
+        # Like any other flag from a managed student: their Protected course,
+        # not the other course they are in.
+        self.assertEqual(await self.courses(DM, self_harm=True), (PROTECTED,))
 
     async def test_with_protected_courses_off_nothing_changes(self) -> None:
         self.assertEqual(await self.courses(DM, managing=None), ())

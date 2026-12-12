@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import random
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -21,6 +21,12 @@ from synapse.util.threepids import check_3pid_allowed, validate_email
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.email_policy import is_valid_email_address
+from synapse_pangea_chat.name_checks.hook import (
+    USERNAME_REFUSED_MESSAGE,
+    NameChecker,
+    NameRefusedError,
+)
+from synapse_pangea_chat.name_checks.signup import username_refused
 from synapse_pangea_chat.register_email.is_rate_limited import is_rate_limited
 
 logger = logging.getLogger(
@@ -40,10 +46,19 @@ class RegisterEmailRequestToken(Resource):
 
     isLeaf = True
 
-    def __init__(self, api: ModuleApi, config: PangeaChatConfig):
+    def __init__(
+        self,
+        api: ModuleApi,
+        config: PangeaChatConfig,
+        *,
+        name_checker: Optional[NameChecker] = None,
+    ):
         super().__init__()
         self._api = api
         self._config = config
+        #: Set when name checks are on: a username the check refuses is
+        #: refused here, with a reason, before any email is sent.
+        self._name_checker = name_checker
         self._hs = api._hs
         self._registration_handler = self._hs.get_registration_handler()
         self._identity_handler = self._hs.get_identity_handler()
@@ -142,6 +157,19 @@ class RegisterEmailRequestToken(Resource):
                         "errcode": getattr(e.errcode, "value", str(e.errcode)),
                         "error": e.msg,
                     },
+                    send_cors=True,
+                )
+                return
+
+            # --- Name check (only for a username Synapse would accept) ---
+            if self._name_checker is not None and await username_refused(
+                self._name_checker, username
+            ):
+                refusal = NameRefusedError(USERNAME_REFUSED_MESSAGE)
+                respond_with_json(
+                    request,
+                    refusal.code,
+                    refusal.error_dict(None),
                     send_cors=True,
                 )
                 return

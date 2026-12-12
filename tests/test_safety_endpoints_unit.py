@@ -20,6 +20,7 @@ from synapse.http.site import SynapseRequest
 from synapse.types import UserID
 
 from synapse_pangea_chat import PangeaChat
+from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.moderation.disposition import CREATE_TABLE_SQL
 from synapse_pangea_chat.moderation.incidents import (
     ACTION_PRESERVED,
@@ -250,31 +251,25 @@ class TestReportSnapshot(ReportCase):
         self.assertEqual(row.text, "you are awful")
         self.assertEqual(row.reason, "this is bullying")
         self.assertEqual(row.room_name, "Week 3 chat")
+        self.assertIsNone(row.room_members, "a named chat records only its name")
         self.assertEqual(
             row.course_ids,
             (COURSE_A,),
             "a report reached a course other than the chat's",
         )
 
-    async def test_a_report_in_a_chat_no_course_owns_reaches_the_peoples_courses(
-        self,
-    ) -> None:
-        """synapse#445: the course the two people share; with none, the
-        reporter's own courses; with no course, recorded only."""
-        self.world.unlink(COURSE_A, ROOM)
-        self.world.join(OUTSIDER, COURSE_B)
-        for reporter in (OUTSIDER, "@nobody:example.org"):
-            self.world.join(reporter, ROOM)
-        for reporter, report_id, want in (
-            (TEACHER, "shared", (COURSE_A,)),
-            (OUTSIDER, "own", (COURSE_B,)),
-            ("@nobody:example.org", "none", ()),
-        ):
-            status, payload = await self._report(reporter, report_id=report_id)
-            self.assertEqual(status, 200, reporter)
-            row = await self.store.get(payload["incident_id"])
-            assert row is not None
-            self.assertEqual(row.course_ids, want, reporter)
+    async def test_a_report_in_a_private_chat_records_who_was_in_it(self) -> None:
+        handler = ReportHandler(
+            self.hs, self.store, self.world.courses(), _classroom().room_names()
+        )
+        status, payload = await handler.report(
+            UserID.from_string(TEACHER), _report_body()
+        )
+        self.assertEqual(status, 200)
+        row = await self.store.get(payload["incident_id"])
+        assert row is not None
+        self.assertEqual(row.room_members, (STUDENT, TEACHER))
+        self.assertEqual(row.room_member_count, 2)
 
     async def test_a_report_in_a_course_chat_reaches_only_that_course(
         self,
@@ -358,6 +353,98 @@ class TestReportSnapshot(ReportCase):
 # ---------------------------------------------------------------------------
 
 
+PROTECTED = "!protected:example.org"
+
+
+class _MembershipCourses(ChatCourses):
+    """The chat's courses, and also - as membership-based routing would ask -
+    the courses a user is joined to. A direct message is private (Will on
+    synapse#450), so a report must never be routed by the second."""
+
+    def __init__(self, world: Any) -> None:
+        super().__init__(
+            state_at=world.state_at, current_position=lambda: world.position
+        )
+        self._world = world
+
+    async def for_user(self, user_id: str) -> Tuple[str, ...]:
+        joined = self._world.joined.get(user_id, ())
+        return tuple(sorted(r for r in joined if self._world.plans.get(r)))
+
+
+class TestReportRouting(ReportCase):
+    """A report goes to the course owning the chat and to each Protected
+    course managing the reported student; nowhere else."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.managed: Dict[str, Tuple[str, ...]] = {}
+        self.handler = ReportHandler(
+            self.hs,
+            self.store,
+            _MembershipCourses(self.world),
+            self.world.room_names(),
+            managing_courses=self._managing,
+        )
+
+    async def _managing(self, user_id: str) -> Tuple[str, ...]:
+        return self.managed.get(user_id, ())
+
+    async def _courses(self, reporter: str = TEACHER) -> Tuple[str, ...]:
+        status, payload = await self._report(reporter)
+        self.assertEqual(status, 200)
+        row = await self.store.get(payload["incident_id"])
+        assert row is not None
+        return tuple(row.course_ids or ())
+
+    async def test_a_dm_report_about_an_unmanaged_student_reaches_no_course(
+        self,
+    ) -> None:
+        """Recorded only, though the two share course A and the reporter
+        also teaches B."""
+        self.world.unlink(COURSE_A, ROOM)
+        self.assertEqual(await self._courses(), ())
+        self.assertEqual(len(_rows(self.hs.store.db_pool)), 1)
+
+    async def test_a_dm_report_about_a_managed_student_reaches_only_protected(
+        self,
+    ) -> None:
+        """Their Protected course, not course A they share, nor B."""
+        self.world.unlink(COURSE_A, ROOM)
+        self.managed[STUDENT] = (PROTECTED,)
+        self.assertEqual(await self._courses(), (PROTECTED,))
+
+    async def test_a_course_chat_report_about_a_managed_student_adds_protected(
+        self,
+    ) -> None:
+        self.managed[STUDENT] = (PROTECTED, COURSE_A)
+        self.assertEqual(await self._courses(), (COURSE_A, PROTECTED))
+
+    async def test_a_course_chat_report_about_an_unmanaged_student_is_unchanged(
+        self,
+    ) -> None:
+        self.managed[TEACHER] = (PROTECTED,)  # the reporter's management is no matter
+        self.assertEqual(await self._courses(), (COURSE_A,))
+
+    async def test_a_failed_management_lookup_fails_the_report(self) -> None:
+        """Raised, as the chat's lookup is, so the client's retry with the
+        same id routes it; nothing is recorded meanwhile."""
+
+        async def broken(user_id: str) -> Tuple[str, ...]:
+            raise RuntimeError("down")
+
+        self.handler = ReportHandler(
+            self.hs,
+            self.store,
+            self.world.courses(),
+            self.world.room_names(),
+            managing_courses=broken,
+        )
+        with self.assertRaises(RuntimeError):
+            await self._report()
+        self.assertEqual(_rows(self.hs.store.db_pool), [])
+
+
 class TestReadIsCourseAdminsOnly(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.hs = FakeHomeServer()
@@ -395,6 +482,8 @@ class TestReadIsCourseAdminsOnly(unittest.IsolatedAsyncioTestCase):
                 "reporter_id",
                 "room_id",
                 "room_name",
+                "room_members",
+                "room_member_count",
                 "event_id",
                 "categories",
                 "self_harm",
@@ -682,6 +771,21 @@ class TestBackfill(StartupCase):
             (event_id, ROOM, disposition, category, 500, "claim"),
         )
         self.hs.store.db_pool.connection.commit()
+
+    async def test_a_legacy_decision_in_a_private_chat_records_its_members_then(
+        self,
+    ) -> None:
+        sent_at = self.world.position
+        self.world.join(OUTSIDER, ROOM)
+        self._event(
+            "$msg", ROOM, sent_at, content={"msgtype": "m.text", "body": "awful"}
+        )
+        self._decision("$msg", "redacted", "harassment")
+        self.assertEqual(await self._startup().backfill(), 1)
+        row = await self.store.get("mod:$msg")
+        assert row is not None
+        self.assertEqual(row.room_members, (STUDENT, TEACHER))
+        self.assertEqual(row.room_member_count, 2)
 
     async def test_the_legacy_decisions_are_copied_with_the_courses_of_their_time(
         self,

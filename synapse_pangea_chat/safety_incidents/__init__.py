@@ -7,12 +7,13 @@ moderation's and reports' alike - live in `moderation.incidents`; the design is
 in `.github/instructions/moderation.instructions.md`.
 """
 
-from typing import Any
+from typing import Any, Optional
 
 from synapse.module_api import ModuleApi
 
 from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.moderation.incidents import IncidentStore
+from synapse_pangea_chat.moderation.recorder import ManagingCourses
 from synapse_pangea_chat.safety_incidents.handlers import ReadHandler, ReportHandler
 from synapse_pangea_chat.safety_incidents.resources import (
     SafetyIncidents,
@@ -27,9 +28,12 @@ INCIDENTS_PATH = "/_synapse/client/pangea/v1/safety_incidents"
 __all__ = ["register_safety_incidents"]
 
 
-def register_safety_incidents(api: ModuleApi, config: Any) -> None:
+def register_safety_incidents(
+    api: ModuleApi, config: Any, managing_courses: Optional[ManagingCourses] = None
+) -> None:
     """Register both endpoints, and - on the background-tasks instance - the
-    one-time backfill and the startup sweep."""
+    one-time backfill and the startup sweep. ``managing_courses`` also sends a
+    report about a managed student to their Protected courses."""
     homeserver = api._hs
     store = IncidentStore(homeserver)
     courses = ChatCourses.from_homeserver(homeserver)
@@ -37,7 +41,9 @@ def register_safety_incidents(api: ModuleApi, config: Any) -> None:
         path=REPORT_PATH,
         resource=SafetyReport(
             homeserver,
-            ReportHandler(homeserver, store, courses),
+            ReportHandler(
+                homeserver, store, courses, managing_courses=managing_courses
+            ),
             SlidingWindowLimit(
                 config.safety_report_requests_per_burst,
                 config.safety_report_burst_duration_seconds,

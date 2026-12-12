@@ -4,7 +4,7 @@
 (``events.py``): a row each time an account becomes managed by a course
 (written in the same transaction as the managed record, and only when that
 record actually starts), is asked or declines, has a control changed, or
-leaves, is removed or banned, rejoins, graduates or is moved. A row holds the course, the student,
+leaves, is removed or banned, rejoins, graduates or is moved, or is suspended or reinstated. A row holds the course, the student,
 who acted (a Matrix id, or ``system``), the action, how the student joined
 the course, the time, and a ``detail`` for a control change. A control change
 is the course's, not a student's: its row has no student and no join method.
@@ -38,6 +38,11 @@ REJOINED = "rejoined"
 # it to another course (``detail`` names it, ``to <room>`` or ``from <room>``).
 GRADUATION = "graduated"
 MOVED = "moved"
+# A course admin suspends or reinstates a managed student's account
+# (pangeachat/.github#1054, ``suspension.py``); graduating from the last
+# managing course ends it, a ``reinstated`` row with ``detail`` "graduated".
+SUSPENDED = "suspended"
+REINSTATED = "reinstated"
 MANAGED_ACTIONS = frozenset(
     {
         MANAGEMENT_STARTED,
@@ -50,6 +55,8 @@ MANAGED_ACTIONS = frozenset(
         REJOINED,
         GRADUATION,
         MOVED,
+        SUSPENDED,
+        REINSTATED,
     }
 )
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
 from synapse.api.errors import (
     AuthError,
@@ -40,10 +40,18 @@ class UserDirectorySearch(Resource):
 
     isLeaf = True
 
-    def __init__(self, api: ModuleApi, config: PangeaChatConfig):
+    def __init__(
+        self,
+        api: ModuleApi,
+        config: PangeaChatConfig,
+        ensure_managed_table: Optional[Callable[[], Awaitable[None]]] = None,
+    ):
         super().__init__()
         self._api = api
         self._config = config
+        # The search reads pangea_managed_account, which the student
+        # invitations store creates on first use.
+        self._ensure_managed_table = ensure_managed_table
         self._auth = self._api._hs.get_auth()
         self._datastores = self._api._hs.get_datastores()
         self._server_name: str = self._api.server_name
@@ -104,6 +112,8 @@ class UserDirectorySearch(Resource):
                 return
 
             json_path = path_str.split(".")
+            if self._ensure_managed_table is not None:
+                await self._ensure_managed_table()
 
             data = await search_users_db(
                 self._datastores.main.db_pool,
