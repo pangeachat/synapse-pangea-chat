@@ -310,7 +310,8 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         )
         self.assertEqual(resp.status_code, 403, resp.text)
 
-        # The early member accepts; the code student leaves and comes back.
+        # The early member accepts; the code student cannot leave on their own,
+        # but is removed by the teacher and comes back.
         self.assertEqual(
             self.ok(
                 "POST",
@@ -320,8 +321,15 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             ),
             {"status": "managed"},
         )
-        self.ok(
+        resp = self.call(
             "POST", f"/_matrix/client/v3/rooms/{quote(room)}/leave", c_token, body={}
+        )
+        self.assertEqual(resp.status_code, 403, resp.text)
+        self.ok(
+            "POST",
+            f"/_matrix/client/v3/rooms/{quote(room)}/kick",
+            t_token,
+            body={"user_id": coder},
         )
         self.ok("POST", P + "knock_with_code", c_token, body={"access_code": CODE})
         self.ok("POST", f"/_matrix/client/v3/join/{quote(room)}", c_token, body={})
@@ -344,41 +352,12 @@ class TestProtectedCoursesE2E(ProtectedE2E):
                 (coder, "management_started", "code"),
                 (asker, "management_started", "request"),
                 (early, "management_started", "unknown"),
-                (coder, "left", "code"),
+                (coder, "removed", "code"),
                 (coder, "rejoined", "code"),
             ],
             "the ledger",
         )
         self.assertNotIn(teacher, self.records(room, t_token))
-
-        # The students who left since a time: the code student came back, so
-        # none; only a course admin may ask.
-        unseen = self.left_unseen(room, t_token, 0)
-        self.assertEqual(unseen["count"], 0)
-        self.assertIsInstance(unseen["newest_ts_ms"], int)
-        resp = self.call(
-            "GET",
-            P + "course_management/left_unseen",
-            c_token,
-            params={"room_id": room, "since_ms": "0"},
-        )
-        self.assertEqual(resp.status_code, 403, resp.text)
-        self.ok(
-            "POST", f"/_matrix/client/v3/rooms/{quote(room)}/leave", c_token, body={}
-        )
-        self.becomes(
-            lambda: self.left_unseen(room, t_token, 0)["count"], 1, "one who left"
-        )
-        newest = self.left_unseen(room, t_token, 0)["newest_ts_ms"]
-        self.assertEqual(
-            self.left_unseen(room, t_token, newest),
-            {"count": 0, "newest_ts_ms": None},
-        )
-        self.ok("POST", P + "knock_with_code", c_token, body={"access_code": CODE})
-        self.ok("POST", f"/_matrix/client/v3/join/{quote(room)}", c_token, body={})
-        self.becomes(
-            lambda: self.left_unseen(room, t_token, 0)["count"], 0, "back again"
-        )
 
         # A control change: one course-level row, however many are managed.        self.assertNotIn(teacher, self.records(room, t_token))
 
@@ -403,6 +382,26 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.assertEqual(
             preview["pangea.course_management"]["default"]["content"],
             {"protected": True},
+        )
+
+        # Deleting the course takes its managed students out, though none may
+        # leave it on their own.
+        self.assertEqual(
+            self.ok(
+                "POST",
+                "/_synapse/client/pangea/v1/delete_room",
+                t_token,
+                body={"room_id": room},
+            )["message"],
+            "Deleted",
+        )
+        self.becomes(
+            lambda: room
+            in self.ok("GET", "/_matrix/client/v3/joined_rooms", c_token)[
+                "joined_rooms"
+            ],
+            False,
+            "the managed student out of the deleted course",
         )
 
     def join(self, room: str, token: str) -> requests.Response:
