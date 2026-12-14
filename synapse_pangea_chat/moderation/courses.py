@@ -21,6 +21,7 @@ from typing import (
     Awaitable,
     Callable,
     Dict,
+    Iterable,
     List,
     Mapping,
     Optional,
@@ -134,16 +135,23 @@ class ChatCourses:
     """
 
     def __init__(
-        self, *, state_at: StateAtPosition, current_position: Callable[[], int]
+        self,
+        *,
+        state_at: StateAtPosition,
+        current_position: Callable[[], int],
+        joined_courses: Optional[Callable[[str], Awaitable[Iterable[str]]]] = None,
     ) -> None:
         self._state_at = state_at
         self._current_position = current_position
+        self._joined_courses = joined_courses
 
     @classmethod
     def from_homeserver(cls, homeserver: Any) -> "ChatCourses":
+        store = homeserver.get_datastores().main
         return cls(
             state_at=_state_at_position(homeserver),
-            current_position=homeserver.get_datastores().main.get_room_max_stream_ordering,
+            current_position=store.get_room_max_stream_ordering,
+            joined_courses=_joined_courses_reader(homeserver),
         )
 
     def position_now(self) -> int:
@@ -185,6 +193,50 @@ class ChatCourses:
             if is_course(space) and links_child(space, room_id):
                 courses.append(parent_id)
         return tuple(courses)
+
+    async def for_user(self, user_id: str, position: int) -> Tuple[str, ...]:
+        """Every course space `user_id` is joined to, sorted: the courses of an
+        incident no chat owns (a refused display name). Membership is read
+        now, in one query for the joined rooms that carry a course plan, and
+        only those are read at `position`; a learner's many chats cost
+        nothing. Raises when either cannot be read, for the reason
+        `for_room` does."""
+        if self._joined_courses is None:
+            raise RuntimeError("ChatCourses was built without a membership reader")
+        courses = []
+        for room_id in sorted(set(await self._joined_courses(user_id))):
+            state = await self._state_at(
+                room_id, [(COURSE_PLAN_EVENT_TYPE, "")], position
+            )
+            if is_course(state):
+                courses.append(room_id)
+        return tuple(courses)
+
+
+# The rooms a local user is joined to now that carry a course plan state
+# event. Candidates only: `for_user` still requires a non-empty plan.
+_SELECT_JOINED_COURSES_SQL = """
+    SELECT m.room_id FROM local_current_membership AS m
+    INNER JOIN current_state_events AS c ON c.room_id = m.room_id
+    WHERE m.user_id = ? AND m.membership = ?
+        AND c.type = ? AND c.state_key = ''
+"""
+
+
+def _joined_courses_reader(
+    homeserver: Any,
+) -> Callable[[str], Awaitable[Iterable[str]]]:
+    async def _read(user_id: str) -> Iterable[str]:
+        def _select(txn: Any) -> List[str]:
+            txn.execute(
+                _SELECT_JOINED_COURSES_SQL, (user_id, JOIN, COURSE_PLAN_EVENT_TYPE)
+            )
+            return [str(row[0]) for row in txn.fetchall()]
+
+        pool = homeserver.get_datastores().main.db_pool
+        return await pool.runInteraction("pangea_safety_joined_courses", _select)
+
+    return _read
 
 
 def _state_at_position(homeserver: Any) -> StateAtPosition:

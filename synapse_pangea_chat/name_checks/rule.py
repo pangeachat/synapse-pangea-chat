@@ -21,6 +21,7 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 from synapse_pangea_chat.moderation.categories import (
     PROVIDER_CATEGORIES,
     UNKNOWN_CATEGORY,
+    normalize_category,
 )
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
 from synapse_pangea_chat.moderation.log_safety import error_site, report_failure
@@ -39,8 +40,8 @@ DEFAULT_SCORE_LIMITS: Dict[str, float] = {
     "harassment": 0.5,
     "violence": 0.5,
     # Every other category, self-harm included: the design doc refuses a
-    # name that reads as self-harm. Recording it for the student's teachers
-    # is synapse-pangea-chat#455.
+    # name that reads as self-harm, and records it for the student's
+    # teachers (`hook.NameChecker.require_allowed`).
     UNKNOWN_CATEGORY: 0.1,
 }
 
@@ -61,15 +62,22 @@ class NameVerdict(enum.Enum):
     REFUSED_SHORT_LIST = "refused_short_list"
     REFUSED_FULL_LIST = "refused_full_list"
     REFUSED_SCORE = "refused_score"
+    #: A self-harm category reached its limit: kept apart so the refusal is
+    #: also recorded on the student's courses' Safety pages.
+    REFUSED_SCORE_SELF_HARM = "refused_score_self_harm"
     #: The choreographer's check written for names (`/choreo/name_check`).
     REFUSED_NAME_CHECK = "refused_name_check"
     #: The same check, for a name that reads as self-harm: kept apart so the
-    #: Safety-page incident (synapse-pangea-chat#455) can tell it from the rest.
+    #: refusal is also recorded on the student's courses' Safety pages.
     REFUSED_NAME_CHECK_SELF_HARM = "refused_name_check_self_harm"
 
     @property
     def refused(self) -> bool:
         return self.value.startswith("refused_")
+
+    @property
+    def self_harm(self) -> bool:
+        return self.value.endswith("_self_harm")
 
 
 def validate_score_limits(raw: Any) -> Dict[str, float]:
@@ -136,7 +144,9 @@ def word_list_verdict(
 def score_verdict(
     result: Mapping[str, Any], limits: Mapping[str, float]
 ) -> NameVerdict:
-    """Refused when any category scores at or above its limit.
+    """Refused when any category scores at or above its limit; refused for
+    self-harm when any self-harm category does, whatever else also did, so
+    a name that reads as self-harm always reaches the student's teachers.
 
     A response with no usable score for any category falls back to the
     service's own `flagged`, as chat does: no scores is not evidence that a
@@ -144,13 +154,16 @@ def score_verdict(
     """
     scores = result.get("category_scores")
     any_readable = False
-    for category in PROVIDER_CATEGORIES:
+    refused = False
+    for category in sorted(PROVIDER_CATEGORIES):
         score = readable_score(scores, category)
         if score is None:
             continue
         any_readable = True
         if score >= limits.get(category, limits[UNKNOWN_CATEGORY]):
-            return NameVerdict.REFUSED_SCORE
-    if not any_readable and result.get("flagged") is True:
+            if normalize_category(category) == "self_harm":
+                return NameVerdict.REFUSED_SCORE_SELF_HARM
+            refused = True
+    if refused or (not any_readable and result.get("flagged") is True):
         return NameVerdict.REFUSED_SCORE
     return NameVerdict.ALLOWED

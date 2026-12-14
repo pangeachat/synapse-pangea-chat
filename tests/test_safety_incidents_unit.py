@@ -14,6 +14,7 @@ parameter converter (`tests/moderation_doubles.py` says why), and Tier 1 and
 Tier 2 are driven through the real `ChatModeration` handlers.
 """
 
+import asyncio
 import logging
 import sqlite3
 import unittest
@@ -54,6 +55,7 @@ from synapse_pangea_chat.moderation.courses import (
 )
 from synapse_pangea_chat.moderation.dispatch import ModerationJob
 from synapse_pangea_chat.moderation.incidents import (
+    _CREATE_INCIDENTS_SQL,
     ACTION_BLOCKED,
     ACTION_KEPT,
     ACTION_PRESERVED,
@@ -66,6 +68,7 @@ from synapse_pangea_chat.moderation.incidents import (
     OUTCOME_SKIPPED,
     OUTCOME_UNKNOWN,
     SOURCE_MODERATION,
+    SOURCE_NAME,
     STATEMENTS,
     Incident,
     IncidentStore,
@@ -74,6 +77,7 @@ from synapse_pangea_chat.moderation.incidents import (
     merge_action,
     merge_incident,
     merge_outcome,
+    name_incident_id,
     next_updated_ms,
     read_outbox,
     remark_outbox,
@@ -278,8 +282,16 @@ class CourseWorld:
 
     def courses(self) -> ChatCourses:
         return ChatCourses(
-            state_at=self.state_at, current_position=lambda: self.position
+            state_at=self.state_at,
+            current_position=lambda: self.position,
+            joined_courses=self.joined_courses,
         )
+
+    async def joined_courses(self, user_id: str) -> Set[str]:
+        """Joined rooms with a course plan, as the module's one query reads."""
+        if self.error is not None:
+            raise self.error
+        return {r for r in self.joined.get(user_id, set()) if self.plans.get(r)}
 
 
 def _classroom() -> CourseWorld:
@@ -2406,3 +2418,154 @@ class TestIncidentsCarryTheRoomName(Tier2Case):
         self.assertEqual(merged.room_name, "First")
         filled = merge_incident(_incident(room_name=None), _incident(room_name="Late"))
         self.assertEqual(filled.room_name, "Late")
+
+
+# ---------------------------------------------------------------------------
+# A display name refused as self-harm (name-checks.instructions.md)
+# ---------------------------------------------------------------------------
+
+
+class TestCoursesOfAUser(unittest.IsolatedAsyncioTestCase):
+    async def test_every_course_the_user_is_joined_to_and_no_chat(self) -> None:
+        world = _classroom()
+        world.join(STUDENT, COURSE_B)
+        self.assertEqual(
+            await world.courses().for_user(STUDENT, world.position),
+            (COURSE_A, COURSE_B),
+        )
+
+    async def test_a_user_in_no_course_has_no_courses(self) -> None:
+        world = _classroom()
+        world.room(DM, course=False)
+        world.join(OUTSIDER, DM)
+        self.assertEqual(await world.courses().for_user(OUTSIDER, world.position), ())
+
+    async def test_a_course_left_is_not_one_of_them(self) -> None:
+        world = _classroom()
+        world.leave(STUDENT, COURSE_A)
+        self.assertEqual(await world.courses().for_user(STUDENT, world.position), ())
+
+    async def test_a_failed_read_raises_rather_than_answering_none(self) -> None:
+        world = _classroom()
+        world.error = RuntimeError("state down")
+        with self.assertRaises(RuntimeError):
+            await world.courses().for_user(STUDENT, world.position)
+
+
+class TestARefusedSelfHarmName(unittest.IsolatedAsyncioTestCase):
+    NAME = "quokka-name-7731"
+
+    def _recorder(self, world: CourseWorld) -> Tuple[IncidentRecorder, Any, Any]:
+        db_pool = DbPoolDouble()
+        store, homeserver = _store(db_pool)
+        return IncidentRecorder(homeserver, store, world.courses()), store, homeserver
+
+    async def _written(self, store: IncidentStore) -> List[Incident]:
+        return [
+            row
+            for course in (COURSE_A, COURSE_B)
+            for row in await store.for_course(course)
+        ]
+
+    async def test_it_reaches_every_course_the_student_is_in(self) -> None:
+        world = _classroom()
+        world.join(STUDENT, COURSE_B)
+        recorder, store, _hs = self._recorder(world)
+        recorder.record_refused_name(STUDENT, self.NAME, "refused_score_self_harm")
+        await asyncio.sleep(0)
+        rows_a = await store.for_course(COURSE_A)
+        rows_b = await store.for_course(COURSE_B)
+        self.assertEqual(len(rows_a), 1)
+        self.assertEqual(rows_a, rows_b, "one incident, filed under both courses")
+        row = rows_a[0]
+        self.assertTrue(row.incident_id.startswith("name:"))
+        self.assertEqual(
+            (row.source, row.action, row.subject_id, row.room_id, row.event_id),
+            (SOURCE_NAME, ACTION_BLOCKED, STUDENT, None, None),
+        )
+        self.assertEqual(row.course_ids, (COURSE_A, COURSE_B))
+        self.assertEqual((row.self_harm, row.categories), (True, ("self_harm",)))
+        self.assertEqual((row.text, row.rule), (self.NAME, "refused_score_self_harm"))
+        self.assertIsNone(row.room_name)
+        wire = row.to_json()
+        self.assertIsNone(wire["room_id"])
+        self.assertEqual(wire["source"], "name")
+
+    async def test_the_same_name_the_same_day_is_one_incident(self) -> None:
+        """A retried save adds no row; another name, or the next day, does."""
+        world = _classroom()
+        recorder, store, homeserver = self._recorder(world)
+        for _ in range(2):
+            recorder.record_refused_name(STUDENT, self.NAME, "refused_score_self_harm")
+        await asyncio.sleep(0)
+        self.assertEqual(len(await store.for_course(COURSE_A)), 1)
+        recorder.record_refused_name(STUDENT, "another", "refused_score_self_harm")
+        homeserver.clock.advance(86_400.0)
+        recorder.record_refused_name(STUDENT, self.NAME, "refused_score_self_harm")
+        await asyncio.sleep(0)
+        self.assertEqual(len(await store.for_course(COURSE_A)), 3)
+
+    def test_the_id_never_carries_the_name(self) -> None:
+        incident_id = name_incident_id(STUDENT, self.NAME, 0)
+        self.assertTrue(incident_id.startswith("name:"))
+        self.assertNotIn(self.NAME, incident_id)
+
+    async def test_a_student_in_no_course_reaches_no_course(self) -> None:
+        world = _classroom()
+        recorder, store, _hs = self._recorder(world)
+        recorder.record_refused_name(OUTSIDER, self.NAME, "refused_score_self_harm")
+        await asyncio.sleep(0)
+        self.assertEqual(await self._written(store), [])
+
+    async def test_a_failed_write_is_retried_with_the_courses_it_resolved(
+        self,
+    ) -> None:
+        world = _classroom()
+        recorder, store, homeserver = self._recorder(world)
+        homeserver.store.db_pool.error = RuntimeError("down")
+        recorder.record_refused_name(STUDENT, self.NAME, "refused_score_self_harm")
+        await asyncio.sleep(0)
+        world.leave(STUDENT, COURSE_A)
+        homeserver.store.db_pool.error = None
+        homeserver.clock.advance(1.0)
+        rows = await store.for_course(COURSE_A)
+        self.assertEqual([r.text for r in rows], [self.NAME])
+
+    async def test_the_name_is_never_logged(self) -> None:
+        world = _classroom()
+        recorder, _store_, homeserver = self._recorder(world)
+        homeserver.store.db_pool.error = RuntimeError("down")
+        with self.assertLogs(level=logging.DEBUG) as logs:
+            logging.getLogger("synapse.modules").warning("marker")
+            recorder.record_refused_name(STUDENT, self.NAME, "refused_score_self_harm")
+            await asyncio.sleep(0)
+        self.assertNotIn(self.NAME, "\n".join(logs.output))
+
+
+class TestAnOldTableAcceptsAnIncidentWithNoChat(unittest.TestCase):
+    """A table created while `room_id` was NOT NULL is rebuilt, rows kept."""
+
+    def test_sqlite_rebuild_keeps_every_row(self) -> None:
+        db_pool = DbPoolDouble()
+        old = _CREATE_INCIDENTS_SQL.replace("room_id TEXT,", "room_id TEXT NOT NULL,")
+        connection = db_pool.connection
+        connection.execute(old)
+        connection.execute(
+            "INSERT INTO pangea_safety_incidents (incident_id, source, action,"
+            " room_id, course_ids, categories, self_harm, created_ms, updated_ms)"
+            " VALUES ('mod:$old', 'moderation', 'kept', ?, '[]', '[]', 0, 1, 1)",
+            (ROOM,),
+        )
+        connection.commit()
+        store, _hs = _store(db_pool)
+        asyncio.run(store.insert(_incident(incident_id="name:x", room_id=None)))
+        rows = connection.execute(
+            "SELECT incident_id, room_id FROM pangea_safety_incidents"
+            " ORDER BY incident_id"
+        ).fetchall()
+        self.assertEqual(rows, [("mod:$old", ROOM), ("name:x", None)])
+        indexes = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+            " AND tbl_name = 'pangea_safety_incidents'"
+        ).fetchall()
+        self.assertIn(("pangea_safety_incidents_outcome",), indexes)

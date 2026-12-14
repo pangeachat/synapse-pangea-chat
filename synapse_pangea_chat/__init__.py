@@ -370,6 +370,7 @@ _NAME_CHECKS_KEYS = frozenset(
         "enabled",
         "require_synapse_version",
         "refuse_on_full_word_list",
+        "record_self_harm_incidents",
         "score_limits",
         "request_timeout_seconds",
         "names_check_timeout_seconds",
@@ -1861,6 +1862,16 @@ class PangeaChat:
             raise ValueError(
                 'Config "name_checks.refuse_on_full_word_list" must be a boolean'
             )
+        # Off until the dashboard accepts a name incident: until then the
+        # ingest refuses it, and one open refusal stops every course's Safety
+        # page from reading as up to date (synapse-pangea-chat#455).
+        name_checks_record_self_harm_incidents = name_checks.get(
+            "record_self_harm_incidents", False
+        )
+        if not isinstance(name_checks_record_self_harm_incidents, bool):
+            raise ValueError(
+                'Config "name_checks.record_self_harm_incidents" must be a boolean'
+            )
         name_checks_score_limits = validate_name_score_limits(
             name_checks.get("score_limits", None)
         )
@@ -2014,6 +2025,9 @@ class PangeaChat:
             name_checks_enabled=name_checks_enabled,
             name_checks_require_synapse_version=name_checks_require_synapse_version,
             name_checks_refuse_on_full_word_list=name_checks_refuse_on_full_word_list,
+            name_checks_record_self_harm_incidents=(
+                name_checks_record_self_harm_incidents
+            ),
             name_checks_score_limits=name_checks_score_limits,
             name_checks_request_timeout_seconds=name_checks_request_timeout_seconds,
             name_checks_names_check_timeout_seconds=(

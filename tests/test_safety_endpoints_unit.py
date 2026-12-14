@@ -367,7 +367,7 @@ class _MembershipCourses(ChatCourses):
         )
         self._world = world
 
-    async def for_user(self, user_id: str) -> Tuple[str, ...]:
+    async def for_user(self, user_id: str, position: int) -> Tuple[str, ...]:
         joined = self._world.joined.get(user_id, ())
         return tuple(sorted(r for r in joined if self._world.plans.get(r)))
 

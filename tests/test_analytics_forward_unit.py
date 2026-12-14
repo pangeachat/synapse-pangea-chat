@@ -36,6 +36,7 @@ from synapse_pangea_chat.analytics_forward.wire import (
     is_forwarded,
 )
 from synapse_pangea_chat.moderation.incidents import (
+    SOURCE_NAME,
     Incident,
     IncidentStore,
     read_outbox,
@@ -1433,6 +1434,35 @@ class TestWire(unittest.TestCase):
         self.assertEqual(
             check_safety_ack(answer, [wire_incident["incident_id"]]), set()
         )
+
+    def test_a_refused_name_fits_the_contract(self) -> None:
+        """A name incident (synapse-pangea-chat#455) has no chat; its record
+        must still be one admin-dash-api accepts."""
+        import jsonschema
+
+        item_schema = self._contract()["request_schema"]["properties"][
+            "safety_incidents"
+        ]["items"]
+        incident = Incident(
+            incident_id="name:abc",
+            source=SOURCE_NAME,
+            action="blocked",
+            outcome=None,
+            subject_id="@s:example.org",
+            reporter_id=None,
+            room_id=None,
+            event_id=None,
+            course_ids=("!course:example.org",),
+            categories=("self_harm",),
+            self_harm=True,
+            rule="refused_score_self_harm",
+            top_score=None,
+            text="a name",
+            reason=None,
+            created_ms=1,
+            updated_ms=1,
+        )
+        jsonschema.validate(incident_record(incident, 1), item_schema)
 
     def test_check_safety_ack(self) -> None:
         both = {"safety_rejected": ["a", "z"], "safety_unnamed": 0}
