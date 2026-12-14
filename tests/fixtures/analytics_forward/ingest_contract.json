@@ -173,7 +173,8 @@
             "source": {
               "enum": [
                 "moderation",
-                "report"
+                "report",
+                "name"
               ]
             },
             "action": {
