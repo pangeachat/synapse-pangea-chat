@@ -57,6 +57,7 @@ from synapse_pangea_chat.moderation import ChatModeration
 from synapse_pangea_chat.moderation.choreo_client import moderate_text
 from synapse_pangea_chat.moderation.log_safety import _IdentityScrubbingFilter
 
+from .moderation_doubles import RecordingClock
 from .moderation_doubles import module_api as module_api_double
 
 # Strings that must never survive a moderation code path. Distinctive enough
@@ -209,10 +210,14 @@ def _tier2_module(
 
 def _stop_tier2(module: ChatModeration) -> None:
     dispatcher = module._dispatcher
-    if dispatcher is None:
-        return
-    dispatcher._stopping = True
-    dispatcher._wake_all()
+    if dispatcher is not None:
+        dispatcher._stopping = True
+        dispatcher._wake_all()
+    # Then run whatever is still parked on the clock to its end (see
+    # `RecordingClock.stop`).
+    clock = module._api._hs.get_clock()
+    if isinstance(clock, RecordingClock):
+        clock.stop()
 
 
 def _job(text: str = "flagged text", sender: str = CANARY_SENDER) -> Any:
@@ -367,7 +372,8 @@ class ModerationLoggingTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertNoCanaries()
 
     async def test_tier2_dispatch_failure_logs_no_exception_message(self) -> None:
-        mod = ChatModeration(
+        mod = _tier2_module(
+            self,
             _module_api(),
             _config(
                 moderation_tier1_enabled=False,
