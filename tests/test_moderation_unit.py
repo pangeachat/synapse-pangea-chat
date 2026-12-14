@@ -89,6 +89,7 @@ from .moderation_doubles import (
     EventStoreDouble,
     HomeServerDouble,
     MetricReader,
+    RecordingClock,
     http_client_double,
     sqlite_engine,
     tier1_refusal_code,
@@ -259,10 +260,14 @@ def _tier2_module(
 
 def _stop_tier2(module: ChatModeration) -> None:
     dispatcher = module._dispatcher
-    if dispatcher is None:
-        return
-    dispatcher._stopping = True
-    dispatcher._wake_all()
+    if dispatcher is not None:
+        dispatcher._stopping = True
+        dispatcher._wake_all()
+    # Then run whatever is still parked on the clock, the safety-incident
+    # retries among it, to its end (see `RecordingClock.stop`).
+    clock = module._api._hs.get_clock()
+    if isinstance(clock, RecordingClock):
+        clock.stop()
 
 
 class TestBackgroundProcessDouble(unittest.IsolatedAsyncioTestCase):

@@ -33,7 +33,11 @@ from typing import (
 )
 from unittest.mock import AsyncMock, create_autospec, patch
 
-from synapse.logging.context import LoggingContext, current_context
+from synapse.logging.context import (
+    LoggingContext,
+    current_context,
+    make_deferred_yieldable,
+)
 from synapse.module_api import NOT_SPAM, ModuleApi
 from twisted.internet import defer
 
@@ -1028,7 +1032,7 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
         never: "defer.Deferred[bool]" = defer.Deferred()
 
         async def _hang(_incident: Any) -> bool:
-            return await never
+            return await make_deferred_yieldable(never)
 
         with patch.object(module._recorder, "record_block", _hang):
             result = await module.check_event_for_spam(
@@ -1036,6 +1040,10 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
             )
         tier1_refusal_code(result)
         self.assertFalse(never.called)
+        # Let the detached write finish now, so it is not left parked for the
+        # garbage collector to finish at some arbitrary later point (see
+        # `RecordingClock.stop`).
+        never.callback(True)
 
     async def test_the_detached_write_has_its_own_logging_context(self) -> None:
         """The write outlives the refused request, so it must not run in -
@@ -2534,6 +2542,8 @@ class TestARefusedSelfHarmName(unittest.IsolatedAsyncioTestCase):
     async def test_the_name_is_never_logged(self) -> None:
         world = _classroom()
         recorder, _store_, homeserver = self._recorder(world)
+        # The write fails, so a retry waits on the clock; end it with the test.
+        self.addCleanup(homeserver.clock.stop)
         homeserver.store.db_pool.error = RuntimeError("down")
         with self.assertLogs(level=logging.DEBUG) as logs:
             logging.getLogger("synapse.modules").warning("marker")
