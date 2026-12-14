@@ -257,6 +257,7 @@ class PangeaChatConfig:
     name_checks_enabled: bool = False
     name_checks_require_synapse_version: str = NAME_CHECKS_AUDITED_SYNAPSE_VERSION
     name_checks_refuse_on_full_word_list: bool = True
+    name_checks_record_self_harm_incidents: bool = False
     name_checks_score_limits: Mapping[str, float] = attr.Factory(
         lambda: dict(NAME_CHECKS_DEFAULT_SCORE_LIMITS)
     )

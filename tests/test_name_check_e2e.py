@@ -8,7 +8,8 @@ on the service's own verdict.
 
 from __future__ import annotations
 
-from typing import Any
+import time
+from typing import Any, Dict, List
 from urllib.parse import quote
 
 import requests
@@ -20,6 +21,7 @@ from .base_e2e import BaseSynapseE2ETest
 from .mock_moderation_server import (
     FLAG_MARKER,
     JUDGE_MARKER,
+    SELF_HARM_NAME_MARKER,
     MockModerationServer,
 )
 
@@ -89,6 +91,108 @@ class TestNameCheckE2E(BaseSynapseE2ETest):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self._name(user_id), "Ana Lucía")
         self.assertIn("Ana Lucía", self.mock_moderation.seen_texts)
+
+    def _post(self, path: str, token: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        response = requests.post(
+            f"{self.server_url}{path}",
+            json=body,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def _course(self, token: str) -> str:
+        return self._post(
+            "/_matrix/client/v3/createRoom",
+            token,
+            {
+                "visibility": "private",
+                "preset": "public_chat",
+                "creation_content": {"type": "m.space"},
+                "initial_state": [
+                    {
+                        "type": "pangea.course_plan",
+                        "state_key": "",
+                        "content": {"uuid": "plan-1"},
+                    }
+                ],
+            },
+        )["room_id"]
+
+    def _incidents(self, token: str, course: str) -> List[Dict[str, Any]]:
+        response = requests.get(
+            f"{self.server_url}/_synapse/client/pangea/v1/safety_incidents",
+            params={"space_id": course},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["incidents"]
+
+    def _wait_for_incidents(
+        self, token: str, course: str, count: int
+    ) -> List[Dict[str, Any]]:
+        deadline = time.monotonic() + 30.0
+        seen: List[Dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            seen = self._incidents(token, course)
+            if len(seen) >= count:
+                return seen
+            time.sleep(0.5)
+        self.fail(f"expected {count} incident(s); saw {seen}")
+
+    async def test_a_self_harm_name_reaches_every_course_of_its_student(
+        self,
+    ) -> None:
+        """Refused at the standard endpoint, and one incident with no chat on
+        each course the student is in (synapse-pangea-chat#455)."""
+        await self._checked_homeserver(record_self_harm_incidents=True)
+        _teacher_id, teacher = await self.new_user("sh-teacher")
+        student_id, student = await self.new_user("sh-student")
+        courses = [self._course(teacher), self._course(teacher)]
+        for course in courses:
+            self._post(f"/_matrix/client/v3/join/{quote(course)}", student, {})
+        name = f"{SELF_HARM_NAME_MARKER} Bob"
+
+        response = self._set_name(student_id, student, name)
+
+        self.assertEqual(response.status_code, 403, response.text)
+        for course in courses:
+            (incident,) = self._wait_for_incidents(teacher, course, 1)
+            self.assertEqual(incident["source"], "name")
+            self.assertEqual(incident["subject_id"], student_id)
+            self.assertIsNone(incident["room_id"])
+            self.assertIsNone(incident["event_id"])
+            self.assertTrue(incident["self_harm"])
+            self.assertEqual(incident["text"], name)
+            self.assertEqual(incident["rule"], "refused_name_check_self_harm")
+
+    async def test_no_record_until_configured(self) -> None:
+        """Off by default: the dashboard refuses a name incident until it
+        knows the kind (synapse-pangea-chat#455)."""
+        await self._checked_homeserver()
+        _teacher_id, teacher = await self.new_user("off-teacher")
+        student_id, student = await self.new_user("off-student")
+        course = self._course(teacher)
+        self._post(f"/_matrix/client/v3/join/{quote(course)}", student, {})
+
+        response = self._set_name(student_id, student, f"{SELF_HARM_NAME_MARKER} Bo")
+
+        self.assertEqual(response.status_code, 403, response.text)
+        time.sleep(2.0)
+        self.assertEqual(self._incidents(teacher, course), [])
+
+    async def test_another_refusal_records_nothing(self) -> None:
+        await self._checked_homeserver(record_self_harm_incidents=True)
+        _teacher_id, teacher = await self.new_user("judged-teacher")
+        student_id, student = await self.new_user("judged-student")
+        course = self._course(teacher)
+        self._post(f"/_matrix/client/v3/join/{quote(course)}", student, {})
+
+        response = self._set_name(student_id, student, f"{JUDGE_MARKER} Bob")
+
+        self.assertEqual(response.status_code, 403, response.text)
+        time.sleep(2.0)
+        self.assertEqual(self._incidents(teacher, course), [])
 
     async def test_names_only_check_refuses_what_scores_pass(self) -> None:
         await self._checked_homeserver()

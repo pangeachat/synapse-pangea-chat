@@ -1,10 +1,12 @@
 """The durable record of every safety incident, for the course's Safety page.
 
 One row per incident in `pangea_safety_incidents`: a Tier 1 block, a Tier 2
-verdict (removed, preserved, or flagged below its threshold and left up), or a
-report a learner filed in the app. Course admins read the rows for their
-course through `GET /_synapse/client/pangea/v1/safety_incidents`
-(pangeachat/admin-dash#105).
+verdict (removed, preserved, or flagged below its threshold and left up), a
+report a learner filed in the app, or a display name refused because it reads
+as self-harm (`name_checks`). A name incident belongs to no chat: its
+`room_id` is None, and its courses are every course the learner is in.
+Course admins read the rows for their course through
+`GET /_synapse/client/pangea/v1/safety_incidents` (pangeachat/admin-dash#105).
 
 Two principles, and every rule below follows from one of them:
 
@@ -50,6 +52,7 @@ REPEATABLE READ, so a concurrent writer to the same row fails with a
 serialisation error that `runInteraction` retries, and SQLite has one writer.
 """
 
+import hashlib
 import json
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -66,6 +69,9 @@ OUTBOX_TABLE = "pangea_safety_incident_outbox"
 
 SOURCE_MODERATION = "moderation"
 SOURCE_REPORT = "report"
+#: A display name the name check refused because it reads as self-harm
+#: (name-checks.instructions.md). No chat, no event; `text` is the name.
+SOURCE_NAME = "name"
 
 ACTION_BLOCKED = "blocked"
 ACTION_REDACTED = "redacted"
@@ -115,12 +121,25 @@ def report_incident_id(report_id: str) -> str:
     return f"report:{report_id}"
 
 
+def name_incident_id(user_id: str, name: str, now_ms: int) -> str:
+    """One incident per learner, name and UTC day: a learner who tries the
+    same name again, or an app that retries the save, adds no second row to
+    their teachers' page (the insert keeps the first). A digest, so the id -
+    which is logged and sent - never carries the name."""
+    day = now_ms // 86_400_000
+    digest = hashlib.sha256(f"{user_id}\n{name}\n{day}".encode()).hexdigest()
+    return f"name:{digest[:32]}"
+
+
 @attr.s(auto_attribs=True, frozen=True, slots=True)
 class Incident:
     """One row of `pangea_safety_incidents`.
 
     `course_ids` is None only in memory, for a row whose course lookup failed
     and is still to be retried; a row is never written without it.
+
+    `room_id` is None only for a name incident (`SOURCE_NAME`), which no chat
+    owns.
     """
 
     incident_id: str
@@ -129,7 +148,7 @@ class Incident:
     outcome: Optional[str]
     subject_id: Optional[str]
     reporter_id: Optional[str]
-    room_id: str
+    room_id: Optional[str]
     event_id: Optional[str]
     course_ids: Optional[Tuple[str, ...]]
     categories: Tuple[str, ...]
@@ -316,7 +335,7 @@ _CREATE_INCIDENTS_SQL = """
         outcome TEXT,
         subject_id TEXT,
         reporter_id TEXT,
-        room_id TEXT NOT NULL,
+        room_id TEXT,
         event_id TEXT,
         course_ids TEXT NOT NULL,
         categories TEXT NOT NULL,
@@ -882,11 +901,62 @@ def create_tables(txn: Any) -> None:
             + ("IF NOT EXISTS " if postgres else "")
             + f"{column} {kind}"
         )
+    if _room_id_required(txn, postgres):
+        _allow_no_room(txn, postgres)
 
 
 #: Columns added after the table first shipped: a table created before them
 #: gets them here, one created since has them from its CREATE.
 ADDED_COLUMNS = (("room_members", "TEXT"), ("room_member_count", "BIGINT"))
+
+#: Every column, in table order, for the SQLite rebuild in `_allow_no_room`.
+_ALL_COLUMNS = (
+    "incident_id, source, action, outcome, subject_id, reporter_id, room_id, "
+    "event_id, course_ids, categories, self_harm, rule, top_score, text, "
+    "reason, created_ms, updated_ms, attempt_id, prior_outcome, "
+    "prior_attempt_id, room_name, room_members, room_member_count"
+)
+
+
+def _room_id_required(txn: Any, postgres: bool) -> bool:
+    """Whether `room_id` is still NOT NULL, as it was before name incidents,
+    which belong to no chat."""
+    if postgres:
+        txn.execute(
+            "SELECT is_nullable FROM information_schema.columns"
+            " WHERE table_schema = current_schema() AND table_name = ?"
+            " AND column_name = 'room_id'",
+            (INCIDENTS_TABLE,),
+        )
+        row = txn.fetchone()
+        return row is not None and row[0] == "NO"
+    txn.execute(
+        "SELECT \"notnull\" FROM pragma_table_info(?) WHERE name = 'room_id'",
+        (INCIDENTS_TABLE,),
+    )
+    row = txn.fetchone()
+    return row is not None and bool(row[0])
+
+
+def _allow_no_room(txn: Any, postgres: bool) -> None:
+    """Drop NOT NULL from `room_id` on a table created before name incidents.
+
+    Postgres does it in place, and the check above keeps every later start
+    from taking the table lock again. SQLite cannot alter a column, so the
+    table is rebuilt from the current CREATE: renamed, created, copied and
+    the old one dropped, with the outcome index (dropped with it) made again.
+    """
+    if postgres:
+        txn.execute(f"ALTER TABLE {INCIDENTS_TABLE} ALTER COLUMN room_id DROP NOT NULL")
+        return
+    old = f"{INCIDENTS_TABLE}_before_names"
+    txn.execute(f"ALTER TABLE {INCIDENTS_TABLE} RENAME TO {old}")
+    txn.execute(_CREATE_INCIDENTS_SQL)
+    txn.execute(
+        f"INSERT INTO {INCIDENTS_TABLE} ({_ALL_COLUMNS}) SELECT {_ALL_COLUMNS} FROM {old}"
+    )
+    txn.execute(f"DROP TABLE {old}")
+    txn.execute(_CREATE_OUTCOME_INDEX_SQL)
 
 
 def _columns(txn: Any, table: str, postgres: bool) -> Set[str]:

@@ -106,6 +106,7 @@ def _checker(
         score_limits=kwargs.get("score_limits", DEFAULT_SCORE_LIMITS),
         refuse_on_full_word_list=kwargs.get("refuse_on_full_word_list", True),
         phone_regions=["US"],
+        record_self_harm=kwargs.get("record_self_harm"),
     )
 
 
@@ -152,6 +153,96 @@ class TestScoreVerdict(unittest.TestCase):
             score_verdict({"flagged": False}, DEFAULT_SCORE_LIMITS),
             NameVerdict.ALLOWED,
         )
+
+
+class TestSelfHarmScore(unittest.TestCase):
+    """A self-harm score refuses as self-harm, so the refusal also reaches
+    the student's teachers (name-checks.instructions.md)."""
+
+    def test_each_self_harm_category_refuses_as_self_harm(self) -> None:
+        for category in ("self-harm", "self-harm/intent", "self-harm/instructions"):
+            self.assertEqual(
+                score_verdict(_scores(**{category: 0.1}), DEFAULT_SCORE_LIMITS),
+                NameVerdict.REFUSED_SCORE_SELF_HARM,
+                category,
+            )
+
+    def test_self_harm_wins_over_another_category(self) -> None:
+        self.assertEqual(
+            score_verdict(
+                _scores(**{"hate": 0.9, "self-harm/intent": 0.2}),
+                DEFAULT_SCORE_LIMITS,
+            ),
+            NameVerdict.REFUSED_SCORE_SELF_HARM,
+        )
+
+    def test_a_self_harm_score_below_its_limit_is_no_self_harm(self) -> None:
+        self.assertEqual(
+            score_verdict(
+                _scores(**{"hate": 0.9, "self-harm": 0.05}), DEFAULT_SCORE_LIMITS
+            ),
+            NameVerdict.REFUSED_SCORE,
+        )
+
+    def test_only_self_harm_verdicts_say_self_harm(self) -> None:
+        self.assertEqual(
+            {v for v in NameVerdict if v.self_harm},
+            {
+                NameVerdict.REFUSED_SCORE_SELF_HARM,
+                NameVerdict.REFUSED_NAME_CHECK_SELF_HARM,
+            },
+        )
+        self.assertTrue(all(v.refused for v in NameVerdict if v.self_harm))
+
+
+class TestSelfHarmIsRecorded(unittest.IsolatedAsyncioTestCase):
+    USER = "@a:test"
+
+    def _recorded(self) -> Tuple[List[Tuple[str, str, str]], Any]:
+        calls: List[Tuple[str, str, str]] = []
+        return calls, lambda *args: calls.append(args)
+
+    async def test_a_self_harm_score_is_recorded_then_refused(self) -> None:
+        calls, record = self._recorded()
+        checker = _checker(_scores(**{"self-harm": 0.5}), record_self_harm=record)
+        with self.assertRaises(NameRefusedError):
+            await checker.require_allowed("Ana", user_id=self.USER)
+        self.assertEqual(calls, [(self.USER, "Ana", "refused_score_self_harm")])
+
+    async def test_a_self_harm_judgement_is_recorded_then_refused(self) -> None:
+        calls, record = self._recorded()
+        checker = _checker(
+            _scores(),
+            {"verdict": "refused", "reason": "self_harm"},
+            record_self_harm=record,
+        )
+        with self.assertRaises(NameRefusedError):
+            await checker.require_allowed("Ana", user_id=self.USER)
+        self.assertEqual(calls, [(self.USER, "Ana", "refused_name_check_self_harm")])
+
+    async def test_another_refusal_is_not_recorded(self) -> None:
+        calls, record = self._recorded()
+        checker = _checker(_scores(hate=0.9), record_self_harm=record)
+        with self.assertRaises(NameRefusedError):
+            await checker.require_allowed("Ana", user_id=self.USER)
+        self.assertEqual(calls, [])
+
+    async def test_a_name_with_no_account_is_not_recorded(self) -> None:
+        calls, record = self._recorded()
+        checker = _checker(_scores(**{"self-harm": 0.5}), record_self_harm=record)
+        with self.assertRaises(NameRefusedError):
+            await checker.require_allowed("Ana")
+        self.assertEqual(calls, [])
+
+    async def test_a_record_that_cannot_be_scheduled_still_refuses(self) -> None:
+        def broken(*_args: Any) -> None:
+            raise RuntimeError("no reactor")
+
+        checker = _checker(_scores(**{"self-harm": 0.5}), record_self_harm=broken)
+        with patch(f"{HOOK}.report_failure") as report:
+            with self.assertRaises(NameRefusedError):
+                await checker.require_allowed("Ana", user_id=self.USER)
+        self.assertEqual(report.call_args.args[0], "name_check_self_harm_record_failed")
 
 
 class TestScoreLimitConfig(unittest.TestCase):
@@ -457,6 +548,23 @@ class TestDispatchWrapper(unittest.IsolatedAsyncioTestCase):
         )
         return handler
 
+    async def test_a_refused_self_harm_name_is_recorded_for_its_owner(
+        self,
+    ) -> None:
+        """Whoever saves it - here a server admin - the incident is about
+        the account whose name it is."""
+        calls: List[Tuple[str, str, str]] = []
+        checker = _checker(
+            _scores(**{"self-harm/intent": 0.5}),
+            record_self_harm=lambda *args: calls.append(args),
+        )
+        install_name_check_patch(checker)
+        target = UserID.from_string("@b:test")
+        with self.assertRaises(NameRefusedError):
+            await self._dispatch(DISPLAYNAME_FIELD, "  Ana  ", target_user=target)
+        self.assertEqual(calls, [("@b:test", "Ana", "refused_score_self_harm")])
+        self.assertEqual(self.saved, [])
+
     async def test_renaming_disabled_skips_the_check(self) -> None:
         # enable_set_displayname: false refuses a non-admin rename itself;
         # a first name is still allowed, so that one is checked.
@@ -606,6 +714,11 @@ class TestNameCheckConfig(unittest.TestCase):
             http_client=SimpleNamespace(agent=object()),
             _hs=SimpleNamespace(
                 get_clock=lambda: object(),
+                # What the self-harm incident recorder reads when it is built.
+                get_datastores=lambda: SimpleNamespace(
+                    main=SimpleNamespace(get_room_max_stream_ordering=lambda: 0)
+                ),
+                get_storage_controllers=lambda: SimpleNamespace(),
                 config=SimpleNamespace(
                     server=SimpleNamespace(
                         allow_per_room_profiles=allow_per_room_profiles
@@ -650,6 +763,29 @@ class TestNameCheckConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "allow_per_room_profiles"):
             configure_name_checks(config, self._api(allow_per_room_profiles=True))
         self.assertFalse(hasattr(ProfileHandler, "_pangea_name_checker"))
+
+    def test_self_harm_recording_is_off_until_configured(self) -> None:
+        """The dashboard refuses a name incident until it knows the kind, and
+        one open refusal stops every Safety page reading as up to date."""
+        config = PangeaChat.parse_config(_base_config(enabled=True))
+        self.assertFalse(config.name_checks_record_self_harm_incidents)
+        checker = configure_name_checks(config, self._api())
+        assert checker is not None
+        self.assertIsNone(checker._record_self_harm)
+
+    def test_self_harm_recording_when_configured(self) -> None:
+        config = PangeaChat.parse_config(
+            _base_config(enabled=True, record_self_harm_incidents=True)
+        )
+        checker = configure_name_checks(config, self._api())
+        assert checker is not None
+        self.assertIsNotNone(checker._record_self_harm)
+
+    def test_self_harm_recording_must_be_a_boolean(self) -> None:
+        with self.assertRaises(ValueError):
+            PangeaChat.parse_config(
+                _base_config(enabled=True, record_self_harm_incidents="yes")
+            )
 
     def test_installs_when_enabled(self) -> None:
         config = PangeaChat.parse_config(_base_config(enabled=True))

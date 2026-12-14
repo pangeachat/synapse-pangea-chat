@@ -38,6 +38,12 @@ courses.
 **Otherwise a direct message stays private** (Will on synapse#450): an
 incident in a chat no course owns reaches no course, possible self-harm
 included, unless its sender is managed.
+
+**A refused self-harm name belongs to no chat** (name-checks.instructions.md):
+its courses are every course its learner is joined to, so each of their
+teachers can follow up; a learner in no course reaches no teacher. It is
+written like a Tier 1 block - after the refusal, detached, retried - because
+the name is refused whatever happens to the record.
 """
 
 from typing import Any, Awaitable, Callable, Optional, Tuple
@@ -55,9 +61,12 @@ from synapse_pangea_chat.moderation.compat import (
 )
 from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.moderation.incidents import (
+    ACTION_BLOCKED,
     SOURCE_MODERATION,
+    SOURCE_NAME,
     Incident,
     IncidentStore,
+    name_incident_id,
     unique,
 )
 from synapse_pangea_chat.moderation.log_safety import (
@@ -131,7 +140,7 @@ class IncidentRecorder:
         room = RoomSnapshot(
             incident.room_name, incident.room_members, incident.room_member_count
         )
-        if room.name is None and room.members is None:
+        if room.name is None and room.members is None and incident.room_id:
             room = await self.room_names.snapshot(
                 incident.room_id, incident.subject_id, position
             )
@@ -151,6 +160,10 @@ class IncidentRecorder:
         written either way, because an incident with no course is still an
         incident."""
         try:
+            if incident.room_id is None:
+                if incident.subject_id is None:
+                    raise ValueError("an incident with no chat needs a subject")
+                return await self.courses.for_user(incident.subject_id, position)
             return await self.courses.for_room(incident.room_id, position)
         except Exception as exc:
             reraise_if_cancelled(exc)
@@ -203,17 +216,25 @@ class IncidentRecorder:
         """Write a Tier 1 block. Returns whether it landed; never raises
         except to let a cancellation past, and schedules the retry either
         way, because the send is refused whatever happens here."""
+        return await self._record_insert("block", incident)
+
+    async def record_name(self, incident: Incident) -> bool:
+        """Write a refused self-harm name, as `record_block` writes a block:
+        the name is refused whatever happens here."""
+        return await self._record_insert("name", incident)
+
+    async def _record_insert(self, kind: str, incident: Incident) -> bool:
         captured = [incident]
         try:
             captured[0] = await self.resolve(incident)
             await self.store.insert(captured[0])
             return True
         except Exception as exc:
-            reraise_if_cancelled(exc, lambda: self._retry_insert("block", captured[0]))
-            # silent-ok: the send is still refused; the row is retried.
-            metrics.record_incident_write_failed("block")
+            reraise_if_cancelled(exc, lambda: self._retry_insert(kind, captured[0]))
+            # silent-ok: the refusal stands; the row is retried.
+            metrics.record_incident_write_failed(kind)
             _log_failure(incident.incident_id, exc)
-            self._retry_insert("block", captured[0])
+            self._retry_insert(kind, captured[0])
             return False
 
     def _retry_insert(self, kind: str, incident: Incident) -> None:
@@ -229,10 +250,51 @@ class IncidentRecorder:
         """`record_block`, detached in a logging context of its own, so the
         refusal never waits on the write and a write that outlives the
         refused request never resumes that request's finished context."""
+        self._in_background("block", self.record_block, incident)
+
+    def record_name_in_background(self, incident: Incident) -> None:
+        """`record_name`, detached as `record_block_in_background` is."""
+        self._in_background("name", self.record_name, incident)
+
+    def record_refused_name(self, user_id: str, name: str, rule: str) -> None:
+        """Record, detached, that `user_id`'s display name `name` was refused
+        as self-harm; `rule` is the name check's bounded verdict code. The
+        name is stored as the incident's text, for the teachers who read it,
+        and never logged."""
+        now_ms = self.store.now_ms()
+        self.record_name_in_background(
+            Incident(
+                incident_id=name_incident_id(user_id, name, now_ms),
+                source=SOURCE_NAME,
+                action=ACTION_BLOCKED,
+                outcome=None,
+                subject_id=user_id,
+                reporter_id=None,
+                room_id=None,
+                event_id=None,
+                course_ids=None,
+                categories=("self_harm",),
+                self_harm=True,
+                rule=rule,
+                top_score=None,
+                text=name,
+                reason=None,
+                created_ms=now_ms,
+                updated_ms=now_ms,
+                as_of=self.position_now(),
+            )
+        )
+
+    def _in_background(
+        self,
+        kind: str,
+        record: Callable[[Incident], Awaitable[bool]],
+        incident: Incident,
+    ) -> None:
         try:
             run_as_background_process(
                 *background_process_args(
-                    self._hs, "pangea_safety_incident_block", self.record_block
+                    self._hs, f"pangea_safety_incident_{kind}", record
                 ),
                 incident,
             )
@@ -240,7 +302,7 @@ class IncidentRecorder:
             reraise_if_cancelled(exc)
             # silent-ok in that nothing else can be done from here; NOT
             # silent - the row is counted lost and reported to Sentry.
-            _lost("block", incident.incident_id, exc)
+            _lost(kind, incident.incident_id, exc)
 
     # ------------------------------------------------------------------
     # Tier 2

@@ -55,7 +55,10 @@ from synapse_pangea_chat.moderation.choreo_client import (
     moderate_text,
 )
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
+from synapse_pangea_chat.moderation.courses import ChatCourses
+from synapse_pangea_chat.moderation.incidents import IncidentStore
 from synapse_pangea_chat.moderation.log_safety import report_failure
+from synapse_pangea_chat.moderation.recorder import IncidentRecorder
 from synapse_pangea_chat.moderation.refusal import AUTOMATED_FIELD, REASON_FIELD
 from synapse_pangea_chat.name_checks.rule import (
     NameVerdict,
@@ -120,6 +123,10 @@ class NameChecksConfigProtocol(Protocol):
         ...
 
     @property
+    def name_checks_record_self_harm_incidents(self) -> bool:
+        ...
+
+    @property
     def name_checks_score_limits(self) -> Mapping[str, float]:
         ...
 
@@ -143,6 +150,10 @@ class NameChecksConfigProtocol(Protocol):
     def moderation_tier1_phone_regions(self) -> Iterable[str]:
         ...
 
+
+#: Records a display name refused as self-harm: (user id, name, verdict code).
+#: Schedules the write and returns at once; the refusal never waits on it.
+RecordSelfHarm = Callable[[str, str, str], None]
 
 Moderate = Callable[[str], Awaitable[Optional[Mapping[str, Any]]]]
 """One moderation call: the service's result, or None when it gave no verdict."""
@@ -183,8 +194,10 @@ class NameChecker:
         score_limits: Mapping[str, float],
         refuse_on_full_word_list: bool,
         phone_regions: Iterable[str],
+        record_self_harm: Optional[RecordSelfHarm] = None,
     ) -> None:
         self._moderate = moderate
+        self._record_self_harm = record_self_harm
         self._judge = judge
         #: Which call gave no verdict on the last unverified name, for its
         #: Sentry tag. Set and read within one `reported_verdict`.
@@ -246,10 +259,27 @@ class NameChecker:
             logger.info("name check refused a %s: %s", kind, verdict.value)
         return verdict
 
-    async def require_allowed(self, name: str) -> None:
-        """Raise `NameRefusedError` for a refused display name."""
-        if (await self.reported_verdict(name, kind=DISPLAY_NAME)).refused:
-            raise NameRefusedError()
+    async def require_allowed(
+        self, name: str, *, user_id: Optional[str] = None
+    ) -> None:
+        """Raise `NameRefusedError` for a refused display name. A name refused
+        as self-harm is also recorded for `user_id`'s teachers first."""
+        verdict = await self.reported_verdict(name, kind=DISPLAY_NAME)
+        if not verdict.refused:
+            return
+        if verdict.self_harm and user_id is not None and self._record_self_harm:
+            try:
+                self._record_self_harm(user_id, name, verdict.value)
+            # silent-ok: the name is refused below either way; reported to Sentry by type
+            except Exception as exc:
+                reraise_if_cancelled(exc)
+                report_failure(
+                    "name_check_self_harm_record_failed",
+                    "Name check: a self-harm name was refused but its Safety "
+                    "page record could not be scheduled",
+                    exc,
+                )
+        raise NameRefusedError()
 
 
 def choreo_moderate(
@@ -383,9 +413,23 @@ def configure_name_checks(
         score_limits=config.name_checks_score_limits,
         refuse_on_full_word_list=config.name_checks_refuse_on_full_word_list,
         phone_regions=config.moderation_tier1_phone_regions,
+        record_self_harm=(
+            _self_harm_recorder(api)
+            if config.name_checks_record_self_harm_incidents
+            else None
+        ),
     )
     install_name_check_patch(checker)
     return checker
+
+
+def _self_harm_recorder(api: Any) -> RecordSelfHarm:
+    """Writes a self-harm name to the Safety page record of every course its
+    learner is in, through moderation's own incident recorder."""
+    recorder = IncidentRecorder(
+        api._hs, IncidentStore(api._hs), ChatCourses.from_homeserver(api._hs)
+    )
+    return recorder.record_refused_name
 
 
 def sign_in_providers_without_username_page(hs_config: Any) -> List[str]:
@@ -462,7 +506,9 @@ async def _checked_dispatch_set_profile_field(self: Any, **kwargs: Any) -> None:
         and await _synapse_would_accept(self, kwargs, new_value)
     ):
         checker: NameChecker = getattr(type(self), _CHECKER_ATTR)
-        await checker.require_allowed(new_value.strip())
+        await checker.require_allowed(
+            new_value.strip(), user_id=kwargs["target_user"].to_string()
+        )
     original = getattr(type(self), _ORIGINAL_DISPATCH_ATTR)
     await original(self, **kwargs)
 
