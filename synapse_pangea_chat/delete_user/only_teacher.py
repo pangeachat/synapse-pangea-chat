@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Any, Collection, List, Set
 
+from synapse.storage.database import make_in_list_sql_clause
+
 from synapse_pangea_chat.moderation.courses import COURSE_PLAN_EVENT_TYPE, is_course
 from synapse_pangea_chat.room_code.instructor_access import course_admins
 
@@ -33,10 +35,11 @@ async def deactivated(store: Any, user_ids: Collection[str]) -> Set[str]:
     """Which of ``user_ids`` are deactivated, read fresh from the database."""
 
     def _read(txn: Any) -> Set[str]:
-        txn.execute(
-            "SELECT name FROM users WHERE deactivated = 1 AND name = ANY(?)",
-            (list(user_ids),),
+        # Portable across PostgreSQL and SQLite, as Synapse's own queries are.
+        clause, args = make_in_list_sql_clause(
+            txn.database_engine, "name", list(user_ids)
         )
+        txn.execute(f"SELECT name FROM users WHERE deactivated = 1 AND {clause}", args)
         return {row[0] for row in txn.fetchall()}
 
     if not user_ids:

@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 from synapse_pangea_chat.delete_user import only_teacher
 
+from .moderation_doubles import DbPoolDouble
+
 ME = "@me:test"
 OTHER = "@other:test"
 COURSE = "!course:test"
@@ -75,3 +77,24 @@ class TestCoursesOnlyTaughtBy(IsolatedAsyncioTestCase):
         # A repeated delete of an account already deactivated, not yet parted
         # from its course, goes ahead as before: she teaches nothing any more.
         self.assertEqual(await self._sole({COURSE: frozenset({ME})}, {ME}), [])
+
+
+class TestDeactivatedReadsTheUsersTable(IsolatedAsyncioTestCase):
+    """The read itself, run on SQLite (Synapse's other engine); the E2E tests
+    run it on PostgreSQL."""
+
+    async def test_answers_which_accounts_are_deactivated(self) -> None:
+        pool = DbPoolDouble()
+        pool.connection.executescript(
+            "CREATE TABLE users (name TEXT PRIMARY KEY, deactivated SMALLINT);"
+            "INSERT INTO users VALUES ('@a:test', 0), ('@b:test', 1),"
+            " ('@c:test', 1);"
+        )
+        store = SimpleNamespace(db_pool=pool)
+
+        self.assertEqual(
+            await only_teacher.deactivated(store, ["@a:test", "@b:test"]),
+            {"@b:test"},
+        )
+        self.assertEqual(await only_teacher.deactivated(store, ["@a:test"]), set())
+        self.assertEqual(await only_teacher.deactivated(store, []), set())
