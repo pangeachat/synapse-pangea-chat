@@ -105,8 +105,6 @@ class TestOnlyTeacherLeave(IsolatedAsyncioTestCase):
         self.api = _Api(SimpleNamespace(db_pool=pool), self.locks)
         self.rule = only_teacher_leave.OnlyTeacherLeave(self.api)
         self.teachers: FrozenSet[str] = frozenset({ME})
-        only_teacher.DEPARTING.clear()
-        self.addCleanup(only_teacher.DEPARTING.clear)
 
     def _deactivate(self, user_id: str) -> None:
         self.pool.connection.execute(
@@ -147,6 +145,16 @@ class TestOnlyTeacherLeave(IsolatedAsyncioTestCase):
         self.assertEqual(await self._check(_leave(), state), (True, None))
         await self._assert_refused(_leave(OTHER), state)
 
+    async def test_the_held_leave_is_seen_by_another_worker(self) -> None:
+        # Two processes share the database, not their memory.
+        self.teachers = frozenset({ME, OTHER})
+        state = _state({"uuid": "p"})
+        self.assertEqual(await self._check(_leave(), state), (True, None))
+        other_worker = _Api(SimpleNamespace(db_pool=self.pool), _Locks())
+        only_teacher_leave.OnlyTeacherLeave(other_worker)
+        self.api = other_worker
+        await self._assert_refused(_leave(OTHER), state)
+
     async def test_a_leaving_co_teacher_does_not_count_for_a_delete(self) -> None:
         self.teachers = frozenset({ME, OTHER})
         self.assertEqual(
@@ -164,10 +172,10 @@ class TestOnlyTeacherLeave(IsolatedAsyncioTestCase):
         # state says she is gone; a leave that failed frees its co-teacher.
         self.teachers = frozenset({ME, OTHER})
         state = _state({"uuid": "p"})
-        with patch.object(only_teacher.time, "monotonic", return_value=1000.0):
+        with patch.object(only_teacher.time, "time", return_value=1000.0):
             self.assertEqual(await self._check(_leave(), state), (True, None))
-        later = 1000.0 + only_teacher.DEPARTING_SECONDS + 1
-        with patch.object(only_teacher.time, "monotonic", return_value=later):
+        later = 1000.0 + only_teacher.DEPARTING_MS / 1000 + 1
+        with patch.object(only_teacher.time, "time", return_value=later):
             self.assertEqual(await self._check(_leave(OTHER), state), (True, None))
 
     async def test_a_deactivated_co_teacher_does_not_count(self) -> None:

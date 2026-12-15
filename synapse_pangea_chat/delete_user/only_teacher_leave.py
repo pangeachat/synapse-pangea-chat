@@ -19,7 +19,7 @@ Not refused:
   that was allowed. Read before the lock: that delete may still hold it.
 
 The check holds the lock account delete holds, and an allowed leave counts as
-gone for every later check until it is stored (``only_teacher.DEPARTING``), so
+gone for every later check until it is stored (``only_teacher.departing``), so
 a leave and a delete, or two leaves, of the last two teachers cannot both see
 the other still there.
 """
@@ -67,7 +67,7 @@ class OnlyTeacherLeave:
                 raise SynapseError(
                     409, ONLY_TEACHER_REASON, errcode=ONLY_TEACHER_ERRCODE
                 )
-            mark_departing(event.room_id, user_id)
+            await mark_departing(self._store, event.room_id, user_id)
         return _ALLOW
 
     def _teacher_leaving(

@@ -13,12 +13,14 @@ another worker the cached answer can trail a delete that just finished.
 from __future__ import annotations
 
 import time
-from typing import Any, Collection, Dict, List, Set, Tuple
+import weakref
+from typing import Any, Collection, List, Set
 
 from synapse.storage.database import make_in_list_sql_clause
 
 from synapse_pangea_chat.moderation.courses import COURSE_PLAN_EVENT_TYPE, is_course
 from synapse_pangea_chat.room_code.instructor_access import course_admins
+from synapse_pangea_chat.schema_lock import lock_schema
 
 ONLY_TEACHER_ERRCODE = "PANGEA_ONLY_TEACHER"
 ONLY_TEACHER_REASON = "only_teacher"
@@ -32,14 +34,14 @@ DELETE_LOCK_NAME = "pangea_delete_user"
 DELETE_LOCK_KEY = "only_teacher"
 
 # A teacher's leave allowed under the lock is stored only after the lock is
-# released; until then the room still reads her as joined. So the leave is
-# held here, (course_id, user_id) -> monotonic deadline, and every later check
-# counts her as gone. Long enough for the leave to be stored, after which the
-# room's own state says so; a leave that failed after its check only holds
-# her co-teacher back until then. In memory, as the lock's holders are: one
-# process serves these requests.
-DEPARTING: Dict[Tuple[str, str], float] = {}
-DEPARTING_SECONDS = 30.0
+# released, and until then the room still reads her as joined. So the leave
+# is held in the table pangea_departing_teacher until a deadline, and every
+# later check, on any worker, counts her as gone. Long enough for the leave to
+# be stored, after which the room's own state says so; a leave that failed
+# after its check only holds her co-teacher back until then.
+DEPARTING_MS = 30_000
+# The databases whose table this process has made.
+_departing_table_ready: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
 
 class OnlyTeacherRefused(Exception):
@@ -92,19 +94,68 @@ async def sole_teacher(api: Any, course_id: str, user_id: str) -> bool:
     teachers = await course_admins(api, course_id)
     if user_id not in teachers:
         return False
-    others = teachers - {user_id} - _departing(course_id)
     store = api._hs.get_datastores().main
+    others = teachers - {user_id} - await departing(store, course_id)
     return not others or others <= await deactivated(store, others)
 
 
-def mark_departing(course_id: str, user_id: str) -> None:
+async def mark_departing(store: Any, course_id: str, user_id: str) -> None:
     """Hold an allowed leave of ``course_id`` until it has surely been stored.
     Call under the lock."""
-    DEPARTING[(course_id, user_id)] = time.monotonic() + DEPARTING_SECONDS
+    until_ms = _now_ms() + DEPARTING_MS
+
+    def _write(txn: Any) -> None:
+        txn.execute(
+            "DELETE FROM pangea_departing_teacher WHERE until_ms <= ?"
+            " OR (room_id = ? AND user_id = ?)",
+            (_now_ms(), course_id, user_id),
+        )
+        txn.execute(
+            "INSERT INTO pangea_departing_teacher (room_id, user_id, until_ms)"
+            " VALUES (?, ?, ?)",
+            (course_id, user_id, until_ms),
+        )
+
+    await _ensure_departing_table(store)
+    await store.db_pool.runInteraction("pangea_mark_departing_teacher", _write)
 
 
-def _departing(course_id: str) -> Set[str]:
-    now = time.monotonic()
-    for key in [key for key, deadline in DEPARTING.items() if deadline <= now]:
-        del DEPARTING[key]
-    return {user for course, user in DEPARTING if course == course_id}
+async def departing(store: Any, course_id: str) -> Set[str]:
+    """The teachers of ``course_id`` whose leave is allowed and held."""
+
+    def _read(txn: Any) -> Set[str]:
+        txn.execute(
+            "SELECT user_id FROM pangea_departing_teacher"
+            " WHERE room_id = ? AND until_ms > ?",
+            (course_id, _now_ms()),
+        )
+        return {row[0] for row in txn.fetchall()}
+
+    await _ensure_departing_table(store)
+    return await store.db_pool.runInteraction("pangea_departing_teachers", _read)
+
+
+async def _ensure_departing_table(store: Any) -> None:
+    if store.db_pool in _departing_table_ready:
+        return
+
+    def _create(txn: Any) -> None:
+        lock_schema(txn)
+        txn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pangea_departing_teacher (
+                room_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                until_ms BIGINT NOT NULL,
+                PRIMARY KEY (room_id, user_id)
+            )
+            """
+        )
+
+    await store.db_pool.runInteraction("pangea_departing_teacher_schema", _create)
+    _departing_table_ready.add(store.db_pool)
+
+
+def _now_ms() -> int:
+    # Wall time, not monotonic: the deadline is read by other processes.
+    return int(time.time() * 1000)
