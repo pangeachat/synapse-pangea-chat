@@ -214,6 +214,7 @@ class TestQuestCoursesE2E(BaseSynapseE2ETest):
         self.assertEqual(followed["seen"][legacy]["l2"], None)
 
         # The last local member leaving is how a deleted space arrives.
+        self.step_down(private, teacher)
         self.leave(teacher, private)
         gone = self.changes_until(
             admin, followed["cursor"], {private: {"quest_id": None}}
@@ -297,6 +298,7 @@ class TestQuestCoursesE2E(BaseSynapseE2ETest):
         )
         claimed = self.create_room(bot, "Claimed course", {"uuid": f"qc-{self.tag}"})
         deleted = self.create_room(bot, "Deleted course", {"uuid": f"qd-{self.tag}"})
+        self.step_down(deleted, bot)
         self.leave(bot, deleted)
         self.unclaimed(admin)  # creates the invitation and claim tables
         with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:

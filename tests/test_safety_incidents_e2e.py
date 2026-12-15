@@ -338,6 +338,7 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
             resp = self._incidents(token, room)
             self.assertEqual(resp.status_code, 403, resp.text)
             self.assertEqual(resp.json(), denied.json())
+        self.step_down(course, teacher)
         self._leave(course, teacher)
         departed = self._incidents(teacher, course)
         self.assertEqual(departed.status_code, 403, departed.text)

@@ -15,6 +15,7 @@ import warnings
 from dataclasses import dataclass, field
 from typing import IO, Any, Dict, Optional, Tuple, Union, cast
 from unittest.mock import patch
+from urllib.parse import quote
 
 import aiounittest
 import psycopg2
@@ -779,6 +780,24 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
             synapse_dir=synapse_dir,
             database=postgres,
         )
+
+    def step_down(self, room_id: str, access_token: str) -> None:
+        """The member behind ``access_token`` lowers her own power level to 0.
+        The only teacher of a course may not leave it (#466); a test that
+        needs a course its teacher has left has her step down first."""
+        headers = {"Authorization": f"Bearer {access_token}"}
+        whoami = requests.get(
+            f"{self.server_url}/_matrix/client/v3/account/whoami", headers=headers
+        )
+        self.assertEqual(whoami.status_code, 200, whoami.text)
+        url = (
+            f"{self.server_url}/_matrix/client/v3/rooms/"
+            f"{quote(room_id, safe='')}/state/m.room.power_levels/"
+        )
+        content = requests.get(url, headers=headers).json()
+        content["users"] = {**content.get("users", {}), whoami.json()["user_id"]: 0}
+        response = requests.put(url, headers=headers, json=content)
+        self.assertEqual(response.status_code, 200, response.text)
 
     async def create_private_room(self, access_token: str) -> str:
         headers = {"Authorization": f"Bearer {access_token}"}
