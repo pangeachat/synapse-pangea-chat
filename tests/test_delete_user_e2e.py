@@ -699,6 +699,24 @@ class TestOnlyTeacherLeaveE2E(_CourseHelpers, _DeleteUserHelpers, BaseSynapseE2E
         self.assertEqual(response.status_code, 200, response.text)
         self._assert_only_teacher(self._set_level(course, first_token, first_id, 0))
 
+    async def test_the_only_teacher_may_hand_over_in_one_change(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        teacher_id, token = await self.new_user("handteacher")
+        student_id, student_token = await self.new_user("handstudent")
+        course = self._create_course(token, self._PLAN)
+        self._join(course, student_token)
+
+        url = (
+            f"{self.server_url}/_matrix/client/v3/rooms/{quote(course, safe='')}"
+            "/state/m.room.power_levels/"
+        )
+        content = requests.get(url, headers=self._headers(token)).json()
+        content["users"] = {**content["users"], student_id: 100, teacher_id: 0}
+        response = requests.put(url, headers=self._headers(token), json=content)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = self._leave(course, token)
+        self.assertEqual(response.status_code, 200, response.text)
+
     async def test_the_only_teacher_may_lower_another_member(self):
         await self.homeserver(module_config=self._MODULE_CONFIG)
         _, token = await self.new_user("lowerteacher")

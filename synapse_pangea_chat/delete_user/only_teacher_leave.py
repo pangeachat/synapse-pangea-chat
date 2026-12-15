@@ -14,6 +14,7 @@ Not refused:
 - a member who is not a teacher of a course, at no extra cost: the event's
   own room state answers that, and no lock is taken;
 - a kick or ban, or a change to someone else's power;
+- a step-down that, in the same change, leaves another teacher (a hand-over);
 - a module write, as room delete makes each member leave a deleted room
   (``joined_via.module_write``);
 - a deactivated account, which Synapse parts from its rooms after the delete
@@ -68,8 +69,15 @@ class OnlyTeacherLeave:
         user_id = event.sender
         if await deactivated(self._store, [user_id]):
             return _ALLOW
+        # A step-down counts the teachers the new power levels leave, so one
+        # who promotes a co-teacher and steps down in the same change may.
+        after = (
+            {**state, (POWER_LEVELS_EVENT_TYPE, ""): event}
+            if event.type == POWER_LEVELS_EVENT_TYPE
+            else None
+        )
         async with self._worker_locks.acquire_lock(DELETE_LOCK_NAME, DELETE_LOCK_KEY):
-            if await sole_teacher(self._api, event.room_id, user_id):
+            if await sole_teacher(self._api, event.room_id, user_id, after):
                 raise SynapseError(
                     409,
                     ONLY_TEACHER_REASON,

@@ -149,15 +149,26 @@ class TestOnlyTeacherLeave(IsolatedAsyncioTestCase):
         )
 
     async def test_the_only_teacher_may_not_step_down(self) -> None:
-        await self._assert_refused(_power({ME: 50, OTHER: 100}), _state({"uuid": "p"}))
+        await self._assert_refused(_power({ME: 50}), _state({"uuid": "p"}))
         self.assertEqual(self.locks.taken, [(DELETE_LOCK_NAME, DELETE_LOCK_KEY)])
 
     async def test_a_teacher_with_an_active_co_teacher_steps_down(self) -> None:
-        self.teachers = frozenset({ME, OTHER})
         self.assertEqual(
             await self._check(_power({ME: 0, OTHER: 100}), _state({"uuid": "p"})),
             (True, None),
         )
+
+    async def test_a_hand_over_in_one_change_is_allowed(self) -> None:
+        # Before it, she is the only teacher; the change promotes another.
+        state = _state({"uuid": "p"})
+        state[("m.room.power_levels", "")] = _event({"users": {ME: 100}})
+        self.assertEqual(
+            await self._check(_power({ME: 0, STUDENT: 100}), state), (True, None)
+        )
+
+    async def test_a_step_down_to_a_deactivated_co_teacher_is_refused(self) -> None:
+        self._deactivate(OTHER)
+        await self._assert_refused(_power({ME: 0, OTHER: 100}), _state({"uuid": "p"}))
 
     async def test_lowering_someone_else_is_allowed(self) -> None:
         self.assertEqual(
