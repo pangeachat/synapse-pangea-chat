@@ -23,6 +23,8 @@ from twisted.web.resource import Resource
 from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.delete_user.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.delete_user.only_teacher import (
+    DELETE_LOCK_KEY,
+    DELETE_LOCK_NAME,
     ONLY_TEACHER_ERRCODE,
     ONLY_TEACHER_REASON,
     OnlyTeacherRefused,
@@ -45,13 +47,6 @@ VALID_ACTIONS = {"schedule", "cancel", "force"}
 # A scheduled delete is retried at most this many times before the schedule
 # is dropped as terminally failed.
 MAX_SCHEDULE_ATTEMPTS = 5
-
-# Every delete holds this lock from the only-teacher check until the account
-# is deactivated, so two co-teachers' deletes run one after the other and the
-# second sees the first deactivated. Synapse's own lock, kept in its database,
-# so it holds across workers. Deletes are rare: one key for all of them.
-DELETE_LOCK_NAME = "pangea_delete_user"
-DELETE_LOCK_KEY = "only_teacher"
 
 
 class _LoopingCallInterval(int):
