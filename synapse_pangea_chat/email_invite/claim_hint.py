@@ -38,7 +38,9 @@ ROUTE = "course_invitations_hint"
 async def claim_hint(invitations: CourseInvitationStore, body: Any) -> Result:
     link = body if isinstance(body, dict) else {}
     ident, code = link.get("invitation_id"), link.get("access_code")
-    if not _is_uuid(ident) or not isinstance(code, str):
+    # Letters and digits, as the other code routes ask: a lone surrogate is a
+    # string too, and has no digest to look up.
+    if not _is_uuid(ident) or not isinstance(code, str) or not code.isalnum():
         return 404, NOT_FOUND
     found = await invitations.prepared_for_link(ident, code)
     if found is None:

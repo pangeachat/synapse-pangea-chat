@@ -151,6 +151,8 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
             hint.json(), {"course_name": "Prepared course", "invited_email": email}
         )
         self.assertEqual(self.hint(ident, "wr0ngcd").status_code, 404)
+        # Postgres refuses a NUL byte, so it must not get that far.
+        self.assertEqual(self.hint("\x00", code).status_code, 404)
         self.assertNotIn(code, "\n".join(self.server_log()))
         reminder = self.post(
             "v2/send_course_claim_reminder",

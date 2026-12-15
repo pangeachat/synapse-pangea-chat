@@ -3,12 +3,18 @@ address it was requested from, read with both halves of the link and only while
 the course can still be claimed (create-course-space.instructions.md, "What the
 educator sees")."""
 
+import io
+import json
 import unittest
 from unittest.mock import MagicMock
 from uuid import uuid4
 
-from synapse_pangea_chat.email_invite.claim_hint import claim_hint
+from synapse_pangea_chat.email_invite.claim_hint import (
+    claim_hint,
+    register_claim_hint,
+)
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
+from synapse_pangea_chat.student_invitations.rate_limits import parse_rate_limits
 from tests.moderation_doubles import DbPoolDouble
 
 SPEC = {"title": "Spanish 1", "course_plan_id": "quest", "target_language": "es"}
@@ -78,6 +84,7 @@ class TestClaimHint(unittest.IsolatedAsyncioTestCase):
             {"invitation_id": self.ident},
             {"access_code": CODE},
             {"invitation_id": self.ident, "access_code": 7},
+            {"invitation_id": self.ident, "access_code": "\ud800"},
             {"invitation_id": [self.ident], "access_code": CODE},
             {"invitation_id": "\x00", "access_code": CODE},
         ):
@@ -107,6 +114,23 @@ class TestClaimHint(unittest.IsolatedAsyncioTestCase):
         await self.store.set_delivery_address(self.ident, "ana@school.example")
         _, body = await self.hint(self.ident)
         self.assertEqual(body["invited_email"], "ana@school.example")
+
+    async def test_the_route_is_limited_per_client_address(self):
+        limits = parse_rate_limits({"course_invitations_hint_requests_per_burst": 2})
+        api = MagicMock()
+        register_claim_hint(
+            api, MagicMock(student_invitation_rate_limits=limits), self.store
+        )
+        route = api.register_web_resource.call_args.kwargs["resource"]
+        link = json.dumps({"invitation_id": self.ident, "access_code": CODE}).encode()
+
+        async def ask(address):
+            request = MagicMock(content=io.BytesIO(link))
+            request.getClientAddress.return_value.host = address
+            return (await route._dispatch(request))[0]
+
+        self.assertEqual([await ask("192.0.2.1") for _ in range(3)], [200, 200, 429])
+        self.assertEqual(await ask("192.0.2.2"), 200)
 
 
 if __name__ == "__main__":
