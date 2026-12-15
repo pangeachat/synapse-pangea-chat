@@ -12,7 +12,8 @@ another worker the cached answer can trail a delete that just finished.
 
 from __future__ import annotations
 
-from typing import Any, Collection, List, Set
+import time
+from typing import Any, Collection, Dict, List, Set, Tuple
 
 from synapse.storage.database import make_in_list_sql_clause
 
@@ -29,6 +30,16 @@ ONLY_TEACHER_REASON = "only_teacher"
 # holds across workers. Deletes and teacher leaves are rare: one key for all.
 DELETE_LOCK_NAME = "pangea_delete_user"
 DELETE_LOCK_KEY = "only_teacher"
+
+# A teacher's leave allowed under the lock is stored only after the lock is
+# released; until then the room still reads her as joined. So the leave is
+# held here, (course_id, user_id) -> monotonic deadline, and every later check
+# counts her as gone. Long enough for the leave to be stored, after which the
+# room's own state says so; a leave that failed after its check only holds
+# her co-teacher back until then. In memory, as the lock's holders are: one
+# process serves these requests.
+DEPARTING: Dict[Tuple[str, str], float] = {}
+DEPARTING_SECONDS = 30.0
 
 
 class OnlyTeacherRefused(Exception):
@@ -81,6 +92,19 @@ async def sole_teacher(api: Any, course_id: str, user_id: str) -> bool:
     teachers = await course_admins(api, course_id)
     if user_id not in teachers:
         return False
-    others = teachers - {user_id}
+    others = teachers - {user_id} - _departing(course_id)
     store = api._hs.get_datastores().main
     return not others or others <= await deactivated(store, others)
+
+
+def mark_departing(course_id: str, user_id: str) -> None:
+    """Hold an allowed leave of ``course_id`` until it has surely been stored.
+    Call under the lock."""
+    DEPARTING[(course_id, user_id)] = time.monotonic() + DEPARTING_SECONDS
+
+
+def _departing(course_id: str) -> Set[str]:
+    now = time.monotonic()
+    for key in [key for key, deadline in DEPARTING.items() if deadline <= now]:
+        del DEPARTING[key]
+    return {user for course, user in DEPARTING if course == course_id}

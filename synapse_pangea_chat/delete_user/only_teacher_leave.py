@@ -18,8 +18,10 @@ Not refused:
 - a deactivated account, which Synapse parts from its rooms after the delete
   that was allowed. Read before the lock: that delete may still hold it.
 
-The check holds the lock account delete holds, so a leave and a delete of the
-last two teachers cannot both see the other still there.
+The check holds the lock account delete holds, and an allowed leave counts as
+gone for every later check until it is stored (``only_teacher.DEPARTING``), so
+a leave and a delete, or two leaves, of the last two teachers cannot both see
+the other still there.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from synapse_pangea_chat.delete_user.only_teacher import (
     ONLY_TEACHER_ERRCODE,
     ONLY_TEACHER_REASON,
     deactivated,
+    mark_departing,
     sole_teacher,
 )
 from synapse_pangea_chat.joined_via import is_module_write
@@ -64,6 +67,7 @@ class OnlyTeacherLeave:
                 raise SynapseError(
                     409, ONLY_TEACHER_REASON, errcode=ONLY_TEACHER_ERRCODE
                 )
+            mark_departing(event.room_id, user_id)
         return _ALLOW
 
     def _teacher_leaving(
