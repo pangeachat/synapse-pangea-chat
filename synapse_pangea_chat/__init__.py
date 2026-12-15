@@ -118,6 +118,7 @@ from synapse_pangea_chat.public_courses import PublicCourses
 from synapse_pangea_chat.public_courses.backfill_l2 import PublicCoursesL2Backfill
 from synapse_pangea_chat.quest_courses import register_quest_courses
 from synapse_pangea_chat.register_email import RegisterEmailRequestToken
+from synapse_pangea_chat.remove_email_pusher import RemoveEmailPusher
 from synapse_pangea_chat.room_code import KnockWithCode, RequestRoomCode
 from synapse_pangea_chat.room_preview import (
     PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE,
@@ -616,6 +617,12 @@ class PangeaChat:
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/find_user_by_email",
             resource=self.find_user_by_email_resource,
+        )
+
+        # --- Remove Email Pusher ---
+        self._api.register_web_resource(
+            path="/_synapse/client/pangea/v1/remove_email_pusher",
+            resource=RemoveEmailPusher(api, config),
         )
 
         # --- Set Course Plan ---
@@ -1316,6 +1323,28 @@ class PangeaChat:
                 "full Matrix user IDs"
             )
 
+        # --- remove_email_pusher config ---
+        remove_email_pusher_requests_per_burst = config.get(
+            "remove_email_pusher_requests_per_burst", 10
+        )
+        if (
+            not isinstance(remove_email_pusher_requests_per_burst, int)
+            or remove_email_pusher_requests_per_burst < 1
+        ):
+            raise ValueError(
+                "remove_email_pusher_requests_per_burst must be an integer >= 1"
+            )
+        remove_email_pusher_burst_duration_seconds = config.get(
+            "remove_email_pusher_burst_duration_seconds", 60
+        )
+        if (
+            not isinstance(remove_email_pusher_burst_duration_seconds, int)
+            or remove_email_pusher_burst_duration_seconds < 1
+        ):
+            raise ValueError(
+                "remove_email_pusher_burst_duration_seconds must be an integer >= 1"
+            )
+
         # --- course_member_emails config ---
         analytics_forward = parse_analytics_forward_config(
             config.get(ANALYTICS_FORWARD_CONFIG_KEY)
@@ -1974,6 +2003,8 @@ class PangeaChat:
             find_user_by_email_requests_per_burst=find_user_by_email_requests_per_burst,
             find_user_by_email_burst_duration_seconds=find_user_by_email_burst_duration_seconds,
             find_user_by_email_rate_limit_exempt_user_ids=find_user_by_email_rate_limit_exempt_user_ids,
+            remove_email_pusher_requests_per_burst=remove_email_pusher_requests_per_burst,
+            remove_email_pusher_burst_duration_seconds=remove_email_pusher_burst_duration_seconds,
             course_member_emails_enabled=course_member_emails_enabled,
             analytics_forward=analytics_forward,
             course_member_emails_requests_per_burst=course_member_emails_requests_per_burst,

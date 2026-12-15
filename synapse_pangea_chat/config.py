@@ -159,6 +159,10 @@ class PangeaChatConfig:
     # engagement runner's bot). Still server-admin only.
     find_user_by_email_rate_limit_exempt_user_ids: List[str] = attr.Factory(list)
 
+    # --- remove_email_pusher config ---
+    remove_email_pusher_requests_per_burst: int = 10
+    remove_email_pusher_burst_duration_seconds: int = 60
+
     # --- course_member_emails config ---
     # A course admin reads the sign-in email of each student in the course.
     # Off by default: turning it on is an owner decision (privacy).
