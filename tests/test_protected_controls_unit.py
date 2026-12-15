@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from synapse.api.errors import Codes
 
+from synapse_pangea_chat.announcements_entry import announcements_entry
 from synapse_pangea_chat.student_invitations.controls import (
     CALLS,
     DMS,
@@ -800,3 +801,102 @@ class MediaTest(unittest.IsolatedAsyncioTestCase):
         managing = (await self.controls.managing([S]))[S]
         self.assertEqual(effective(managing)["in_course"][MEDIA], False)
         self.assertEqual(effective(managing)["outside"][MEDIA], True)
+
+
+# --- the default-chat sync's Announcements join (synapse-pangea-chat#463) ---
+
+ANN, INTRO = "!announcements:hs", "!introductions:hs"
+CLOSED = {"protected": True, "in_course": {OTHER_COURSES: False}}
+
+
+class AnnouncementsExemptionTest(unittest.TestCase):
+    def test_the_in_course_control_is_lifted_for_the_courses_own_room(self) -> None:
+        closed = course(A, in_course={OTHER_COURSES: False})
+        self.assertIsNone(in_room([closed], CHAT, (A,), exempt_inside=True))
+
+    def test_an_outside_control_still_applies(self) -> None:
+        # Managed by A too, whose "other courses" is off: B's Announcements
+        # is another course to A, and stays refused.
+        b_closed = course(B, in_course={OTHER_COURSES: False})
+        self.assertEqual(
+            in_room([course(A), b_closed], CHAT, (B, OTHER), exempt_inside=True),
+            "outside.other_courses",
+        )
+
+
+class AnnouncementsJoinTest(unittest.IsolatedAsyncioTestCase):
+    """The student is managed by Protected A, whose "Course chats and
+    sessions" is off. The default-chat sync joins them to A's Announcements
+    under ``announcements_entry``; nothing else gets past the switch."""
+
+    async def asyncSetUp(self) -> None:
+        self.api = _RoomsApi()
+        self.api._contents[A] = CLOSED
+        self.aliases = {
+            ANN: ["#announcementsChat_a_1:hs"],
+            INTRO: ["#introductionChat_a_1:hs"],
+        }
+
+        async def aliases(room_id: str) -> List[str]:
+            return self.aliases.get(room_id, [])
+
+        self.api.main.get_aliases_for_room = aliases
+        store = _Store()
+        store.ROWS = {S: [A]}
+        owners = _Owners()
+        owners.owners = {ANN: (A,), INTRO: (A,)}
+        with patch(CHAT_COURSES) as courses:
+            courses.from_homeserver.return_value = owners
+            self.controls = Controls(self.api, store, _RoomsAdmins(), ())
+
+    async def test_a_students_own_join_stays_refused(self) -> None:
+        refused = _refusal("in_course.other_courses")
+        self.assertEqual(await self.controls.user_may_join_room(S, ANN, False), refused)
+
+    async def test_the_syncs_join_to_announcements_is_allowed(self) -> None:
+        with announcements_entry(S, ANN):
+            self.assertEqual(
+                await self.controls.user_may_join_room(S, ANN, False), "NOT_SPAM"
+            )
+            # The invite the sync falls back to in a chat made before the
+            # restricted join rule, too.
+            self.assertEqual(
+                await self.controls.user_may_invite(TA, S, ANN), "NOT_SPAM"
+            )
+
+    async def test_only_announcements(self) -> None:
+        refused = _refusal("in_course.other_courses")
+        with announcements_entry(S, INTRO):
+            self.assertEqual(
+                await self.controls.user_may_join_room(S, INTRO, False), refused
+            )
+
+    async def test_only_the_user_and_room_named(self) -> None:
+        refused = _refusal("in_course.other_courses")
+        with announcements_entry("@someone:hs", ANN):
+            self.assertEqual(
+                await self.controls.user_may_join_room(S, ANN, False), refused
+            )
+        self.aliases["!other_ann:hs"] = ["#announcementsChat_a_2:hs"]
+        with announcements_entry(S, "!other_ann:hs"):
+            self.assertEqual(
+                await self.controls.user_may_join_room(S, ANN, False), refused
+            )
+
+    async def test_sending_in_announcements_stays_refused(self) -> None:
+        with announcements_entry(S, ANN):
+            self.assertEqual(
+                await self.controls.check_event_for_spam(
+                    _send(S, ANN, "m.room.message")
+                ),
+                _refusal("in_course.other_courses"),
+            )
+
+    async def test_a_managed_inviter_is_not_spared(self) -> None:
+        # Only the user being put into Announcements is spared; a managed
+        # student inviting them is still in the course's chats.
+        self.controls._store.ROWS = {S: [A], X: [A]}
+        with announcements_entry(S, ANN):
+            answer = await self.controls.user_may_invite(X, S, ANN)
+        assert isinstance(answer, tuple), answer
+        self.assertEqual(answer[1]["org.pangea.control"], "in_course.other_courses")

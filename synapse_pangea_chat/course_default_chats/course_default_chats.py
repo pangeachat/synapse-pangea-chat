@@ -46,8 +46,14 @@ from twisted.web.resource import Resource
 from synapse_pangea_chat.activity_session_previews.get_activity_session_previews import (
     has_valid_via,
 )
+from synapse_pangea_chat.announcements_entry import (
+    ANNOUNCEMENTS_ALIAS_PREFIX,
+    announcements_entry,
+    is_announcements_alias,
+)
 from synapse_pangea_chat.blocked_join_gate import server_initiated_join
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
+from synapse_pangea_chat.protected_refusal import control_of
 from synapse_pangea_chat.public_courses.select_state_sender import (
     select_state_sender,
 )
@@ -58,6 +64,10 @@ from synapse_pangea_chat.room_code.get_inviter_user import (
 )
 from synapse_pangea_chat.room_code.instructor_access import is_joined_instructor
 from synapse_pangea_chat.sentry_capture import capture_exception
+from synapse_pangea_chat.student_invitations.protected import (
+    COURSE_MANAGEMENT,
+    management,
+)
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.course_default_chats")
 
@@ -70,7 +80,6 @@ ADMIN_POWER_LEVEL = 100
 # The client's own marks for a default chat, on the alias localpart
 # (client: SpaceConstants.introductionChatAlias / announcementsChatAlias).
 INTRODUCTIONS_ALIAS_PREFIX = "introductionChat"
-ANNOUNCEMENTS_ALIAS_PREFIX = "announcementsChat"
 DEFAULT_CHAT_ALIAS_PREFIXES = (INTRODUCTIONS_ALIAS_PREFIX, ANNOUNCEMENTS_ALIAS_PREFIX)
 
 # A join or invite refused by a rate limiter is retried after the delay the
@@ -185,6 +194,14 @@ class ChatState:
         )
 
 
+def keeps_members_out(content: Any) -> bool:
+    """Whether a course's ``pangea.course_management`` content keeps its
+    managed students out of its chats: Protected with "Course chats and
+    sessions" (``in_course.other_courses``) off."""
+    view = management(content)
+    return bool(view["protected"]) and not view["in_course"]["other_courses"]
+
+
 def owned_by_space_admin(chat: ChatState, space_admins: FrozenSet[str]) -> bool:
     """Whether the chat is the space admins' own: its creator is one, or one
     already holds admin power in it. Any member can link a child to a space
@@ -220,6 +237,9 @@ class ChatSyncReport:
     already_joined: int = 0
     skipped_banned: List[str] = attr.Factory(list)
     failed: List[Dict[str, str]] = attr.Factory(list)
+    # Steps a Protected course control refused (synapse-pangea-chat#463):
+    # an expected result, each with the control that refused it.
+    refused: List[Dict[str, str]] = attr.Factory(list)
     # Set, with the reason, when the chat carries the mark but is not the
     # space admins' own; nothing else in the report is then filled in.
     ignored: Optional[str] = None
@@ -321,7 +341,8 @@ def _capture_exception(e: Exception) -> None:
 
 
 class CourseDefaultChats:
-    """The rule's hook and sync. One instance per Synapse process."""
+    """The rule's hook and sync. One instance per Synapse process; the hook
+    is registered only in the one that runs background tasks."""
 
     def __init__(self, api: ModuleApi):
         self._api = api
@@ -330,8 +351,9 @@ class CourseDefaultChats:
         self._clock = api._hs.get_clock()
         # One sync per chat at a time in this process: the admin mirror is a
         # read-modify-write of the chat's power levels, and two triggers on
-        # one space (a link and a join, say) can land together. Across
-        # workers the sync is idempotent and converges on the next trigger.
+        # one space (a link and a join, say) can land together. The hook runs
+        # in one process; a repair call served by another worker is
+        # idempotent with it and converges on the next trigger.
         self._chat_locks = Linearizer("course_default_chats", clock=self._clock)
         # Each space's default chat ids, so a member join does not re-read
         # every child of a busy course (activity sessions are children too).
@@ -341,7 +363,14 @@ class CourseDefaultChats:
         # A chat nobody can act for is reported once per process, not on
         # every join and profile change in its space.
         self._reported_no_admin: Set[str] = set()
-        api.register_third_party_rules_callbacks(on_new_event=self.on_new_event)
+        # Synapse calls on_new_event in every process subscribed to the event
+        # stream, so a hook in each would sync every event once per process
+        # and report each failure once per process (14 times on staging,
+        # synapse-pangea-chat#463). The one instance that runs background
+        # tasks sees every event, by persisting it or by replication, as
+        # moderation's Tier 2 and the analytics forwarder rely on.
+        if api.should_run_background_tasks():
+            api.register_third_party_rules_callbacks(on_new_event=self.on_new_event)
 
     # ------------------------------------------------------------------
     # Hook
@@ -379,6 +408,14 @@ class CourseDefaultChats:
                     )
             elif event.type == EventTypes.PowerLevels:
                 self._in_background("power", self.sync_space, event.room_id)
+            elif event.type == COURSE_MANAGEMENT and event.state_key == "":
+                self._in_background(
+                    "management",
+                    self.sync_kept_out,
+                    event.room_id,
+                    event.content,
+                    event.unsigned.get("replaces_state"),
+                )
         except Exception as e:
             # A failure here must never reject or delay the event itself.
             logger.exception(
@@ -459,6 +496,30 @@ class CourseDefaultChats:
         return [
             await self._sync_chat(
                 space_id, chat_id, roster, only_user=user_id, apply=True
+            )
+            for chat_id in await self._default_chat_ids(space_id, use_cache=True)
+        ]
+
+    async def sync_kept_out(
+        self, space_id: str, content: Any, replaces_state: Optional[str]
+    ) -> Optional[List[ChatSyncReport]]:
+        """The course's management changed: when it stops keeping managed
+        students out of its chats ("Course chats and sessions" turned back
+        on), join the space members the switch kept out of each default
+        chat. Those are the members with no membership in the chat at all:
+        the switch refused their join, so no event was written. A member who
+        left the chat has a membership and stays out, as on a member join."""
+        if keeps_members_out(content) or not isinstance(replaces_state, str):
+            return None
+        previous = await self._store.get_event(replaces_state, allow_none=True)
+        if previous is None or not keeps_members_out(previous.content):
+            return None
+        roster = await self._space_roster(space_id)
+        if roster is None:
+            return None
+        return [
+            await self._sync_chat(
+                space_id, chat_id, roster, only_user=None, apply=True, kept_out=True
             )
             for chat_id in await self._default_chat_ids(space_id, use_cache=True)
         ]
@@ -615,6 +676,12 @@ class CourseDefaultChats:
         )
         return any(is_default_chat_alias(alias) for alias in aliases)
 
+    async def _is_announcements(self, room_id: str) -> bool:
+        aliases: Sequence[str] = await cast(Any, self._store).get_aliases_for_room(
+            room_id
+        )
+        return any(is_announcements_alias(alias) for alias in aliases)
+
     async def _chat_state(self, chat_id: str) -> ChatState:
         state = await self._api.get_room_state(
             chat_id,
@@ -658,15 +725,17 @@ class CourseDefaultChats:
         roster: SpaceRoster,
         only_user: Optional[str],
         apply: bool,
+        kept_out: bool = False,
     ) -> ChatSyncReport:
         """Promote, then join, then demote. The order matters: a demotion can
         only ever follow the joins, so it never removes the one member who
-        could still let the others in."""
+        could still let the others in. With ``kept_out``, only the members
+        with no membership in the chat are joined."""
         report = ChatSyncReport(chat_id=chat_id)
         if apply:
             async with self._chat_locks.queue(chat_id):
                 await self._sync_chat_steps(
-                    space_id, chat_id, roster, only_user, apply, report
+                    space_id, chat_id, roster, only_user, apply, report, kept_out
                 )
         else:
             # A dry run only reads, so it never waits behind a running sync of
@@ -693,6 +762,7 @@ class CourseDefaultChats:
         only_user: Optional[str],
         apply: bool,
         report: ChatSyncReport,
+        kept_out: bool = False,
     ) -> None:
         chat = await self._chat_state(chat_id)
         # A chat with no current state (every local member left) has no
@@ -711,7 +781,12 @@ class CourseDefaultChats:
             )
             return
         chat = await self._promote_admins(chat_id, roster, report, apply, chat)
-        targets = [only_user] if only_user else sorted(roster.members)
+        if only_user:
+            targets = [only_user]
+        elif kept_out:
+            targets = sorted(m for m in roster.members if m not in chat.memberships)
+        else:
+            targets = sorted(roster.members)
         if not chat.can_admit_members():
             self._report_no_admin(chat_id, "no joined member can let members in", apply)
             report.admin_sender_missing = True
@@ -865,14 +940,28 @@ class CourseDefaultChats:
         """Join as the member: a default chat admits space members by its
         join rule. A chat whose rule does not (one created before the
         restricted rule) refuses with 403; then invite first, as the
-        membership endpoint does, and join again."""
+        membership endpoint does, and join again. A 403 from a Protected
+        course control is not that: an invite would be refused for the same
+        reason, so it is raised as it is (synapse-pangea-chat#463).
+
+        Into Announcements, the join and any invite are made as the module's
+        Announcements entry, which the controls let past "Course chats and
+        sessions": only admins post there, so a managed student keeps
+        reading it while the course's chats are off."""
+        if await self._is_announcements(chat_id):
+            with announcements_entry(user_id, chat_id):
+                await self._join_or_invite(chat_id, user_id, invited)
+        else:
+            await self._join_or_invite(chat_id, user_id, invited)
+
+    async def _join_or_invite(self, chat_id: str, user_id: str, invited: bool) -> None:
         try:
             await self._paced(
                 lambda: server_initiated_join(self._api, chat_id, user_id)
             )
             return
         except SynapseError as e:
-            if e.code != 403 or invited:
+            if e.code != 403 or invited or control_of(e) is not None:
                 raise
         inviter = await get_inviter_user(self._api, chat_id)
         if inviter is None:
@@ -904,6 +993,23 @@ class CourseDefaultChats:
     def _record_failure(
         self, report: ChatSyncReport, user_id: str, e: Exception, step: str
     ) -> None:
+        """A step that did not happen. A Protected course control refusing it
+        is the control working, an expected result: recorded with the control
+        and logged, never reported to Sentry. Told apart by the control the
+        refusal carries (protected_refusal), not by its wording."""
+        control = control_of(e)
+        if control is not None:
+            logger.info(
+                "course_default_chats %s of %s in %s refused by %s",
+                step,
+                user_id,
+                report.chat_id,
+                control,
+            )
+            report.refused.append(
+                {"user_id": user_id, "step": step, "control": control}
+            )
+            return
         logger.warning(
             "course_default_chats %s failed for %s in %s: %s",
             step,

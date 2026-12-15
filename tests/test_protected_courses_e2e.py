@@ -938,6 +938,116 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             sorted(space for space, _, _ in rooms),
         )
 
+    def default_chat(
+        self, space: str, token: str, server: str, prefix: str, posts_at: int
+    ) -> str:
+        """A default chat as the client makes it: the alias prefix the
+        default-chat sync reads, the course's members admitted by join rule,
+        posting at ``posts_at`` (50 in Announcements, so only the admins
+        post), and linked both ways."""
+        localpart = space.split(":", 1)[0][1:]
+        room = self.ok(
+            "POST",
+            "/_matrix/client/v3/createRoom",
+            token,
+            body={
+                "preset": "public_chat",
+                "room_alias_name": f"{prefix}_{localpart}_{self.tag}",
+                "power_level_content_override": {
+                    "invite": 50,
+                    "events_default": posts_at,
+                    "users_default": 0,
+                },
+                "initial_state": [
+                    {
+                        "type": "m.room.join_rules",
+                        "state_key": "",
+                        "content": {
+                            "join_rule": "knock_restricted",
+                            "allow": [{"type": "m.room_membership", "room_id": space}],
+                        },
+                    },
+                    {
+                        "type": "m.space.parent",
+                        "state_key": space,
+                        "content": {"via": [server]},
+                    },
+                ],
+            },
+        )["room_id"]
+        self.ok(
+            "PUT",
+            self.state(space, "m.space.child", room),
+            token,
+            body={"via": [server]},
+        )
+        return room
+
+    async def test_course_chats_off_keeps_students_out_but_announcements(
+        self,
+    ) -> None:
+        """synapse-pangea-chat#463: with "Course chats and sessions" off, a
+        managed student who joins is still joined to Announcements, where
+        only admins post. Introductions refuses them: recorded, not retried
+        as an invite, not an error. Turning the switch back on joins them to
+        Introductions."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        student, s_token = await self.new_user("student")
+        server = teacher.split(":", 1)[1]
+        course = self.course(t_token)
+        self.set_controls(course, t_token, protected=True)
+        self.set_controls(course, t_token, in_course={"other_courses": False})
+        announcements = self.default_chat(
+            course, t_token, server, "announcementsChat", 50
+        )
+        introductions = self.default_chat(
+            course, t_token, server, "introductionChat", 0
+        )
+
+        # The student joins the course: managed, and joined to Announcements.
+        self.invite_and_join(course, t_token, student, s_token)
+        self.membership_becomes(announcements, student, t_token, "join")
+        refusal = (
+            f"join of {student} in {introductions} refused by in_course.other_courses"
+        )
+        self.becomes(
+            lambda: any(refusal in line for line in self.server_log()),
+            True,
+            "the Introductions refusal is recorded",
+        )
+        # No member event at all in Introductions: no invite was tried.
+        member = self.call(
+            "GET", self.state(introductions, "m.room.member", student), t_token
+        )
+        self.assertEqual(member.status_code, 404, member.text)
+        # Nothing reported as a failure, so nothing sent to Sentry.
+        self.assertFalse(
+            [
+                line
+                for line in self.server_log()
+                if "course_default_chats" in line
+                and " failed for " in line
+                and student in line
+            ]
+        )
+        # In Announcements, the student reads but does not post; nor can
+        # they join Introductions themselves.
+        self.assertEqual(self.send(announcements, s_token).status_code, 403)
+        self.refused(self.join(introductions, s_token), "in_course.other_courses")
+
+        # Turned back on: joined to Introductions, posting there; still not
+        # posting in Announcements, where only admins post.
+        self.set_controls(course, t_token, in_course={"other_courses": True})
+        self.membership_becomes(introductions, student, t_token, "join")
+        self.assertEqual(self.send(introductions, s_token).status_code, 200)
+        posted = self.send(announcements, s_token)
+        self.assertEqual(posted.status_code, 403, posted.text)
+        self.assertEqual(posted.json().get("errcode"), "M_FORBIDDEN", posted.text)
+        self.assertNotIn(CONTROL, posted.json(), posted.text)
+
     async def test_graduation_lifts_the_block_in_courses_they_stayed_in(
         self,
     ) -> None:

@@ -59,6 +59,10 @@ from synapse.module_api import NOT_SPAM
 from synapse.util.caches.descriptors import CachedFunction, cached
 
 from synapse_pangea_chat.analytics_push_suppression import ANALYTICS_ROOM_TYPE
+from synapse_pangea_chat.announcements_entry import (
+    is_announcements_alias,
+    is_announcements_entry,
+)
 from synapse_pangea_chat.blocked_join_gate import set_membership
 from synapse_pangea_chat.moderation.courses import ChatCourses, is_course
 from synapse_pangea_chat.protected_refusal import (
@@ -184,6 +188,7 @@ def in_room(
     courses: Sequence[Managing],
     room_id: str,
     owners: Collection[str],
+    exempt_inside: bool = False,
 ) -> Optional[str]:
     """Joining, inviting into, or sending in a room the courses ``owners``
     own: inside a managing course when it owns the room, and always allowed
@@ -195,10 +200,16 @@ def in_room(
     to a sibling managing course: only its owners' in-course controls apply.
     A room shared with any course that does not manage them stays another
     course to the rest, or a shared room would lift their outside controls.
-    A course only asking the student is another course until they accept."""
+    A course only asking the student is another course until they accept.
+
+    With ``exempt_inside``, the owners' own in-course controls do not apply;
+    only the default-chat sync's entry into its course's Announcements asks
+    for it (``Controls._exempt_inside``). Every outside control still does."""
     if not owners:
         return None
     others = [course for course in courses if course.room_id != room_id]
+    if exempt_inside:
+        others = [course for course in others if course.room_id not in owners]
     mine = {course.room_id for course in courses}
     if all(owner in mine for owner in owners):
         others = [course for course in others if course.room_id in owners]
@@ -695,16 +706,40 @@ class Controls:
         room_id: str,
         owners: Collection[str],
         parties: Sequence[str],
+        entering: Optional[str] = None,
     ) -> Answer:
         """Each managed party's being in a course room; ``parties`` start
-        with the change's sender."""
+        with the change's sender. ``entering``, the user a membership change
+        puts into the room, is spared the owners' in-course controls when the
+        change is the default-chat sync's entry into Announcements."""
         ordered, asked = by_requester(parties)
+        exempt = entering is not None and await self._exempt_inside(entering, room_id)
         for user_id in ordered:
             if user_id in managed:
-                refusal = in_room(managed[user_id], room_id, owners)
+                refusal = in_room(
+                    managed[user_id],
+                    room_id,
+                    owners,
+                    exempt_inside=exempt and user_id == entering,
+                )
                 if refusal is not None:
                     return refused(refusal, YOU if user_id == asked else THEM)
         return NOT_SPAM
+
+    async def _exempt_inside(self, user_id: str, room_id: str) -> bool:
+        """Whether this change is the default-chat sync putting ``user_id``
+        into an Announcements chat: only admins post there, so a managed
+        student stays in it while their course's chats are off
+        (synapse-pangea-chat#463). The module's own marker names the user and
+        the room, and the room carries the client's Announcements alias, the
+        mark the sync itself reads. A client's own join never carries it."""
+        if not is_announcements_entry(user_id, room_id):
+            return False
+        # cast: mypy reads Synapse's @cached descriptor as the unbound function.
+        aliases: Sequence[str] = await cast(Any, self._main).get_aliases_for_room(
+            room_id
+        )
+        return any(is_announcements_alias(alias) for alias in aliases)
 
     # --- spam-checker callbacks ---
 
@@ -833,7 +868,9 @@ class Controls:
             return NOT_SPAM
         owners = await self._owners(room_id)
         if owners:
-            return await self._present(managed, room_id, owners, [user_id])
+            return await self._present(
+                managed, room_id, owners, [user_id], entering=user_id
+            )
         if other is None:
             return NOT_SPAM
         return answer(await self._both_ways(managed, (user_id, other), (DMS,)))
@@ -851,7 +888,9 @@ class Controls:
             return NOT_SPAM
         owners = await self._owners(room_id)
         if owners:
-            return await self._present(managed, room_id, owners, [inviter, invitee])
+            return await self._present(
+                managed, room_id, owners, [inviter, invitee], entering=invitee
+            )
         # In any room no course owns, an invitation between a managed student
         # and someone outside their courses needs the direct-messages control,
         # both ways (managed-accounts: someone outside "cannot message, invite
