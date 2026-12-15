@@ -47,6 +47,7 @@ from synapse_pangea_chat.discussion_room import (
 )
 from synapse_pangea_chat.email_invite import InviteByEmail
 from synapse_pangea_chat.email_invite.claim_by_email import ClaimByEmail
+from synapse_pangea_chat.email_invite.claim_hint import register_claim_hint
 from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
     PATH as CLAIMED_COURSE_INVITATIONS_PATH,
 )
@@ -584,6 +585,8 @@ class PangeaChat:
             path=CLAIMED_COURSE_INVITATIONS_PATH,
             resource=ClaimedCourseInvitationAPI(api, course_claim_store.invitations),
         )
+        # What the app shows a signed-out educator who opened a claim link.
+        register_claim_hint(api, config, course_claim_store.invitations)
         # Which invitations a course's students joined through (the dashboard
         # and the runner read it): served at `…/student_invitations` through
         # register_student_invitations above, which shares that path.

@@ -43,6 +43,9 @@ class TestCourseLink(unittest.IsolatedAsyncioTestCase):
         self.resource._contact_refusal = AsyncMock(return_value=None)
         self.resource.code = AsyncMock(return_value="new3cde")
 
+    def _url(self, code):
+        return f"https://app.example.test/{code}?cinv={self.ident}"
+
     def _forget_the_link(self):
         """An invitation prepared before links were kept: fingerprints only."""
         self.pool.connection.execute(
@@ -55,7 +58,7 @@ class TestCourseLink(unittest.IsolatedAsyncioTestCase):
             first,
             {
                 "invitation_id": self.ident,
-                "claim_url": "https://app.example.test/abc2def",
+                "claim_url": self._url("abc2def"),
             },
         )
         self.assertEqual(await self.resource.link(), first)
@@ -78,12 +81,12 @@ class TestCourseLink(unittest.IsolatedAsyncioTestCase):
             call.kwargs["claim_url"]
             for call in self.mailer.send_course_reminder.await_args_list
         }
-        self.assertEqual(urls, {"https://app.example.test/abc2def"})
+        self.assertEqual(urls, {self._url("abc2def")})
 
     async def test_an_older_invitation_gets_its_link_at_first_need_and_keeps_it(self):
         self._forget_the_link()
         first = await self.resource.link()
-        self.assertEqual(first["claim_url"], "https://app.example.test/new3cde")
+        self.assertEqual(first["claim_url"], self._url("new3cde"))
         self.resource.code = AsyncMock(return_value="zzz9zzz")
         self.assertEqual(await self.resource.link(), first)
         # The link claims, and so does the one already emailed.

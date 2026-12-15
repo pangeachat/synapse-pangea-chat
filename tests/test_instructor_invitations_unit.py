@@ -286,7 +286,10 @@ class TestPrepare(_Base):
         sent = mailer.send_course_reminder.await_args.kwargs
         self.assertEqual(sent["email_address"], EMAIL)
         # The email carries the link the invitation was prepared with: no fresh one is made.
-        self.assertEqual(sent["claim_url"], "https://app.example.test/n3wcd31")
+        self.assertEqual(
+            sent["claim_url"],
+            "https://app.example.test/n3wcd31?cinv=" + answer["invitation_id"],
+        )
         self.assertEqual(result["delivery_outcome"], "accepted")
         self.assertEqual(result["kind"], "instructor")
         self.assertIsNotNone(await self.invitations.for_code("n3wcd31"))
