@@ -611,3 +611,154 @@ class TestDeleteUserOnlyTeacherProcessor(
             ),
             "the refused scheduled delete was not logged",
         )
+
+
+class TestOnlyTeacherLeaveE2E(_CourseHelpers, _DeleteUserHelpers, BaseSynapseE2ETest):
+    """The only teacher of a course cannot leave it either (#466), with the
+    answer account delete gives."""
+
+    _MODULE_CONFIG = TestDeleteUserE2E._MODULE_CONFIG
+    _PLAN = {"uuid": "plan-466"}
+
+    def _leave(self, room_id: str, token: str) -> requests.Response:
+        return requests.post(
+            f"{self.server_url}/_matrix/client/v3/rooms/"
+            f"{quote(room_id, safe='')}/leave",
+            headers=self._headers(token),
+            json={},
+        )
+
+    def _membership(self, room_id: str, user_id: str, token: str) -> str:
+        response = requests.get(
+            f"{self.server_url}/_matrix/client/v3/rooms/{quote(room_id, safe='')}"
+            f"/state/m.room.member/{quote(user_id, safe='')}",
+            headers=self._headers(token),
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["membership"]
+
+    async def test_only_teacher_is_refused_and_stays_in_the_course(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        teacher_id, token = await self.new_user("leavesole")
+        course = self._create_course(token, self._PLAN)
+
+        self._assert_only_teacher(self._leave(course, token))
+        self.assertEqual(self._membership(course, teacher_id, token), "join")
+
+    async def test_co_teacher_leaves_then_the_last_is_refused(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        first_id, first_token = await self.new_user("leavefirst")
+        second_id, second_token = await self.new_user("leavesecond")
+        course = self._create_course(first_token, self._PLAN)
+        self._join(course, second_token)
+        self._make_teacher(course, second_id, first_token)
+
+        response = self._leave(course, second_token)
+        self.assertEqual(response.status_code, 200, response.text)
+        self._assert_only_teacher(self._leave(course, first_token))
+        self.assertEqual(self._membership(course, first_id, first_token), "join")
+
+    async def test_a_deleted_co_teacher_no_longer_counts(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        first_id, first_token = await self.new_user("leavedel1", password="pw1")
+        second_id, second_token = await self.new_user("leavedel2")
+        course = self._create_course(first_token, self._PLAN)
+        self._join(course, second_token)
+        self._make_teacher(course, second_id, first_token)
+
+        self.assertEqual(self._post_delete(first_token, "schedule").status_code, 200)
+        self.assertEqual(self._post_delete(first_token, "force").status_code, 200)
+
+        self._assert_only_teacher(self._leave(course, second_token))
+
+    def _set_level(self, room_id: str, token: str, user_id: str, level: int):
+        url = (
+            f"{self.server_url}/_matrix/client/v3/rooms/{quote(room_id, safe='')}"
+            "/state/m.room.power_levels/"
+        )
+        content = requests.get(url, headers=self._headers(token)).json()
+        content["users"] = {**content.get("users", {}), user_id: level}
+        return requests.put(url, headers=self._headers(token), json=content)
+
+    async def test_only_teacher_may_not_step_down(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        teacher_id, token = await self.new_user("stepsole")
+        course = self._create_course(token, self._PLAN)
+
+        self._assert_only_teacher(self._set_level(course, token, teacher_id, 50))
+
+    async def test_co_teacher_steps_down_then_the_last_may_not(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        first_id, first_token = await self.new_user("stepfirst")
+        second_id, second_token = await self.new_user("stepsecond")
+        course = self._create_course(first_token, self._PLAN)
+        self._join(course, second_token)
+        self._make_teacher(course, second_id, first_token)
+
+        response = self._set_level(course, second_token, second_id, 0)
+        self.assertEqual(response.status_code, 200, response.text)
+        self._assert_only_teacher(self._set_level(course, first_token, first_id, 0))
+
+    async def test_the_only_teacher_may_hand_over_in_one_change(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        teacher_id, token = await self.new_user("handteacher")
+        student_id, student_token = await self.new_user("handstudent")
+        course = self._create_course(token, self._PLAN)
+        self._join(course, student_token)
+
+        url = (
+            f"{self.server_url}/_matrix/client/v3/rooms/{quote(course, safe='')}"
+            "/state/m.room.power_levels/"
+        )
+        content = requests.get(url, headers=self._headers(token)).json()
+        content["users"] = {**content["users"], student_id: 100, teacher_id: 0}
+        response = requests.put(url, headers=self._headers(token), json=content)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = self._leave(course, token)
+        self.assertEqual(response.status_code, 200, response.text)
+
+    async def test_the_only_teacher_may_lower_another_member(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        _, token = await self.new_user("lowerteacher")
+        student_id, student_token = await self.new_user("lowerstudent")
+        course = self._create_course(token, self._PLAN)
+        self._join(course, student_token)
+
+        for level in (50, 0):
+            response = self._set_level(course, token, student_id, level)
+            self.assertEqual(response.status_code, 200, response.text)
+
+    async def test_a_student_leaves_as_before(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        _, token = await self.new_user("leaveteacher")
+        _, student_token = await self.new_user("leavestudent")
+        course = self._create_course(token, self._PLAN)
+        self._join(course, student_token)
+
+        response = self._leave(course, student_token)
+        self.assertEqual(response.status_code, 200, response.text)
+
+    async def test_the_only_teacher_may_leave_a_space_without_a_course_plan(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        _, token = await self.new_user("leaveplain")
+        space = self._create_course(token, plan=None)
+
+        response = self._leave(space, token)
+        self.assertEqual(response.status_code, 200, response.text)
+
+    async def test_deleting_the_course_still_removes_its_only_teacher(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        teacher_id, token = await self.new_user("leavedelroom")
+        course = self._create_course(token, self._PLAN)
+
+        response = requests.post(
+            f"{self.server_url}/_synapse/client/pangea/v1/delete_room",
+            headers=self._headers(token),
+            json={"room_id": course},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        joined = requests.get(
+            f"{self.server_url}/_matrix/client/v3/joined_rooms",
+            headers=self._headers(token),
+        ).json()["joined_rooms"]
+        self.assertNotIn(course, joined)

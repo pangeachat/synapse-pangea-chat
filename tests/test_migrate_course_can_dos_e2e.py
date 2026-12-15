@@ -419,12 +419,12 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
         for url, token, body in (
             (f"{path}/invite", teacher, {"user_id": student_id}),
             (f"{path}/join", student, {}),
-            (f"{path}/leave", teacher, {}),
         ):
             step = requests.post(
                 url, json=body, headers={"Authorization": f"Bearer {token}"}
             )
             self.assertEqual(step.status_code, 200, step.text)
+        await self.leave_as_last_teacher(space, teacher)
         before = self._state(admin, space)
 
         dry = {"room_id": space, "can_do_map": MAP, "dry_run": True}

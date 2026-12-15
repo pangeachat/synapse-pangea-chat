@@ -23,6 +23,7 @@ Two admin-adjacent Pangea endpoints extend Synapse with controlled account lifec
 - `export_user_data` supports `schedule`, `cancel`, `force`, and `status`.
 - Omitting `user_id` targets the requester.
 - Remote users must be rejected; these flows are only for local accounts.
+- A course's only teacher cannot delete her account, leave the course, or lower her own role below teacher until another teacher is in place (handing over in one step is allowed) or the course is deleted. Kicks, bans and course deletion are not affected.
 
 ## Authorization
 

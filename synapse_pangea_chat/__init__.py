@@ -37,6 +37,7 @@ from synapse_pangea_chat.delayed_push import configure_delayed_push
 from synapse_pangea_chat.delayed_push.delayed_push import AUDITED_SYNAPSE_VERSION
 from synapse_pangea_chat.delete_room import DeleteRoom
 from synapse_pangea_chat.delete_user import DeleteUser
+from synapse_pangea_chat.delete_user.only_teacher_leave import OnlyTeacherLeave
 from synapse_pangea_chat.direct_message import EnsureDirectMessage
 from synapse_pangea_chat.direct_push import DirectPush
 from synapse_pangea_chat.discussion_room import (
@@ -599,6 +600,9 @@ class PangeaChat:
             path="/_synapse/client/pangea/v1/delete_user",
             resource=self.delete_user_resource,
         )
+        # The only teacher of a course may not leave it, as she may not delete
+        # her account (#466).
+        self.only_teacher_leave = OnlyTeacherLeave(api)
 
         # --- Export User Data ---
         self.export_user_data_resource = ExportUserData(api, config)

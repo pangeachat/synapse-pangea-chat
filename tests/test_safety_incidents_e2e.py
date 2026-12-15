@@ -80,14 +80,6 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
         )
         self.assertEqual(resp.status_code, 200, resp.text)
 
-    def _leave(self, room_id: str, token: str) -> None:
-        resp = requests.post(
-            f"{self.server_url}/_matrix/client/v3/rooms/{quote(room_id, safe='')}/leave",
-            json={},
-            headers=self._headers(token),
-        )
-        self.assertEqual(resp.status_code, 200, resp.text)
-
     def _send(self, room_id: str, token: str, body: str) -> requests.Response:
         return requests.put(
             f"{self.server_url}/_matrix/client/v3/rooms/{quote(room_id, safe='')}"
@@ -338,7 +330,7 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
             resp = self._incidents(token, room)
             self.assertEqual(resp.status_code, 403, resp.text)
             self.assertEqual(resp.json(), denied.json())
-        self._leave(course, teacher)
+        await self.leave_as_last_teacher(course, teacher)
         departed = self._incidents(teacher, course)
         self.assertEqual(departed.status_code, 403, departed.text)
         self.assertEqual(requests.get(self._incidents_url()).status_code, 401)

@@ -1,4 +1,5 @@
-"""The only teacher of a course cannot delete her account (#464).
+"""The only teacher of a course cannot delete her account (#464), nor leave
+the course (#466, ``only_teacher_leave``).
 
 A course is a room carrying a course plan (``moderation.courses.is_course``);
 its teachers are its joined, local, non-bot members at power level 100
@@ -11,15 +12,26 @@ another worker the cached answer can trail a delete that just finished.
 
 from __future__ import annotations
 
-from typing import Any, Collection, List, Set
+from typing import Any, Collection, List, Mapping, Optional, Set, Tuple
 
 from synapse.storage.database import make_in_list_sql_clause
 
 from synapse_pangea_chat.moderation.courses import COURSE_PLAN_EVENT_TYPE, is_course
-from synapse_pangea_chat.room_code.instructor_access import course_admins
+from synapse_pangea_chat.room_code.instructor_access import (
+    course_admins,
+    course_admins_in,
+)
 
 ONLY_TEACHER_ERRCODE = "PANGEA_ONLY_TEACHER"
 ONLY_TEACHER_REASON = "only_teacher"
+
+# Every delete holds this lock from the only-teacher check until the account
+# is deactivated, so two co-teachers' deletes run one after the other and the
+# second sees the first deactivated. A teacher's leave or step-down of a course
+# holds it for its check (``only_teacher_leave``). Synapse's own lock, kept in
+# its database, so it holds across workers. Rare: one key for all of them.
+DELETE_LOCK_NAME = "pangea_delete_user"
+DELETE_LOCK_KEY = "only_teacher"
 
 
 class OnlyTeacherRefused(Exception):
@@ -61,10 +73,28 @@ async def courses_only_taught_by(api: Any, user_id: str) -> List[str]:
         )
         if not is_course(plan):
             continue
-        teachers = await course_admins(api, room_id)
-        if user_id not in teachers:
-            continue
-        others = teachers - {user_id}
-        if not others or others <= await deactivated(store, others):
+        if await sole_teacher(api, room_id, user_id):
             sole.append(room_id)
     return sole
+
+
+async def sole_teacher(
+    api: Any,
+    course_id: str,
+    user_id: str,
+    after: Optional[Mapping[Tuple[str, str], Any]] = None,
+) -> bool:
+    """Whether ``user_id`` teaches the course ``course_id`` with no other
+    active teacher. The caller has checked the room is a course. ``after``
+    is the state a change would make, to count the teachers it would leave
+    (a teacher handing over in one power-levels change), rather than those
+    the room has now; ``user_id`` is then judged a teacher by the caller."""
+    if after is not None:
+        others = course_admins_in(api, after) - {user_id}
+    else:
+        teachers = await course_admins(api, course_id)
+        if user_id not in teachers:
+            return False
+        others = teachers - {user_id}
+    store = api._hs.get_datastores().main
+    return not others or others <= await deactivated(store, others)
