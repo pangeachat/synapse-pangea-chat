@@ -59,6 +59,7 @@ def _leave(
 ) -> Any:
     return SimpleNamespace(
         type="m.room.member",
+        event_id=f"$leave-{user}",
         state_key=user,
         sender=sender or user,
         room_id=COURSE,
@@ -97,6 +98,7 @@ class TestOnlyTeacherLeave(IsolatedAsyncioTestCase):
         pool = DbPoolDouble()
         pool.connection.executescript(
             "CREATE TABLE users (name TEXT PRIMARY KEY, deactivated SMALLINT);"
+            "CREATE TABLE events (event_id TEXT PRIMARY KEY);"
             f"INSERT INTO users VALUES ('{ME}', 0), ('{OTHER}', 0),"
             f" ('{STUDENT}', 0);"
         )
@@ -154,6 +156,17 @@ class TestOnlyTeacherLeave(IsolatedAsyncioTestCase):
         only_teacher_leave.OnlyTeacherLeave(other_worker)
         self.api = other_worker
         await self._assert_refused(_leave(OTHER), state)
+
+    async def test_the_hold_ends_once_the_leave_is_stored(self) -> None:
+        # Stored, the room's own state says whether she is a teacher: one who
+        # left and came back counts again at once.
+        self.teachers = frozenset({ME, OTHER})
+        state = _state({"uuid": "p"})
+        self.assertEqual(await self._check(_leave(), state), (True, None))
+        self.pool.connection.execute(
+            "INSERT INTO events VALUES (?)", (_leave().event_id,)
+        )
+        self.assertEqual(await self._check(_leave(OTHER), state), (True, None))
 
     async def test_a_leaving_co_teacher_does_not_count_for_a_delete(self) -> None:
         self.teachers = frozenset({ME, OTHER})

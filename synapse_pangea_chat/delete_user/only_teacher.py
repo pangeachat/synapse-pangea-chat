@@ -35,13 +35,13 @@ DELETE_LOCK_KEY = "only_teacher"
 
 # A teacher's leave allowed under the lock is stored only after the lock is
 # released, and until then the room still reads her as joined. So the leave
-# is held in the table pangea_departing_teacher until a deadline, and every
-# later check, on any worker, counts her as gone. Five minutes, far longer
-# than storing a leave takes even when the database lags, after which the
-# room's own state says she is gone. A leave that fails after its check (rare:
-# no later rule refuses a teacher's leave) holds her co-teacher back for that
-# long, which errs on the safe side; a deadline is needed, as nothing tells a
-# leave still being stored from one that failed.
+# is held in the table pangea_departing_teacher, and every later check, on any
+# worker, counts her as gone until the leave's event is in Synapse's events
+# table, from when the room's own state answers (and one who came back counts
+# again). A leave that fails after its check (rare: no later rule refuses a
+# teacher's leave) is never stored, so a hold also ends at a deadline, five
+# minutes, far longer than storing an event takes; until then her co-teacher
+# is held back, which errs on the safe side.
 DEPARTING_MS = 5 * 60 * 1000
 # The databases whose table this process has made.
 _departing_table_ready: "weakref.WeakSet[Any]" = weakref.WeakSet()
@@ -102,9 +102,11 @@ async def sole_teacher(api: Any, course_id: str, user_id: str) -> bool:
     return not others or others <= await deactivated(store, others)
 
 
-async def mark_departing(store: Any, course_id: str, user_id: str) -> None:
-    """Hold an allowed leave of ``course_id`` until it has surely been stored.
-    Call under the lock."""
+async def mark_departing(
+    store: Any, course_id: str, user_id: str, event_id: str
+) -> None:
+    """Hold the allowed leave ``event_id`` of ``course_id`` until it is
+    stored. Call under the lock."""
     until_ms = _now_ms() + DEPARTING_MS
 
     def _write(txn: Any) -> None:
@@ -114,9 +116,9 @@ async def mark_departing(store: Any, course_id: str, user_id: str) -> None:
             (_now_ms(), course_id, user_id),
         )
         txn.execute(
-            "INSERT INTO pangea_departing_teacher (room_id, user_id, until_ms)"
-            " VALUES (?, ?, ?)",
-            (course_id, user_id, until_ms),
+            "INSERT INTO pangea_departing_teacher"
+            " (room_id, user_id, event_id, until_ms) VALUES (?, ?, ?, ?)",
+            (course_id, user_id, event_id, until_ms),
         )
 
     await _ensure_departing_table(store)
@@ -124,12 +126,13 @@ async def mark_departing(store: Any, course_id: str, user_id: str) -> None:
 
 
 async def departing(store: Any, course_id: str) -> Set[str]:
-    """The teachers of ``course_id`` whose leave is allowed and held."""
+    """The teachers of ``course_id`` whose allowed leave is not stored yet."""
 
     def _read(txn: Any) -> Set[str]:
         txn.execute(
-            "SELECT user_id FROM pangea_departing_teacher"
-            " WHERE room_id = ? AND until_ms > ?",
+            "SELECT d.user_id FROM pangea_departing_teacher d"
+            " WHERE d.room_id = ? AND d.until_ms > ? AND NOT EXISTS"
+            " (SELECT 1 FROM events e WHERE e.event_id = d.event_id)",
             (course_id, _now_ms()),
         )
         return {row[0] for row in txn.fetchall()}
@@ -149,6 +152,7 @@ async def _ensure_departing_table(store: Any) -> None:
             CREATE TABLE IF NOT EXISTS pangea_departing_teacher (
                 room_id TEXT NOT NULL,
                 user_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
                 until_ms BIGINT NOT NULL,
                 PRIMARY KEY (room_id, user_id)
             )

@@ -67,7 +67,7 @@ class OnlyTeacherLeave:
                 raise SynapseError(
                     409, ONLY_TEACHER_REASON, errcode=ONLY_TEACHER_ERRCODE
                 )
-            await mark_departing(self._store, event.room_id, user_id)
+            await mark_departing(self._store, event.room_id, user_id, event.event_id)
         return _ALLOW
 
     def _teacher_leaving(
