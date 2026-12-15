@@ -36,10 +36,13 @@ DELETE_LOCK_KEY = "only_teacher"
 # A teacher's leave allowed under the lock is stored only after the lock is
 # released, and until then the room still reads her as joined. So the leave
 # is held in the table pangea_departing_teacher until a deadline, and every
-# later check, on any worker, counts her as gone. Long enough for the leave to
-# be stored, after which the room's own state says so; a leave that failed
-# after its check only holds her co-teacher back until then.
-DEPARTING_MS = 30_000
+# later check, on any worker, counts her as gone. Five minutes, far longer
+# than storing a leave takes even when the database lags, after which the
+# room's own state says she is gone. A leave that fails after its check (rare:
+# no later rule refuses a teacher's leave) holds her co-teacher back for that
+# long, which errs on the safe side; a deadline is needed, as nothing tells a
+# leave still being stored from one that failed.
+DEPARTING_MS = 5 * 60 * 1000
 # The databases whose table this process has made.
 _departing_table_ready: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
