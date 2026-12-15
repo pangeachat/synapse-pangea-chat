@@ -51,12 +51,9 @@ class TestCoursesOnlyTaughtBy(IsolatedAsyncioTestCase):
         async def admins(_api: object, room_id: str) -> FrozenSet[str]:
             return teachers[room_id]
 
-        async def departing(_store: object, _course_id: str) -> Set[str]:
-            return set()
-
         with patch.object(only_teacher, "course_admins", admins), patch.object(
             only_teacher, "deactivated", store.deactivated
-        ), patch.object(only_teacher, "departing", departing):
+        ):
             return await only_teacher.courses_only_taught_by(api, ME)
 
     async def test_only_teacher_of_a_course(self) -> None:

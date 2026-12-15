@@ -671,6 +671,45 @@ class TestOnlyTeacherLeaveE2E(_CourseHelpers, _DeleteUserHelpers, BaseSynapseE2E
 
         self._assert_only_teacher(self._leave(course, second_token))
 
+    def _set_level(self, room_id: str, token: str, user_id: str, level: int):
+        url = (
+            f"{self.server_url}/_matrix/client/v3/rooms/{quote(room_id, safe='')}"
+            "/state/m.room.power_levels/"
+        )
+        content = requests.get(url, headers=self._headers(token)).json()
+        content["users"] = {**content.get("users", {}), user_id: level}
+        return requests.put(url, headers=self._headers(token), json=content)
+
+    async def test_only_teacher_may_not_step_down(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        teacher_id, token = await self.new_user("stepsole")
+        course = self._create_course(token, self._PLAN)
+
+        self._assert_only_teacher(self._set_level(course, token, teacher_id, 50))
+
+    async def test_co_teacher_steps_down_then_the_last_may_not(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        first_id, first_token = await self.new_user("stepfirst")
+        second_id, second_token = await self.new_user("stepsecond")
+        course = self._create_course(first_token, self._PLAN)
+        self._join(course, second_token)
+        self._make_teacher(course, second_id, first_token)
+
+        response = self._set_level(course, second_token, second_id, 0)
+        self.assertEqual(response.status_code, 200, response.text)
+        self._assert_only_teacher(self._set_level(course, first_token, first_id, 0))
+
+    async def test_the_only_teacher_may_lower_another_member(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        _, token = await self.new_user("lowerteacher")
+        student_id, student_token = await self.new_user("lowerstudent")
+        course = self._create_course(token, self._PLAN)
+        self._join(course, student_token)
+
+        for level in (50, 0):
+            response = self._set_level(course, token, student_id, level)
+            self.assertEqual(response.status_code, 200, response.text)
+
     async def test_a_student_leaves_as_before(self):
         await self.homeserver(module_config=self._MODULE_CONFIG)
         _, token = await self.new_user("leaveteacher")

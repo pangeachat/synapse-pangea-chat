@@ -781,22 +781,58 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
             database=postgres,
         )
 
-    def step_down(self, room_id: str, access_token: str) -> None:
-        """The member behind ``access_token`` lowers her own power level to 0.
-        The only teacher of a course may not leave it (#466); a test that
-        needs a course its teacher has left has her step down first."""
-        headers = {"Authorization": f"Bearer {access_token}"}
-        whoami = requests.get(
-            f"{self.server_url}/_matrix/client/v3/account/whoami", headers=headers
+    async def leave_as_last_teacher(self, room_id: str, teacher_token: str) -> None:
+        """The teacher behind ``teacher_token`` leaves a course and no teacher
+        is left in it. Its only teacher may not leave (#466), so a stand-in
+        co-teacher holds the course while she does, and a server admin then
+        deactivates the stand-in, whom Synapse parts from the room. The
+        teacher's own power stands as she left it."""
+        auth = {"Authorization": f"Bearer {teacher_token}"}
+        path = f"{self.server_url}/_matrix/client/v3/rooms/{quote(room_id, safe='')}"
+        stand_in_id, stand_in_token = await self.new_user("standin")
+        _, admin_token = await self.new_user("standinadmin", admin=True)
+        steps: Tuple[Tuple[str, Dict[str, str], Dict[str, Any]], ...] = (
+            (f"{path}/invite", auth, {"user_id": stand_in_id}),
+            (f"{path}/join", {"Authorization": f"Bearer {stand_in_token}"}, {}),
         )
-        self.assertEqual(whoami.status_code, 200, whoami.text)
-        url = (
-            f"{self.server_url}/_matrix/client/v3/rooms/"
-            f"{quote(room_id, safe='')}/state/m.room.power_levels/"
+        for url, headers, body in steps:
+            response = requests.post(url, json=body, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+        levels_url = f"{path}/state/m.room.power_levels/"
+        levels = requests.get(levels_url, headers=auth).json()
+        levels["users"] = {**levels.get("users", {}), stand_in_id: 100}
+        response = requests.put(levels_url, json=levels, headers=auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = requests.post(f"{path}/leave", json={}, headers=auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = requests.post(
+            f"{self.server_url}/_synapse/admin/v1/deactivate/"
+            f"{quote(stand_in_id, safe='')}",
+            json={"erase": False},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
-        content = requests.get(url, headers=headers).json()
-        content["users"] = {**content.get("users", {}), whoami.json()["user_id"]: 0}
-        response = requests.put(url, headers=headers, json=content)
+        self.assertEqual(response.status_code, 200, response.text)
+        members_url = (
+            f"{self.server_url}/_synapse/admin/v1/rooms/"
+            f"{quote(room_id, safe='')}/members"
+        )
+        for _ in range(100):
+            members = requests.get(
+                members_url, headers={"Authorization": f"Bearer {admin_token}"}
+            ).json()["members"]
+            if stand_in_id not in members:
+                return
+            await asyncio.sleep(0.1)
+        self.fail(f"{stand_in_id} was never parted from {room_id}")
+
+    def pangea_delete_room(self, room_id: str, access_token: str) -> None:
+        """Delete a room through Pangea's endpoint, as the app does: every
+        local member leaves it, its only teacher included."""
+        response = requests.post(
+            f"{self.server_url}/_synapse/client/pangea/v1/delete_room",
+            json={"room_id": room_id},
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
         self.assertEqual(response.status_code, 200, response.text)
 
     async def create_private_room(self, access_token: str) -> str:

@@ -424,18 +424,7 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
                 url, json=body, headers={"Authorization": f"Bearer {token}"}
             )
             self.assertEqual(step.status_code, 200, step.text)
-        # The only teacher may not leave (#466): the student holds teacher
-        # power while she does, then steps down, so the teacher's own power
-        # stands as she left it.
-        pl_url = f"{path}/state/m.room.power_levels/"
-        auth = {"Authorization": f"Bearer {teacher}"}
-        levels = requests.get(pl_url, headers=auth).json()
-        levels["users"] = {**levels.get("users", {}), student_id: 100}
-        step = requests.put(pl_url, json=levels, headers=auth)
-        self.assertEqual(step.status_code, 200, step.text)
-        step = requests.post(f"{path}/leave", json={}, headers=auth)
-        self.assertEqual(step.status_code, 200, step.text)
-        self.step_down(space, student)
+        await self.leave_as_last_teacher(space, teacher)
         before = self._state(admin, space)
 
         dry = {"room_id": space, "can_do_map": MAP, "dry_run": True}

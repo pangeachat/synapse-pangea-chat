@@ -1,4 +1,4 @@
-"""The last teacher of a course cannot leave it (#466).
+"""The only teacher of a course cannot leave it nor step down (#466).
 
 The leave rule's whole path runs here without a homeserver: the course and
 teacher read from the event's room state, the deactivated read on SQLite
@@ -59,11 +59,21 @@ def _leave(
 ) -> Any:
     return SimpleNamespace(
         type="m.room.member",
-        event_id=f"$leave-{user}",
         state_key=user,
         sender=sender or user,
         room_id=COURSE,
         content={"membership": "leave", **(content or {})},
+        is_state=lambda: True,
+    )
+
+
+def _power(users: Dict[str, int], sender: str = ME) -> Any:
+    return SimpleNamespace(
+        type="m.room.power_levels",
+        state_key="",
+        sender=sender,
+        room_id=COURSE,
+        content={"users": users},
         is_state=lambda: True,
     )
 
@@ -98,7 +108,6 @@ class TestOnlyTeacherLeave(IsolatedAsyncioTestCase):
         pool = DbPoolDouble()
         pool.connection.executescript(
             "CREATE TABLE users (name TEXT PRIMARY KEY, deactivated SMALLINT);"
-            "CREATE TABLE events (event_id TEXT PRIMARY KEY);"
             f"INSERT INTO users VALUES ('{ME}', 0), ('{OTHER}', 0),"
             f" ('{STUDENT}', 0);"
         )
@@ -139,57 +148,26 @@ class TestOnlyTeacherLeave(IsolatedAsyncioTestCase):
             await self._check(_leave(), _state({"uuid": "p"})), (True, None)
         )
 
-    async def test_co_teachers_leaving_together_one_is_refused(self) -> None:
-        # The first leave is allowed but not stored yet: both still read as
-        # joined teachers when the second is checked.
-        self.teachers = frozenset({ME, OTHER})
-        state = _state({"uuid": "p"})
-        self.assertEqual(await self._check(_leave(), state), (True, None))
-        await self._assert_refused(_leave(OTHER), state)
+    async def test_the_only_teacher_may_not_step_down(self) -> None:
+        await self._assert_refused(_power({ME: 50, OTHER: 100}), _state({"uuid": "p"}))
+        self.assertEqual(self.locks.taken, [(DELETE_LOCK_NAME, DELETE_LOCK_KEY)])
 
-    async def test_the_held_leave_is_seen_by_another_worker(self) -> None:
-        # Two processes share the database, not their memory.
-        self.teachers = frozenset({ME, OTHER})
-        state = _state({"uuid": "p"})
-        self.assertEqual(await self._check(_leave(), state), (True, None))
-        other_worker = _Api(SimpleNamespace(db_pool=self.pool), _Locks())
-        only_teacher_leave.OnlyTeacherLeave(other_worker)
-        self.api = other_worker
-        await self._assert_refused(_leave(OTHER), state)
-
-    async def test_the_hold_ends_once_the_leave_is_stored(self) -> None:
-        # Stored, the room's own state says whether she is a teacher: one who
-        # left and came back counts again at once.
-        self.teachers = frozenset({ME, OTHER})
-        state = _state({"uuid": "p"})
-        self.assertEqual(await self._check(_leave(), state), (True, None))
-        self.pool.connection.execute(
-            "INSERT INTO events VALUES (?)", (_leave().event_id,)
-        )
-        self.assertEqual(await self._check(_leave(OTHER), state), (True, None))
-
-    async def test_a_leaving_co_teacher_does_not_count_for_a_delete(self) -> None:
+    async def test_a_teacher_with_an_active_co_teacher_steps_down(self) -> None:
         self.teachers = frozenset({ME, OTHER})
         self.assertEqual(
-            await self._check(_leave(), _state({"uuid": "p"})), (True, None)
+            await self._check(_power({ME: 0, OTHER: 100}), _state({"uuid": "p"})),
+            (True, None),
         )
 
-        async def admins(_api: object, room_id: str) -> FrozenSet[str]:
-            return self.teachers
+    async def test_lowering_someone_else_is_allowed(self) -> None:
+        self.assertEqual(
+            await self._check(_power({ME: 100, OTHER: 0}), _state({"uuid": "p"})),
+            (True, None),
+        )
+        self.assertEqual(self.locks.taken, [])
 
-        with patch.object(only_teacher, "course_admins", admins):
-            self.assertTrue(await only_teacher.sole_teacher(self.api, COURSE, OTHER))
-
-    async def test_an_allowed_leave_is_held_only_for_a_while(self) -> None:
-        # Long enough for the leave to be stored, after which the room's own
-        # state says she is gone; a leave that failed frees its co-teacher.
-        self.teachers = frozenset({ME, OTHER})
-        state = _state({"uuid": "p"})
-        with patch.object(only_teacher.time, "time", return_value=1000.0):
-            self.assertEqual(await self._check(_leave(), state), (True, None))
-        later = 1000.0 + only_teacher.DEPARTING_MS / 1000 + 1
-        with patch.object(only_teacher.time, "time", return_value=later):
-            self.assertEqual(await self._check(_leave(OTHER), state), (True, None))
+    async def test_a_step_down_outside_a_course_is_allowed(self) -> None:
+        self.assertEqual(await self._check(_power({ME: 0}), _state()), (True, None))
 
     async def test_a_deactivated_co_teacher_does_not_count(self) -> None:
         self.teachers = frozenset({ME, OTHER})
