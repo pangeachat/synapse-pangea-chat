@@ -252,6 +252,26 @@ class CourseInvitationStore:
         ident = await self.db.runInteraction("pangea_invitation_code", select)
         return await self.get(ident) if ident else None
 
+    async def prepared_for_link(self, invitation_id, code):
+        """``(specification, requested_email, delivery_email)`` of the prepared
+        invitation whose claim link carries this id and code, else None. One
+        query matches both, so a wrong id and a wrong code look the same."""
+        await self.ensure()
+
+        def select(txn):
+            txn.execute(
+                "SELECT i.specification, i.requested_email, i.delivery_email"
+                " FROM pangea_course_invitation i"
+                " JOIN pangea_course_invitation_code c"
+                " ON c.invitation_id = i.invitation_id"
+                " WHERE i.invitation_id = ? AND c.digest = ? AND i.status = 'prepared'",
+                (invitation_id, admin_code_digest(code)),
+            )
+            row = txn.fetchone()
+            return (json.loads(row[0]), row[1], row[2]) if row else None
+
+        return await self.db.runInteraction("pangea_invitation_for_link", select)
+
     async def claim_code(self, invitation_id):
         """``(status, code)`` of the invitation's claim link, or None when there
         is no such invitation. The code is None for an invitation prepared

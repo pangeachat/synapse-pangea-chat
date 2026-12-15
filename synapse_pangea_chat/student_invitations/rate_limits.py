@@ -1,9 +1,9 @@
-"""Per-route request limits for the student invitation, Canvas and
+"""Per-route request limits for the student invitation, claim link, Canvas and
 discussion room routes.
 
 Each route reads ``<route>_requests_per_burst`` and
 ``<route>_burst_duration_seconds`` from the module config. Authenticated
-routes count per caller; the two public routes count per client IP.
+routes count per caller; the public routes count per client IP.
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     "student_invitations_mine_joined": (120, 60),
     # Per client IP, and a class signing up together shares its school's IP.
     "student_invitations_hint": (120, 60),
+    # The same read for a course's claim link, also per client IP.
+    "course_invitations_hint": (120, 60),
     # Protected courses (#799).
     "course_management": (30, 60),
     "course_management_members": (60, 60),

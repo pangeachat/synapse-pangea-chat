@@ -12,7 +12,10 @@ import pathlib
 import unittest
 
 import synapse_pangea_chat
-from synapse_pangea_chat.email_invite.build_join_url import build_join_url
+from synapse_pangea_chat.email_invite.build_join_url import (
+    build_claim_url,
+    build_join_url,
+)
 
 
 class TestBuildJoinUrl(unittest.TestCase):
@@ -45,6 +48,14 @@ class TestBuildJoinUrl(unittest.TestCase):
         self.assertEqual(
             build_join_url("https://app.pangea.chat/", "code42x"),
             "https://app.pangea.chat/code42x",
+        )
+
+    def test_a_claim_link_names_its_invitation_apart_from_a_students(self) -> None:
+        """``inv`` is a student invitation's parameter: an app version that knows
+        only that one would open the course's invitation as a student's."""
+        self.assertEqual(
+            build_claim_url("https://app.pangea.chat/", "code42x", "a b"),
+            "https://app.pangea.chat/code42x?cinv=a%20b",
         )
 
 

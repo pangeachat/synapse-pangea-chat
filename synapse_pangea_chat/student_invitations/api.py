@@ -821,14 +821,16 @@ class StudentInvitationRoute(Resource):
         if self._kind == "public":
             if self._limiter.is_rate_limited(request.getClientAddress().host):
                 return 429, RATE_LIMITED
-            return await self._handler(_read_query(request))
+            return await self._handler(self._args(request))
         caller = await self._caller(request)
         if not isinstance(caller, str):
             return caller
         if self._kind == "student" and self._method == "GET":
             return await self._handler(caller)
-        args = read_json(request) if self._method == "POST" else _read_query(request)
-        return await self._handler(caller, args)
+        return await self._handler(caller, self._args(request))
+
+    def _args(self, request: SynapseRequest) -> Any:
+        return read_json(request) if self._method == "POST" else _read_query(request)
 
     async def _caller(self, request: SynapseRequest) -> Union[str, Result]:
         """The signed-in caller, or the 401 or 429 to answer."""

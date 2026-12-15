@@ -12,7 +12,7 @@ from synapse.util.threepids import canonicalise_email
 from twisted.mail.smtp import SMTPDeliveryError
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.email_invite.build_join_url import build_join_url
+from synapse_pangea_chat.email_invite.build_join_url import build_claim_url
 from synapse_pangea_chat.email_invite.course_claim_emails import (
     unsubscribe_url_problem,
     validate_rendered,
@@ -186,7 +186,7 @@ class CourseInvitationAPI(Resource):
         logger.info("Invitation %s claim link read by %s", ident, operator)
         return {
             "invitation_id": ident,
-            "claim_url": build_join_url(self.config.app_base_url, code),
+            "claim_url": build_claim_url(self.config.app_base_url, code, ident),
         }
 
     async def link_code(self, ident):
@@ -450,7 +450,7 @@ class CourseInvitationAPI(Resource):
             await self.invitations.finish_delivery(attempt, refusal, clock.time_msec())
             return
         try:
-            url = build_join_url(self.config.app_base_url, code)
+            url = build_claim_url(self.config.app_base_url, code, ident)
             if spec is not None:
                 await self.mailer.send_course_ready(
                     email_address=email,

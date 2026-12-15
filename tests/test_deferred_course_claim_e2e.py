@@ -53,6 +53,14 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
     def post(self, path, token, body):
         return self.request("POST", PREFIX + path, token, body)
 
+    def hint(self, ident, code):
+        """What the claim link shows, read as the app does it: signed out."""
+        return requests.post(
+            self.server_url + PREFIX + "v1/course_invitations/hint",
+            json={"invitation_id": ident, "access_code": code},
+            timeout=30,
+        )
+
     def state(self, token, room, kind):
         r = self.request(
             "GET",
@@ -120,8 +128,10 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
         link = self.request("GET", status_path + "/link", op)
         self.assertEqual(link.status_code, 200, link.text)
         self.assertEqual(
-            link.json(), {"invitation_id": ident, "claim_url": APP + "/" + code}
+            link.json(),
+            {"invitation_id": ident, "claim_url": f"{APP}/{code}?cinv={ident}"},
         )
+        self.assertIn(link.json()["claim_url"], body_text(ready))
         self.assertEqual(link.headers["Cache-Control"], "no-store")
         self.assertEqual(
             self.request("GET", status_path + "/link", op).json(), link.json()
@@ -133,6 +143,16 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
             self.request("GET", status_path + "/other", op).status_code, 404
         )
         self.assertEqual(len(self.sink.messages_to(email)), 1)
+        # Signed out, both halves of the link read the course's name and the
+        # requested address; a wrong half reads nothing.
+        hint = self.hint(ident, code)
+        self.assertEqual(hint.status_code, 200, hint.text)
+        self.assertEqual(
+            hint.json(), {"course_name": "Prepared course", "invited_email": email}
+        )
+        self.assertEqual(self.hint(ident, "wr0ngcd").status_code, 404)
+        # Postgres refuses a NUL byte, so it must not get that far.
+        self.assertEqual(self.hint("\x00", code).status_code, 404)
         self.assertNotIn(code, "\n".join(self.server_log()))
         reminder = self.post(
             "v2/send_course_claim_reminder",
@@ -216,10 +236,13 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
             stolen = self.post("v1/knock_with_code", student, {"access_code": link})
             self.assertEqual(stolen.status_code, 404, stolen.text)
         self.assertEqual(len(self.sink.messages_to(email)), 3)
-        # A claimed course has no link to give.
+        # A claimed course has no link to give, and its old link shows nothing.
         self.assertEqual(
             self.request("GET", status_path + "/link", op).status_code, 409
         )
+        claimed_hint = self.hint(ident, code)
+        self.assertEqual(claimed_hint.status_code, 404, claimed_hint.text)
+        self.assertNotIn(email, claimed_hint.text)
         self.assertEqual(
             self.post(
                 "v1/preview_with_code", teacher, {"access_code": code}
