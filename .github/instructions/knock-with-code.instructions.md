@@ -27,7 +27,7 @@ Each account can try a limited number of codes per minute.
 Preparing a requested course and its emails are governed by [create-course-space](create-course-space.instructions.md). The course has no room until the educator claims it, and its claim codes live only in a private record, because every member can read join rules.
 
 1. The educator opens the claim link from the first email, any reminder, or the team directly. Opening or previewing a link reserves, creates and spends nothing.
-2. The first signed-in account to use a valid link wins, whatever its email address, and no other account can then create the course or gain rights. An account holding the requesting address as a verified email claims at sign-in without the link ([create-course-space](create-course-space.instructions.md#the-experience)); only the link resumes a partial claim.
+2. The first signed-in account to use a valid link wins, whatever its email address, and no other account can then create the course or gain rights. An account holding the requesting address as a verified email claims at sign-in without the link ([create-course-space](create-course-space.instructions.md#what-the-educator-sees)); only the link resumes a partial claim.
 3. The winner creates the course as its first admin, with the prepared settings and a class code. The bot joins separately and cannot hold up the claim.
 4. The claim completes once the educator's membership, admin rights and course settings are verified, and the app receives the course as already joined.
 
