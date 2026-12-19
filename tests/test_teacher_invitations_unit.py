@@ -245,6 +245,14 @@ class TestListAndWithdraw(_TeacherBase):
             [r["invitation_id"] for r in answer["invitations"]],
             [mine["invitation_id"]],
         )
+        # The operator list the engagement runner reads tells the two apart,
+        # so the runner skips the dashboard's (it emails nothing for them).
+        sources = {
+            r["invitation_id"]: r["source"]
+            for r in await self.invitations.list_instructor("prepared")
+        }
+        self.assertEqual(sources[mine["invitation_id"]], "dashboard")
+        self.assertEqual(set(sources.values()), {"dashboard", "operator"})
 
     async def test_withdraw_then_invite_again(self):
         _, first = await self._invite()
