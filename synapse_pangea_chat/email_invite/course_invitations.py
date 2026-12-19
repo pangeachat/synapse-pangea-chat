@@ -63,6 +63,9 @@ SCHEMA = (
 ADDED_COLUMNS = (
     ("pangea_course_invitation", "claim_code", "TEXT"),
     ("pangea_course_invitation", "delivery_email", "TEXT"),
+    # When a course admin's teacher invitation is to be emailed, or NULL once it is
+    # sent or when it was sent at once (teacher_invitations.py).
+    ("pangea_course_invitation", "send_at_ms", "BIGINT"),
     ("pangea_course_invitation_claimed_email", "destination", "TEXT"),
     ("pangea_course_invitation_claimed_email", "secondary_destination", "TEXT"),
     ("pangea_course_invitation_claimed_email", "unsubscribe_url", "TEXT"),
@@ -108,6 +111,17 @@ def invitation_kind(invitation) -> str:
     course, else ``course`` (the first claim, which creates the room)."""
     spec = invitation.get("specification") or {}
     return "instructor" if spec.get("kind") == "instructor" else "course"
+
+
+#: The ``source`` of an invitation a course admin made on the dashboard.
+DASHBOARD_SOURCE = "dashboard"
+
+
+def invitation_source(invitation) -> str:
+    """``dashboard`` for a course admin's teacher invitation, which this module
+    emails itself, else ``operator``."""
+    spec = invitation.get("specification") or {}
+    return DASHBOARD_SOURCE if spec.get("source") == DASHBOARD_SOURCE else "operator"
 
 
 def replacement_refusal(invitation) -> SynapseError | None:
@@ -174,11 +188,15 @@ class CourseInvitationStore:
         result["specification"] = json.loads(result["specification"])
         return result
 
-    async def prepare(self, operator, key, spec, email, code, now, room_id=None):
+    async def prepare(
+        self, operator, key, spec, email, code, now, room_id=None, send_at_ms=None
+    ):
         """Insert a prepared invitation, or find the one this operator's key
         already names. With ``room_id`` the invitation targets that existing
         course (an instructor invitation) and is identified by room and
-        address; without it, by the course specification and address."""
+        address; without it, by the course specification and address.
+        ``send_at_ms`` sets when a course admin's teacher invitation is
+        emailed; it is written only with a new row."""
         await self.ensure()
         invitation_id = str(uuid4())
         identity = (
@@ -222,8 +240,9 @@ class CourseInvitationStore:
                     (admin_code_digest(code), found),
                 )
                 txn.execute(
-                    "UPDATE pangea_course_invitation SET claim_code = ? WHERE invitation_id = ?",
-                    (code, found),
+                    "UPDATE pangea_course_invitation SET claim_code = ?, send_at_ms = ?"
+                    " WHERE invitation_id = ?",
+                    (code, send_at_ms, found),
                 )
             return found, created
 
@@ -727,6 +746,10 @@ class CourseInvitationStore:
             ]
 
         result["kind"] = invitation_kind(row)
+        # Who emails it: a course admin's teacher invitation from the dashboard is
+        # emailed by this module (teacher_invitations.py), so the engagement
+        # runner leaves it alone; anything else is the operator's to email.
+        result["source"] = invitation_source(row)
         # An instructor invitation joins an existing course; its quest is the room's.
         result["course_plan_id"] = (
             row["specification"].get("course_plan_id")
@@ -748,6 +771,108 @@ class CourseInvitationStore:
             result["deliveries"][-1]["outcome"] if result["deliveries"] else "unsent"
         )
         return result
+
+    async def teacher_invitations(self, room_id):
+        """A course's waiting teacher invitations that its admins made on the
+        dashboard, oldest first: id, address, who invited, when, and the send
+        time while one is set. Only course admins read this."""
+        await self.ensure()
+
+        def select(txn):
+            txn.execute(
+                "SELECT invitation_id, requested_email, operator_id, created_at_ms,"
+                " send_at_ms, specification FROM pangea_course_invitation"
+                " WHERE room_id = ? AND status = 'prepared' AND requested_email IS NOT NULL"
+                " ORDER BY created_at_ms, invitation_id",
+                (room_id,),
+            )
+            return txn.fetchall()
+
+        rows = await self.db.runInteraction("pangea_teacher_invitations", select)
+        return [
+            {
+                "invitation_id": ident,
+                "email": email,
+                "invited_by": operator,
+                "created_at_ms": created,
+                "send_at_ms": send_at,
+            }
+            for ident, email, operator, created, send_at, spec in rows
+            if invitation_source({"specification": json.loads(spec)})
+            == DASHBOARD_SOURCE
+        ]
+
+    async def take_due_teacher_invitation(self, now):
+        """The oldest teacher invitation whose send time has come, taken out of
+        the due set before its email so it is never emailed twice; None when
+        none is due. Revoked or claimed ones are never due."""
+        await self.ensure()
+
+        def take(txn):
+            txn.execute(
+                "SELECT invitation_id, send_at_ms FROM pangea_course_invitation"
+                " WHERE status = 'prepared' AND send_at_ms IS NOT NULL AND send_at_ms <= ?"
+                " ORDER BY send_at_ms, invitation_id LIMIT 1",
+                (now,),
+            )
+            found = txn.fetchone()
+            if found is None:
+                return None
+            txn.execute(
+                "UPDATE pangea_course_invitation SET send_at_ms = NULL"
+                " WHERE invitation_id = ? AND status = 'prepared' AND send_at_ms = ?",
+                found,
+            )
+            # Another process took it first: nothing to send this time round.
+            return found[0] if txn.rowcount == 1 else False
+
+        while True:
+            taken = await self.db.runInteraction("pangea_teacher_invitation_due", take)
+            if taken is not False:
+                return taken
+
+    async def operator_of(self, invitation_id):
+        """Who prepared the invitation (for a teacher invitation, the inviting
+        course admin), or None."""
+        await self.ensure()
+
+        def select(txn):
+            txn.execute(
+                "SELECT operator_id FROM pangea_course_invitation WHERE invitation_id = ?",
+                (invitation_id,),
+            )
+            found = txn.fetchone()
+            return found[0] if found else None
+
+        return await self.db.runInteraction("pangea_invitation_operator", select)
+
+    async def revoke_teacher_invitation(self, invitation_id, room_id):
+        """Withdraw a waiting dashboard teacher invitation of this course. False
+        when there is none: another course's, already claimed or withdrawn, or
+        one the team made."""
+        await self.ensure()
+
+        def update(txn):
+            txn.execute(
+                "SELECT specification FROM pangea_course_invitation"
+                " WHERE invitation_id = ? AND room_id = ? AND status = 'prepared'",
+                (invitation_id, room_id),
+            )
+            found = txn.fetchone()
+            if found is None or (
+                invitation_source({"specification": json.loads(found[0])})
+                != DASHBOARD_SOURCE
+            ):
+                return False
+            txn.execute(
+                "UPDATE pangea_course_invitation SET status = 'revoked',"
+                " claim_code = NULL, send_at_ms = NULL"
+                " WHERE invitation_id = ? AND status = 'prepared'",
+                (invitation_id,),
+            )
+            return txn.rowcount == 1
+
+        return await self.db.runInteraction("pangea_teacher_invitation_revoke", update)
 
     async def revoke(self, invitation_id):
         await self.ensure()
