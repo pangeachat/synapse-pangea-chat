@@ -188,6 +188,7 @@ class TeacherInvitations:
         code = await new_unique_code(self._api._hs.get_datastores().main, self._claims)
         if code is None:
             return 503, {"error": "Unable to allocate a code"}
+        created_at = self._now()
         # A fresh key per invitation: one withdrawn can be followed by another.
         ident, _ = await self._invitations.prepare(
             caller,
@@ -195,7 +196,7 @@ class TeacherInvitations:
             spec,
             email,
             code,
-            self._now(),
+            created_at,
             room_id=room_id,
             send_at_ms=send_at,
         )
@@ -207,7 +208,16 @@ class TeacherInvitations:
             room_id,
             send_at is not None,
         )
-        return 200, await self._view(room_id, ident)
+        # Built from what this call wrote, not read back from the waiting
+        # list: a teacher who claims the moment the email lands has left it.
+        row = {
+            "invitation_id": ident,
+            "email": email,
+            "invited_by": caller,
+            "created_at_ms": created_at,
+            "send_at_ms": send_at,
+        }
+        return 200, await self._row_view(row)
 
     async def list(self, caller: str, query: Any) -> Result:
         room_id, refusal = await self._admin_room(caller, query)
@@ -229,14 +239,6 @@ class TeacherInvitations:
             return 404, NOT_FOUND
         logger.info("teacher invitation %s withdrawn: room=%s", log_id(ident), room_id)
         return 200, {"invitation_id": ident, "status": "revoked"}
-
-    async def _view(self, room_id: str, ident: str) -> Dict[str, Any]:
-        for row in await self._invitations.teacher_invitations(room_id):
-            if row["invitation_id"] == ident:
-                return await self._row_view(row)
-        # Claimed between the send and this read: no longer waiting.
-        status = await self._invitations.status(ident)
-        return {"invitation_id": ident, "state": status["status"]}
 
     async def _row_view(self, row: Dict[str, Any]) -> Dict[str, Any]:
         status = await self._invitations.status(row["invitation_id"])

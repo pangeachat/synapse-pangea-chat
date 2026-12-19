@@ -126,6 +126,22 @@ class TestInvite(_TeacherBase):
         self.assertEqual(status_read["source"], "dashboard")
         self.assertEqual(status_read["delivery_outcome"], "accepted")
 
+    async def test_a_claim_during_the_send_still_answers_the_whole_invitation(self):
+        # The teacher opens the link the moment it lands, before the route
+        # answers: the invitation has left the waiting list by then.
+        async def land_and_leave(**kwargs: Any) -> None:
+            await self.invitations.revoke_teacher_invitation(
+                kwargs["claim_url"].split("cinv=")[1], ROOM
+            )
+
+        self.mailer.send_course_reminder.side_effect = land_and_leave
+        status, view = await self._invite()
+        self.assertEqual(status, 200, view)
+        self.assertEqual(view["email"], EMAIL)
+        self.assertEqual(view["invited_by"], OWNER)
+        self.assertEqual(view["created_at_ms"], NOW)
+        self.assertEqual(view["state"], "sent")
+
     async def test_only_a_course_admin_may_invite_list_or_withdraw(self):
         body = {"room_id": ROOM, "email": EMAIL}
         for call in (
