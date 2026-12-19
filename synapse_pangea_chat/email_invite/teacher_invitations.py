@@ -129,8 +129,11 @@ class TeacherInvitations:
         # One course's invite, withdraw and scheduled send run one at a time:
         # a double submit cannot make two invitations (and two emails) for one
         # address, and a withdrawn invitation is never emailed after the
-        # withdraw returns. The module runs on the main process, so a
-        # process-local lock suffices.
+        # withdraw returns. A process-local lock suffices: workers serve only
+        # the /_matrix endpoints routed to them, so this route is the main
+        # process's, and the scheduled loop runs on the push-rules writer,
+        # which is the main process too (no push_rules stream worker). The
+        # discussion-room lock relies on the same.
         self._locks = Linearizer(
             name="pangea_teacher_invitations", clock=api._hs.get_clock()
         )
