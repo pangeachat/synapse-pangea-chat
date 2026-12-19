@@ -36,6 +36,11 @@ DEFAULT_SPACE_POWER_LEVELS: Dict[str, Any] = {
     "notifications": {"room": 50},
 }
 
+# The creator of a new course is its owner: above the admins' 100, so only an
+# owner can demote or remove an admin, and only an owner can make another
+# owner. Matrix enforces both; existing courses keep their levels.
+COURSE_OWNER_POWER_LEVEL = 150
+
 PANGEA_COURSE_PLAN_STATE_EVENT_TYPE = "pangea.course_plan"
 
 
