@@ -20,6 +20,9 @@ from urllib.parse import parse_qsl, quote, urlparse
 
 import requests
 
+from synapse_pangea_chat.email_invite.course_space_defaults import (
+    COURSE_OWNER_POWER_LEVEL,
+)
 from synapse_pangea_chat.public_courses.get_public_courses import (
     extract_l2,
     extract_plan_id,
@@ -314,7 +317,7 @@ class TestClaimedCourseSpaceE2E(BaseSynapseE2ETest):
                 self.assertEqual(self._room_ids(filtered, {room_id}), expected)
 
     async def test_power_levels_and_course_settings(self) -> None:
-        """The claimant is the course's admin; a regular member can attach a
+        """The claimant is the course's owner, above its admins (admin-dash#584); a regular member can attach a
         room (learners' activity sessions fan out into their courses as
         ``m.space.child``, client activities doc); and the course requires
         instructor analytics access to join, as a course created in the client
@@ -324,7 +327,7 @@ class TestClaimedCourseSpaceE2E(BaseSynapseE2ETest):
         room_id = self._claimed(operator, teacher, "power")
 
         power = self._state(teacher, room_id, "m.room.power_levels")
-        self.assertEqual(power["users"].get(teacher_id), 100)
+        self.assertEqual(power["users"].get(teacher_id), COURSE_OWNER_POWER_LEVEL)
         self.assertEqual(power["events"]["m.space.child"], 0)
         # Only the child write is opened up; other state stays admin-gated.
         self.assertEqual(power["state_default"], 50)

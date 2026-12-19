@@ -18,6 +18,9 @@ from urllib.parse import quote
 
 import requests
 
+from synapse_pangea_chat.email_invite.course_space_defaults import (
+    COURSE_OWNER_POWER_LEVEL,
+)
 from tests.base_e2e import BaseSynapseE2ETest
 from tests.mock_cms_server import MockCmsServer
 from tests.requested_course import claimed_course
@@ -117,7 +120,7 @@ class TestInstructorInvitationE2E(BaseSynapseE2ETest):
             course_plan_id="plan-instructor",
         )
         levels = self._power_levels(owner, room_id)
-        self.assertEqual(levels["users"].get(owner_id), 100)
+        self.assertEqual(levels["users"].get(owner_id), COURSE_OWNER_POWER_LEVEL)
 
         # Prepared without mail; the answer carries neither address
         # nor code.
@@ -162,11 +165,12 @@ class TestInstructorInvitationE2E(BaseSynapseE2ETest):
         assert found is not None
         code = found.group(1)
 
-        # The claim: invited, joined and promoted, the owner untouched.
+        # The claim: invited, joined and promoted to admin, never owner; the
+        # owner untouched (admin-dash#584).
         await self._claim(colleague, code, room_id)
         levels = self._power_levels(colleague, room_id)
         self.assertEqual(levels["users"].get(colleague_id), 100)
-        self.assertEqual(levels["users"].get(owner_id), 100)
+        self.assertEqual(levels["users"].get(owner_id), COURSE_OWNER_POWER_LEVEL)
 
         listed = self._get(INSTRUCTOR_INVITATIONS_PATH + "?status=completed", bot)
         self.assertEqual(listed.status_code, 200, listed.text)
@@ -183,6 +187,29 @@ class TestInstructorInvitationE2E(BaseSynapseE2ETest):
         # The code is spent: a second use does not grant anything new.
         again = self._post(KNOCK_WITH_CODE_PATH, bot, {"access_code": code})
         self.assertNotEqual(again.status_code, 500, again.text)
+
+        # Matrix enforces the roles (admin-dash#584): an admin can make an
+        # admin but not an owner, and an owner can make an owner.
+        server = owner_id.split(":", 1)[1]
+        newcomer = f"@newcomer_{self.tag}:{server}"
+        for token, user, level, status in (
+            (colleague, newcomer, 100, 200),
+            (colleague, newcomer, COURSE_OWNER_POWER_LEVEL, 403),
+            (owner, colleague_id, COURSE_OWNER_POWER_LEVEL, 200),
+        ):
+            with self.subTest(user=user, level=level):
+                content = self._power_levels(token, room_id)
+                content["users"][user] = level
+                put = requests.put(
+                    f"{self.server_url}/_matrix/client/v3/rooms/"
+                    f"{quote(room_id, safe='')}/state/m.room.power_levels",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json=content,
+                )
+                self.assertEqual(put.status_code, status, put.text)
+        levels = self._power_levels(owner, room_id)["users"]
+        self.assertEqual(levels[newcomer], 100)
+        self.assertEqual(levels[colleague_id], COURSE_OWNER_POWER_LEVEL)
 
     def _remind(self, token: str, invitation_id: str) -> requests.Response:
         return self._post(
