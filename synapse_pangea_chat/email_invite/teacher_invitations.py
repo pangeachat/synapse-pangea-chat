@@ -43,6 +43,7 @@ from synapse.http.server import respond_with_json
 from synapse.logging.context import run_in_background
 from synapse.metrics.background_process_metrics import run_as_background_process
 from synapse.types import UserID
+from synapse.util.async_helpers import Linearizer
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.email_invite.course_invitations import DASHBOARD_SOURCE
@@ -125,6 +126,14 @@ class TeacherInvitations:
         self._rooms = rooms
         self._now = now
         self._running = False
+        # One course's invite, withdraw and scheduled send run one at a time:
+        # a double submit cannot make two invitations (and two emails) for one
+        # address, and a withdrawn invitation is never emailed after the
+        # withdraw returns. The module runs on the main process, so a
+        # process-local lock suffices.
+        self._locks = Linearizer(
+            name="pangea_teacher_invitations", clock=api._hs.get_clock()
+        )
 
     async def _admin_room(self, caller: str, args: Any) -> Tuple[Optional[str], Result]:
         if not isinstance(args, dict):
@@ -156,6 +165,12 @@ class TeacherInvitations:
                     "error": "'send_at_ms' must be a future time within 366 days",
                     "errcode": "ORG.PANGEA.INVALID_SEND_AT",
                 }
+        async with self._locks.queue(room_id):
+            return await self._invite_locked(caller, room_id, email, send_at)
+
+    async def _invite_locked(
+        self, caller: str, room_id: str, email: str, send_at: Optional[int]
+    ) -> Result:
         if await self._is_admin_address(room_id, email):
             return 409, {"error": "Already a course admin", "errcode": ALREADY_ADMIN}
         waiting = await self._invitations.teacher_invitations(room_id)
@@ -208,7 +223,9 @@ class TeacherInvitations:
         ident = body.get("invitation_id")
         if not isinstance(ident, str) or not 0 < len(ident) <= 100:
             return _bad("'invitation_id' is required")
-        if not await self._invitations.revoke_teacher_invitation(ident, room_id):
+        async with self._locks.queue(room_id):
+            revoked = await self._invitations.revoke_teacher_invitation(ident, room_id)
+        if not revoked:
             return 404, NOT_FOUND
         logger.info("teacher invitation %s withdrawn: room=%s", log_id(ident), room_id)
         return 200, {"invitation_id": ident, "status": "revoked"}
@@ -305,14 +322,19 @@ class TeacherInvitations:
         it as not sent and can withdraw it and invite again."""
         try:
             row = await self._invitations.get(ident)
-            if row is None or row["status"] != "prepared":
+            if row is None:
                 return
-            await self._send(
-                ident,
-                row["room_id"],
-                await self._invitations.operator_of(ident),
-                row["requested_email"],
-            )
+            async with self._locks.queue(row["room_id"]):
+                # Read again under the lock: a withdraw that returned first wins.
+                row = await self._invitations.get(ident)
+                if row is None or row["status"] != "prepared":
+                    return
+                await self._send(
+                    ident,
+                    row["room_id"],
+                    await self._invitations.operator_of(ident),
+                    row["requested_email"],
+                )
         except Exception as error:
             report_failure("scheduled teacher invitation", error, invitation=ident)
 
