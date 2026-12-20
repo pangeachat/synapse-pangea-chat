@@ -256,9 +256,11 @@ class TestBotFillsOpenSeat(unittest.IsolatedAsyncioTestCase):
                 if membership == "join" and user != BOT
             }
         roles = {
-            key: {**role, "user_id": req.user_id}
-            if role.get("user_id") == LEARNER
-            else role
+            key: (
+                {**role, "user_id": req.user_id}
+                if role.get("user_id") == LEARNER
+                else role
+            )
             for key, role in roles.items()
         }
         members = {**members, **{reader: "join" for reader in readers}}

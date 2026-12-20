@@ -55,8 +55,9 @@ class TestRead(unittest.IsolatedAsyncioTestCase):
             self.deadlines.append(timeout)
             return deferred
 
-        with patch.object(claim_email_copy, "cms_request", request), patch.object(
-            claim_email_copy, "timeout_deferred", side_effect=no_wait
+        with (
+            patch.object(claim_email_copy, "cms_request", request),
+            patch.object(claim_email_copy, "timeout_deferred", side_effect=no_wait),
         ):
             self.request = request
             return await _reader(**config).read()
@@ -97,9 +98,10 @@ class TestRead(unittest.IsolatedAsyncioTestCase):
             ((200, b'{"docs": [{"copies": []}]}'), "no_email_copy"),
             ((200, _doc(None)), "no_email_copy"),
         ):
-            with self.subTest(reason=reason), self.assertRaises(
-                ClaimCopyUnusable
-            ) as caught:
+            with (
+                self.subTest(reason=reason),
+                self.assertRaises(ClaimCopyUnusable) as caught,
+            ):
                 await self._read(answer)
             self.assertEqual(caught.exception.reason, reason)
 
@@ -124,9 +126,10 @@ class TestUsable(unittest.TestCase):
             ({"subject": "s" * 201}, "copy_too_long"),
         )
         for change, reason in cases:
-            with self.subTest(change=change), self.assertRaises(
-                ClaimCopyUnusable
-            ) as caught:
+            with (
+                self.subTest(change=change),
+                self.assertRaises(ClaimCopyUnusable) as caught,
+            ):
                 usable({**EMAIL, **change})
             self.assertEqual(caught.exception.reason, reason)
 

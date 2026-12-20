@@ -83,9 +83,10 @@ class TestCourseMissionsRebuild(unittest.IsolatedAsyncioTestCase):
             [_state(None), _state(None)], BuiltCourseMissions(BUILT, problems)
         )
 
-        with patch.object(
-            module, "joined_local_instructors", return_value=["@t:x"]
-        ), patch.object(module, "report_problems") as report:
+        with (
+            patch.object(module, "joined_local_instructors", return_value=["@t:x"]),
+            patch.object(module, "report_problems") as report,
+        ):
             await rebuild.attempt("!room:x", "quest", 0)
 
         report.assert_called_once_with("quest", problems)
@@ -99,9 +100,10 @@ class TestCourseMissionsRebuild(unittest.IsolatedAsyncioTestCase):
             [_state(claimed), _state(claimed)], BuiltCourseMissions(BUILT, problems)
         )
 
-        with patch.object(
-            module, "joined_local_instructors", return_value=["@t:x"]
-        ), patch.object(module, "report_problems") as report:
+        with (
+            patch.object(module, "joined_local_instructors", return_value=["@t:x"]),
+            patch.object(module, "report_problems") as report,
+        ):
             await rebuild.attempt("!room:x", "quest", 0, claimed)
 
         report.assert_not_called()
@@ -200,9 +202,10 @@ class TestCourseMissionsRebuild(unittest.IsolatedAsyncioTestCase):
             [_state(None), _state(None)], BuiltCourseMissions(BUILT)
         )
 
-        with patch.object(
-            module, "joined_local_instructors", return_value=[]
-        ), patch.object(module, "capture_message") as capture:
+        with (
+            patch.object(module, "joined_local_instructors", return_value=[]),
+            patch.object(module, "capture_message") as capture,
+        ):
             await rebuild.attempt("!room:x", "quest", 0)
 
         api.create_and_send_event_into_room.assert_not_awaited()

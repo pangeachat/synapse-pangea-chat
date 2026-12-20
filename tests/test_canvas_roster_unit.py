@@ -1608,9 +1608,10 @@ class TestNoUserIdsInLogs(_Base):
         captured = _capture()
         self.addCleanup(captured.detach)
         h = self.c.h
-        with patch.object(report, "sentry_sdk") as sentry, patch.object(
-            claim_by_email_module, "sentry_sdk"
-        ) as hook_sentry:
+        with (
+            patch.object(report, "sentry_sdk") as sentry,
+            patch.object(claim_by_email_module, "sentry_sdk") as hook_sentry,
+        ):
             # Invitations: add, send, revoke, decide, approve_all, invite_member.
             a, b, c, d = await h.add(
                 "a@school.example",
@@ -1715,10 +1716,13 @@ class TestNoUserIdsInLogs(_Base):
                 FOURTH, "email", "f@school.example"
             )
             self.assertEqual((await h.row(f["invitation_id"]))["claimant"], FOURTH)
-            with patch.object(
-                h.claims, "claim_matching_for", side_effect=RuntimeError("x")
-            ), patch.object(
-                h.claims, "repair_managed_for", side_effect=RuntimeError("x")
+            with (
+                patch.object(
+                    h.claims, "claim_matching_for", side_effect=RuntimeError("x")
+                ),
+                patch.object(
+                    h.claims, "repair_managed_for", side_effect=RuntimeError("x")
+                ),
             ):
                 await hook.on_user_login(FOURTH, None, None)
             legacy.prepared_for_emails = AsyncMock(side_effect=RuntimeError("x"))

@@ -73,9 +73,9 @@ class TestRemoveEmailPusherEndpoint(RemoveEmailPusherHelpers, BaseSynapseE2ETest
 
     async def test_removes_one_address_and_keeps_everything_else(self) -> None:
         await self.homeserver(module_config=self.CONFIG)
-        (_, admin_token) = await self.new_user("rootadmin", admin=True)
-        (alice_id, alice_token) = await self.new_user("alice")
-        (bob_id, bob_token) = await self.new_user("bob")
+        _, admin_token = await self.new_user("rootadmin", admin=True)
+        alice_id, alice_token = await self.new_user("alice")
+        bob_id, bob_token = await self.new_user("bob")
         dead = f"dead.{self.tag}@school.edu"
         live = f"live.{self.tag}@school.edu"
         bobs = f"bob.{self.tag}@school.edu"
@@ -120,8 +120,8 @@ class TestRemoveEmailPusherEndpoint(RemoveEmailPusherHelpers, BaseSynapseE2ETest
 
     async def test_only_a_server_admin_may_call_it(self) -> None:
         await self.homeserver(module_config=self.CONFIG)
-        (_, admin_token) = await self.new_user("rootadmin", admin=True)
-        (alice_id, alice_token) = await self.new_user("alice")
+        _, admin_token = await self.new_user("rootadmin", admin=True)
+        alice_id, alice_token = await self.new_user("alice")
         address = f"alice.{self.tag}@school.edu"
         self._bind_emails(admin_token, alice_id, address)
         self._set_pusher(alice_token, "email", "m.email", address)
@@ -136,7 +136,7 @@ class TestRemoveEmailPusherEndpoint(RemoveEmailPusherHelpers, BaseSynapseE2ETest
 
     async def test_malformed_requests_are_refused(self) -> None:
         await self.homeserver(module_config=self.CONFIG)
-        (admin_id, admin_token) = await self.new_user("rootadmin", admin=True)
+        admin_id, admin_token = await self.new_user("rootadmin", admin=True)
         address = "person@school.edu"
 
         for body in (
@@ -160,8 +160,8 @@ class TestRemoveEmailPusherRateLimit(RemoveEmailPusherHelpers, BaseSynapseE2ETes
         await self.homeserver(
             module_config={"remove_email_pusher_requests_per_burst": 3}
         )
-        (admin_id, admin_token) = await self.new_user("rootadmin", admin=True)
-        (_, other_token) = await self.new_user("otheradmin", admin=True)
+        admin_id, admin_token = await self.new_user("rootadmin", admin=True)
+        _, other_token = await self.new_user("otheradmin", admin=True)
         body = {"user_id": admin_id, "address": "person@school.edu"}
 
         for _ in range(3):

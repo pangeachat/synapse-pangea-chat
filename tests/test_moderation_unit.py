@@ -2040,9 +2040,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
         # delivers into the coroutine and is an `Exception` - asyncio's is a
         # `BaseException` that no handler in this module catches, so a test
         # built on `Task.cancel()` would be testing a different thing.
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = defer.CancelledError()
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            defer.CancelledError()
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             with self.assertRaises(defer.CancelledError):
                 await mod._check_and_redact(self._job())
@@ -2091,9 +2091,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
             homeserver.store.redacted = True
             raise defer.CancelledError()
 
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = _landed_then_cancelled
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            _landed_then_cancelled
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             with self.assertRaises(defer.CancelledError):
                 await mod._check_and_redact(self._job())
@@ -2137,9 +2137,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
             homeserver.store.redacted = True
             raise RuntimeError("the fan-out after the persist blew up")
 
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = _landed_then_raised
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            _landed_then_raised
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             await mod._check_and_redact(self._job())
         row = db_pool.connection.execute(
@@ -2174,9 +2174,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
                 store.error = RuntimeError("the datastore is going down")
 
         store.on_read = _break_after_the_pre_send_read
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = defer.CancelledError()
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            defer.CancelledError()
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             with self.assertRaises(defer.CancelledError):
                 await mod._check_and_redact(self._job())
@@ -2373,9 +2373,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
                 store.missing = True
 
         store.on_read = _vanish_after_the_pre_send_read
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = defer.CancelledError()
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            defer.CancelledError()
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             with self.assertRaises(defer.CancelledError):
                 await mod._check_and_redact(self._job())
@@ -2422,9 +2422,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
                 await b._check_and_redact(self._job())
             raise defer.CancelledError()
 
-        cast(
-            AsyncMock, api_a.create_and_send_event_into_room
-        ).side_effect = _preserved_underneath_then_cancelled
+        cast(AsyncMock, api_a.create_and_send_event_into_room).side_effect = (
+            _preserved_underneath_then_cancelled
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             with self.assertRaises(defer.CancelledError):
                 await a._check_and_redact(self._job())

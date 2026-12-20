@@ -394,7 +394,7 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
 
     async def test_the_room_the_bot_sets_up(self):
         (teacher_id, teacher_token), course_id, activity_id = await self._setting()
-        ((s1, s1_token), (s2, _)) = await self._students(course_id, 2)
+        (s1, s1_token), (s2, _) = await self._students(course_id, 2)
         answer = self._placed(s1_token, course_id, activity_id)
         self.assertTrue(answer["created"])
         room_id = answer["room_id"]

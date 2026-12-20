@@ -91,8 +91,8 @@ class TestFindUserByEmailEndpoint(FindUserByEmailHelpers, BaseSynapseE2ETest):
     async def test_admin_resolves_account_by_email(self) -> None:
         await self.homeserver(module_config=_module_config())
 
-        (_, admin_token) = await self.new_user("rootadmin", admin=True)
-        (teacher_id, teacher_token) = await self.new_user("teacher")
+        _, admin_token = await self.new_user("rootadmin", admin=True)
+        teacher_id, teacher_token = await self.new_user("teacher")
         tag = self.tag
 
         self._bind_email(
@@ -142,9 +142,9 @@ class TestFindUserByEmailEndpoint(FindUserByEmailHelpers, BaseSynapseE2ETest):
     async def test_address_maps_to_one_account_and_deactivation_clears_it(self) -> None:
         await self.homeserver(module_config=_module_config())
 
-        (_, admin_token) = await self.new_user("rootadmin", admin=True)
-        (first_id, _) = await self.new_user("dupe1")
-        (second_id, _) = await self.new_user("dupe2")
+        _, admin_token = await self.new_user("rootadmin", admin=True)
+        first_id, _ = await self.new_user("dupe1")
+        second_id, _ = await self.new_user("dupe2")
         shared = f"shared.{self.tag}@school.edu"
 
         self._bind_email(
@@ -181,9 +181,9 @@ class TestFindUserByEmailEndpoint(FindUserByEmailHelpers, BaseSynapseE2ETest):
     async def test_access_control_and_validation(self) -> None:
         await self.homeserver(module_config=_module_config())
 
-        (_, admin_token) = await self.new_user("rootadmin", admin=True)
-        (target_id, _) = await self.new_user("target")
-        (_, plain_token) = await self.new_user("plainuser")
+        _, admin_token = await self.new_user("rootadmin", admin=True)
+        target_id, _ = await self.new_user("target")
+        _, plain_token = await self.new_user("plainuser")
         target = f"target.{self.tag}@school.edu"
 
         self._bind_email(
@@ -232,8 +232,8 @@ class TestFindUserByEmailRateLimit(FindUserByEmailHelpers, BaseSynapseE2ETest):
             )
         )
 
-        (_, admin_token) = await self.new_user("rootadmin", admin=True)
-        (_, other_admin_token) = await self.new_user("otheradmin", admin=True)
+        _, admin_token = await self.new_user("rootadmin", admin=True)
+        _, other_admin_token = await self.new_user("otheradmin", admin=True)
 
         for _ in range(3):
             self.assertEqual(

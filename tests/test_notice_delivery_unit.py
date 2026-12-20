@@ -1054,8 +1054,9 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
                 threepids=_confirmed("alice@example.test"), currently_active=active
             )
             handler = self._handler(api)
-            with patch(self.CMS_REQUEST, new=self._answer(refused=True)) as ask, patch(
-                self.RULE, new=AsyncMock()
+            with (
+                patch(self.CMS_REQUEST, new=self._answer(refused=True)) as ask,
+                patch(self.RULE, new=AsyncMock()),
             ):
                 result = await handler.deliver(self._body())
             self.assertEqual(result["channel"], CHANNEL_REFUSED)
@@ -1086,8 +1087,9 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(medium="msisdn", address="+1555", validated_at=NOW_MS),
         ]
         handler = self._handler(_api(threepids=threepids))
-        with patch(self.CMS_REQUEST, new=self._answer()) as ask, patch(
-            self.RULE, new=AsyncMock()
+        with (
+            patch(self.CMS_REQUEST, new=self._answer()) as ask,
+            patch(self.RULE, new=AsyncMock()),
         ):
             result = await handler.deliver(self._body())
         self.assertEqual(result["channel"], CHANNEL_PUSH)
@@ -1114,8 +1116,9 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_account_without_a_confirmed_address_makes_no_call(self):
         handler = self._handler(_api(threepids=()))
-        with patch(self.CMS_REQUEST, new=self._answer(refused=True)) as ask, patch(
-            self.RULE, new=AsyncMock()
+        with (
+            patch(self.CMS_REQUEST, new=self._answer(refused=True)) as ask,
+            patch(self.RULE, new=AsyncMock()),
         ):
             result = await handler.deliver(self._body())
         ask.assert_not_awaited()
@@ -1132,13 +1135,16 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name):
                 api = _api(threepids=_confirmed("alice@example.test"))
                 handler = self._handler(api)
-                with patch(self.CMS_REQUEST, new=request), patch(
-                    self.RULE, new=AsyncMock()
-                ), patch(
-                    "synapse_pangea_chat.notice_delivery.deliver.capture_exception"
-                ) as capture, self.assertLogs(
-                    "synapse.module.synapse_pangea_chat.notice_delivery.deliver",
-                    level="ERROR",
+                with (
+                    patch(self.CMS_REQUEST, new=request),
+                    patch(self.RULE, new=AsyncMock()),
+                    patch(
+                        "synapse_pangea_chat.notice_delivery.deliver.capture_exception"
+                    ) as capture,
+                    self.assertLogs(
+                        "synapse.module.synapse_pangea_chat.notice_delivery.deliver",
+                        level="ERROR",
+                    ),
                 ):
                     result = await handler.deliver(self._body())
                 self.assertEqual(result["channel"], CHANNEL_NONE)
@@ -1150,8 +1156,9 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
     async def test_a_suppressed_address_gets_no_email_but_push_still_goes(self):
         api = _api(threepids=_confirmed("alice@example.test"))
         handler = self._handler(api, sent=0, attempted=0)
-        with patch(self.CMS_REQUEST, new=self._answer(suppressed=True)), patch(
-            self.RULE, new=AsyncMock()
+        with (
+            patch(self.CMS_REQUEST, new=self._answer(suppressed=True)),
+            patch(self.RULE, new=AsyncMock()),
         ):
             result = await handler.deliver(self._body())
         self.assertEqual(result["channel"], CHANNEL_NONE)
@@ -1160,8 +1167,9 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
         api._hs.get_send_email_handler.return_value.send_email.assert_not_awaited()
 
         pushed = self._handler(_api(threepids=_confirmed("alice@example.test")), sent=1)
-        with patch(self.CMS_REQUEST, new=self._answer(suppressed=True)), patch(
-            self.RULE, new=AsyncMock()
+        with (
+            patch(self.CMS_REQUEST, new=self._answer(suppressed=True)),
+            patch(self.RULE, new=AsyncMock()),
         ):
             self.assertEqual(
                 (await pushed.deliver(self._body()))["channel"], CHANNEL_PUSH
@@ -1196,12 +1204,13 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
                 (503, b"{}"),
             ]
         )
-        with patch(self.CMS_REQUEST, new=answers), patch(
-            self.RULE, new=AsyncMock()
-        ), patch(
-            "synapse_pangea_chat.notice_delivery.deliver.capture_exception"
-        ) as capture, self.assertLogs(
-            level="ERROR"
+        with (
+            patch(self.CMS_REQUEST, new=answers),
+            patch(self.RULE, new=AsyncMock()),
+            patch(
+                "synapse_pangea_chat.notice_delivery.deliver.capture_exception"
+            ) as capture,
+            self.assertLogs(level="ERROR"),
         ):
             result = await handler.deliver(self._body())
         self.assertEqual(result["channel"], CHANNEL_NONE)

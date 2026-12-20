@@ -197,8 +197,7 @@ class TestBackfillFromTheOneCodeColumn(unittest.IsolatedAsyncioTestCase):
 
         pool = DbPoolDouble()
         # The claim table as it was before the code table existed.
-        pool.connection.execute(
-            """
+        pool.connection.execute("""
             CREATE TABLE pangea_course_claim (
                 room_id TEXT PRIMARY KEY, requested_email TEXT,
                 admin_code_sha256 TEXT NOT NULL, created_at_ms BIGINT NOT NULL,
@@ -206,8 +205,7 @@ class TestBackfillFromTheOneCodeColumn(unittest.IsolatedAsyncioTestCase):
                 notice_attempts INTEGER NOT NULL DEFAULT 0,
                 notice_leased_until_ms BIGINT, notice_sent_at_ms BIGINT
             )
-            """
-        )
+            """)
         pool.connection.execute(
             "INSERT INTO pangea_course_claim (room_id, requested_email, admin_code_sha256, created_at_ms) VALUES (?, ?, ?, ?)",
             ("!legacy:x", "t@school.example", admin_code_digest("l3gacy1"), 0),

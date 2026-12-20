@@ -16,6 +16,7 @@ changed input conflicts. Status reads report it as ``kind`` ``instructor``.
 ``GET ?status=`` lists by status (default prepared), newest first. Revocation
 uses the invitation status resource like any other invitation.
 """
+
 from __future__ import annotations
 
 import logging

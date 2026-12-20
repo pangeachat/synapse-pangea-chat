@@ -163,8 +163,9 @@ class TestDestinationParsing(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError) as error:
                 parse(body_with(destination))
             self.assertTrue(str(error.exception), name)
-            with self.subTest(name=name, slot="secondary"), self.assertRaises(
-                ValueError
+            with (
+                self.subTest(name=name, slot="secondary"),
+                self.assertRaises(ValueError),
             ):
                 parse(body_with(secondary=destination))
 
@@ -183,8 +184,9 @@ class TestDestinationParsing(unittest.TestCase):
         for field in ("html", "text"):
             body = body_with(COURSE, {"kind": "external", "url": BOOKING})
             body["email"][field] = body["email"][field].replace("{{cta2_url}}", "")
-            with self.subTest(missing=field), self.assertRaisesRegex(
-                ValueError, "cta2_url"
+            with (
+                self.subTest(missing=field),
+                self.assertRaisesRegex(ValueError, "cta2_url"),
             ):
                 parse(body)
         body = body_with(COURSE)
@@ -204,8 +206,9 @@ class TestDestinationParsing(unittest.TestCase):
         for field in ("html", "text"):
             body = body_with_items(3)
             body["email"][field] = body["email"][field].replace("{{item2_url}}", "")
-            with self.subTest(missing=field), self.assertRaisesRegex(
-                ValueError, "item2_url"
+            with (
+                self.subTest(missing=field),
+                self.assertRaisesRegex(ValueError, "item2_url"),
             ):
                 parse(body)
         body = body_with_items(2)
@@ -215,8 +218,9 @@ class TestDestinationParsing(unittest.TestCase):
         for bad in ([], [session(i) for i in range(1, 7)], {"kind": "app"}):
             body = body_with(COURSE)
             body["item_destinations"] = bad
-            with self.subTest(bad=bad), self.assertRaisesRegex(
-                ValueError, "1 to 5 destinations"
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, "1 to 5 destinations"),
             ):
                 parse(body)
         body = body_with_items(1)
@@ -630,8 +634,9 @@ class TestConfig(unittest.TestCase):
         )
         self.assertEqual(custom.notice_external_link_hosts, ["booking.example"])
         for bad in ("calendar.app.google", [""], ["https://a.example/"], [1]):
-            with self.subTest(bad=bad), self.assertRaisesRegex(
-                ValueError, "notice_external_link_hosts"
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, "notice_external_link_hosts"),
             ):
                 PangeaChat.parse_config({**base, "notice_external_link_hosts": bad})
 

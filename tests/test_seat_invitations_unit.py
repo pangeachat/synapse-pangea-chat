@@ -269,7 +269,7 @@ class TestClaimRules(_Base):
 
     async def test_claim_transaction_rechecks_every_rule_itself(self):
         """The database step refuses on its own, whatever the caller checked."""
-        (inv, by_match) = await self.h.add(INVITED, "second@school.example")
+        inv, by_match = await self.h.add(INVITED, "second@school.example")
         ident = inv["invitation_id"]
         # No match, no request: refused, even with the teacher's grant.
         for grant in (False, True):
@@ -340,7 +340,7 @@ class TestClaimRules(_Base):
     async def test_course_admin_claiming_own_course_invitation_is_joined_but_not_managed(
         self,
     ):
-        (own, elsewhere) = await self.h.add(INVITED, "second@school.example")
+        own, elsewhere = await self.h.add(INVITED, "second@school.example")
         (other_course,) = await self.h.add(INVITED, room=OTHER_ROOM)
         self.h.admins.admins.add((ROOM, STUDENT))
         self.h.verify(STUDENT, INVITED_KEY)
@@ -521,7 +521,7 @@ class TestClaimRules(_Base):
         self.assertIsNotNone(await self.h.store.managed_record(STUDENT, OTHER_ROOM))
 
     async def test_every_claim_writes_managed_record_revoke_keeps_it(self):
-        (by_email, by_grant) = await self.h.add(INVITED, "third@school.example")
+        by_email, by_grant = await self.h.add(INVITED, "third@school.example")
         self.h.verify(STUDENT, INVITED_KEY)
         await self.h.open(STUDENT, by_email["invitation_id"])
         await self.h.open(OTHER, by_grant["invitation_id"])
@@ -1919,7 +1919,7 @@ class TestEvents(_Base):
     course admins, never logged."""
 
     async def test_every_invitation_action_writes_its_event_with_its_actor(self):
-        (a, b, c) = await self.h.add(
+        a, b, c = await self.h.add(
             INVITED, "second@school.example", "third@school.example"
         )
         send = {

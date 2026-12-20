@@ -62,16 +62,13 @@ NEEDS_CONSENT = "needs_consent"
 
 
 class Joiner(Protocol):
-    async def force_join(self, room_id: str, user_id: str) -> Dict[str, Any]:
-        ...
+    async def force_join(self, room_id: str, user_id: str) -> Dict[str, Any]: ...
 
 
 class CourseAdmins(Protocol):
-    async def is_course_admin(self, room_id: str, user_id: str) -> bool:
-        ...
+    async def is_course_admin(self, room_id: str, user_id: str) -> bool: ...
 
-    async def is_protected(self, room_id: str) -> bool:
-        ...
+    async def is_protected(self, room_id: str) -> bool: ...
 
 
 class ClaimJoinFailed(Exception):

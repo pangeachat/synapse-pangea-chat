@@ -21,16 +21,13 @@ if TYPE_CHECKING:
 
 
 class CourseRooms(Protocol):
-    async def course_name(self, room_id: str) -> Optional[str]:
-        ...
+    async def course_name(self, room_id: str) -> Optional[str]: ...
 
-    async def course_topic(self, room_id: str) -> Optional[str]:
-        ...
+    async def course_topic(self, room_id: str) -> Optional[str]: ...
 
 
 class DisplayNames(Protocol):
-    async def display_name(self, user_id: str) -> Optional[str]:
-        ...
+    async def display_name(self, user_id: str) -> Optional[str]: ...
 
 
 class InviteMailer:

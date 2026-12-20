@@ -91,9 +91,12 @@ class TestProvisionCanDoList(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         for code in (CMS_UNAVAILABLE, TIMEOUT):
-            with self.subTest(code=code), patch(
-                "synapse_pangea_chat.email_invite.course_missions.capture_message"
-            ) as capture:
+            with (
+                self.subTest(code=code),
+                patch(
+                    "synapse_pangea_chat.email_invite.course_missions.capture_message"
+                ) as capture,
+            ):
                 create_room, reader, room = await self._claim(
                     CourseMissionsError(code, "detail")
                 )
