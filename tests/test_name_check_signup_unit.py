@@ -80,9 +80,10 @@ class TestUsernameRefused(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_check_allows_and_reports(self) -> None:
         checker = _checker(_scores())
-        with patch.object(
-            checker, "reported_verdict", side_effect=RuntimeError("boom")
-        ), patch(f"{SIGNUP}.report_failure") as report:
+        with (
+            patch.object(checker, "reported_verdict", side_effect=RuntimeError("boom")),
+            patch(f"{SIGNUP}.report_failure") as report,
+        ):
             self.assertFalse(await username_refused(checker, "ana_b"))
         self.assertEqual(report.call_args.args[0], "name_check_signup_username_failed")
 
@@ -162,9 +163,10 @@ class TestFirstDisplayName(unittest.IsolatedAsyncioTestCase):
     async def test_failure_never_fails_the_sign_up(self) -> None:
         api = FakeApi("Google Name")
         checks = SignupNameChecks(api, _checker(_scores()))  # type: ignore[arg-type]
-        with patch.object(
-            api, "get_profile_for_user", side_effect=RuntimeError("boom")
-        ), patch(f"{SIGNUP}.report_failure") as report:
+        with (
+            patch.object(api, "get_profile_for_user", side_effect=RuntimeError("boom")),
+            patch(f"{SIGNUP}.report_failure") as report,
+        ):
             await checks.on_user_registration(self.USER)
         self.assertEqual(
             report.call_args.args[0], "name_check_signup_display_name_failed"

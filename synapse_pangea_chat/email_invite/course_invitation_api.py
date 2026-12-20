@@ -1,4 +1,5 @@
 """Versioned operator API. Transport acceptance is not inbox delivery."""
+
 from __future__ import annotations
 
 import logging

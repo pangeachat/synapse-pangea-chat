@@ -270,9 +270,11 @@ class DeliverNotice(Resource):
             try:
                 Destination.parse(
                     body["destination"],
-                    DEFAULT_NOTICE_EXTERNAL_LINK_HOSTS
-                    if external_link_hosts is None
-                    else external_link_hosts,
+                    (
+                        DEFAULT_NOTICE_EXTERNAL_LINK_HOSTS
+                        if external_link_hosts is None
+                        else external_link_hosts
+                    ),
                 )
             except ValueError as error:
                 return str(error)

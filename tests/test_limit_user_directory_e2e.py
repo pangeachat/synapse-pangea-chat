@@ -191,7 +191,7 @@ class TestE2E(LimitUserDirectoryHelpers, BaseSynapseE2ETest):
                 ...
 
         for i in range(6):
-            (username, access_token) = creds[i]
+            username, access_token = creds[i]
             users = await self.search_users(self._term("user"), access_token)
             # Expect that the search results do not include the searcher's own ID.
             self.assertNotIn(username, users)
@@ -205,7 +205,7 @@ class TestE2E(LimitUserDirectoryHelpers, BaseSynapseE2ETest):
                 self.assertEqual(user_is_public, True)
 
         # Register whitelisted user
-        (whitelisted_username, whitelisted_access_token) = await self.new_user(
+        whitelisted_username, whitelisted_access_token = await self.new_user(
             "whitelisted", admin=True
         )
         for username, _access_token in creds:
@@ -218,8 +218,8 @@ class TestE2E(LimitUserDirectoryHelpers, BaseSynapseE2ETest):
             self.assertIn(username, users)
 
         # Shared room overrides private profile filtering.
-        (userA, tokenA) = await self.new_user("userA")
-        (userB, tokenB) = await self.new_user("userB")
+        userA, tokenA = await self.new_user("userA")
+        userB, tokenB = await self.new_user("userB")
         # Ensure both users have private profiles.
         await self.set_public_attribute_of_user(userA, False, tokenA)
         await self.set_public_attribute_of_user(userB, False, tokenB)
@@ -269,7 +269,7 @@ class TestE2E(LimitUserDirectoryHelpers, BaseSynapseE2ETest):
         )
 
         # Register and login a user.
-        (selfUser, tokenSelf) = await self.new_user("selfUser")
+        selfUser, tokenSelf = await self.new_user("selfUser")
         # Optionally, set the public attribute to True.
         await self.set_public_attribute_of_user(selfUser, True, tokenSelf)
 
@@ -293,15 +293,15 @@ class TestE2EMissingPublicAttributeNotFiltered(
         )
 
         # Register two users: one with missing attribute and one explicitly public.
-        (filterUser, tokenF) = await self.new_user("filterUser")
-        (publicUser, tokenP) = await self.new_user("publicUser")
+        filterUser, tokenF = await self.new_user("filterUser")
+        publicUser, tokenP = await self.new_user("publicUser")
 
         # Set public attribute only for publicUser.
         await self.set_public_attribute_of_user(publicUser, True, tokenP)
         # Do not set for filterUser so its public attribute remains missing.
 
         # Register an extra user to perform the search.
-        (searcher, tokenS) = await self.new_user("searcher")
+        searcher, tokenS = await self.new_user("searcher")
         # Set searcher to public so they can search.
         await self.set_public_attribute_of_user(searcher, True, tokenS)
 

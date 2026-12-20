@@ -311,9 +311,11 @@ class _EndpointHarness(unittest.IsolatedAsyncioTestCase):
         endpoint = SetCoursePlan(api, config)  # type: ignore[arg-type]
         endpoint._course_missions.read = AsyncMock(  # type: ignore[method-assign]
             side_effect=[
-                CourseMissionsError(CMS_UNAVAILABLE, "CMS answered 503")
-                if built is None
-                else BuiltCourseMissions(built)
+                (
+                    CourseMissionsError(CMS_UNAVAILABLE, "CMS answered 503")
+                    if built is None
+                    else BuiltCourseMissions(built)
+                )
             ]
         )
         return endpoint, api
@@ -328,13 +330,11 @@ class _EndpointHarness(unittest.IsolatedAsyncioTestCase):
         if instructors is None:
             instructors = ["@teacher:test"]
         body = {**self._BODY, "expected_quest_id": expected, **extra}
-        with patch.object(
-            module, "extract_body_json", AsyncMock(return_value=body)
-        ), patch.object(
-            module, "joined_local_instructors", return_value=instructors
-        ), patch.object(
-            module, "respond_with_json"
-        ) as respond:
+        with (
+            patch.object(module, "extract_body_json", AsyncMock(return_value=body)),
+            patch.object(module, "joined_local_instructors", return_value=instructors),
+            patch.object(module, "respond_with_json") as respond,
+        ):
             await endpoint._async_render_POST(MagicMock())
         return respond.call_args.args[1], respond.call_args.args[2]
 
@@ -349,9 +349,12 @@ class _EndpointHarness(unittest.IsolatedAsyncioTestCase):
         expected: str = "old",
         **extra: Any,
     ) -> Dict[str, Any]:
-        with self.assertLogs(module.logger, level="ERROR"), patch(
-            "synapse_pangea_chat.email_invite.course_missions.capture_message"
-        ) as capture:
+        with (
+            self.assertLogs(module.logger, level="ERROR"),
+            patch(
+                "synapse_pangea_chat.email_invite.course_missions.capture_message"
+            ) as capture,
+        ):
             status, body = await self._post(endpoint, expected=expected, **extra)
 
         api.create_and_send_event_into_room.assert_not_awaited()
@@ -944,15 +947,18 @@ class TestReplaceKeepingProgress(_ReplacingHarness):
     async def test_a_merge_that_would_lose_anything_is_refused(self) -> None:
         endpoint, api = self._replacing()
 
-        with patch.object(
-            module,
-            "merge_can_do_list",
-            return_value=MergedCanDoList(
-                {"version": 1, "revision": 1, "missions": []},
-                [],
-                ["lo-a: Can-Do dropped"],
+        with (
+            patch.object(
+                module,
+                "merge_can_do_list",
+                return_value=MergedCanDoList(
+                    {"version": 1, "revision": 1, "missions": []},
+                    [],
+                    ["lo-a: Can-Do dropped"],
+                ),
             ),
-        ), self.assertLogs(module.logger, level="ERROR"):
+            self.assertLogs(module.logger, level="ERROR"),
+        ):
             status, body = await self._post(
                 endpoint,
                 expected="new",

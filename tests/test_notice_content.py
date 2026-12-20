@@ -78,8 +78,9 @@ class TestContentValidation(unittest.TestCase):
             ):
                 body = request_body()
                 body["email"][field] = body["email"][field].replace(slot, "")
-                with self.subTest(field=field, slot=slot), self.assertRaises(
-                    ValueError
+                with (
+                    self.subTest(field=field, slot=slot),
+                    self.assertRaises(ValueError),
                 ):
                     NoticeRequest.parse(body)
 

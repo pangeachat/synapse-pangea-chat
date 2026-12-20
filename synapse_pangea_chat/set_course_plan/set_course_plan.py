@@ -90,7 +90,6 @@ replacement, ``scripts/write_course_copies.py --undo``.
 A dry run does everything but the writes, including the CMS read.
 """
 
-
 from __future__ import annotations
 
 import logging

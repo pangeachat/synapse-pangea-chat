@@ -54,9 +54,9 @@ class TestOpenSessionNotice(unittest.IsolatedAsyncioTestCase):
             }
         )
         api.account_data_manager.get_global = AsyncMock(
-            return_value={BOT: ["!old-dm:test", "!dm:test"]}
-            if direct is None
-            else direct
+            return_value=(
+                {BOT: ["!old-dm:test", "!dm:test"]} if direct is None else direct
+            )
         )
         store = api._hs.get_datastores.return_value.main
         store.get_local_current_membership_for_user_in_room = AsyncMock(

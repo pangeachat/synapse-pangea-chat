@@ -261,11 +261,11 @@ class TestJoinRefusedByAControl(unittest.IsolatedAsyncioTestCase):
         report = cdc.ChatSyncReport(chat_id=CHAT)
         inviter = MagicMock()
         inviter.to_string.return_value = TEACHER
-        with patch(
-            f"{MODULE}.server_initiated_join", AsyncMock(side_effect=join_error)
-        ), patch(f"{MODULE}.get_inviter_user", AsyncMock(return_value=inviter)), patch(
-            f"{MODULE}._capture_exception"
-        ) as captured:
+        with (
+            patch(f"{MODULE}.server_initiated_join", AsyncMock(side_effect=join_error)),
+            patch(f"{MODULE}.get_inviter_user", AsyncMock(return_value=inviter)),
+            patch(f"{MODULE}._capture_exception") as captured,
+        ):
             await syncer._join_member(CHAT, STUDENT, _admitting_chat(), report, True)
         return syncer, report, captured
 

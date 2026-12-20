@@ -1,4 +1,5 @@
 """Current instructor authority, including creator power in newer rooms."""
+
 import logging
 from typing import FrozenSet
 

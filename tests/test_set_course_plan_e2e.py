@@ -164,8 +164,8 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         await self.homeserver(
             module_config={"cms_base_url": f"http://127.0.0.1:{port}"}
         )
-        (_, admin_token) = await self.new_user("op", admin=True)
-        (_, teacher_token) = await self.new_user("teacher")
+        _, admin_token = await self.new_user("op", admin=True)
+        _, teacher_token = await self.new_user("teacher")
         old_list = {
             "version": 1,
             "revision": 1,
@@ -262,8 +262,8 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         await self.homeserver(
             module_config={"cms_base_url": f"http://127.0.0.1:{port}"}
         )
-        (operator_id, admin_token) = await self.new_user("op", admin=True)
-        (teacher_id, teacher_token) = await self.new_user("teacher")
+        operator_id, admin_token = await self.new_user("op", admin=True)
+        teacher_id, teacher_token = await self.new_user("teacher")
 
         space = self._create_course_space(
             teacher_token, {"uuid": "quest-old", "l2": "es"}
@@ -439,7 +439,7 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         # With only a student left, nobody can send the event: refused,
         # and nobody is promoted to make it writable. (A room every local
         # member has left has no current state, so it reads as 404.)
-        (student_id, student_token) = await self.new_user("student")
+        student_id, student_token = await self.new_user("student")
         orphan = self._create_course_space(
             teacher_token, {"uuid": "quest-old", "l2": "es"}
         )

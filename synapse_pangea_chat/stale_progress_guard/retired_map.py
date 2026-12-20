@@ -78,12 +78,10 @@ class RetiredCanDoMap:
                 # IF NOT EXISTS alone can race PostgreSQL's catalog creation
                 # when several processes start a newly deployed module.
                 txn.execute(f"SELECT pg_advisory_xact_lock({_SCHEMA_LOCK})")
-            txn.execute(
-                f"""CREATE TABLE IF NOT EXISTS {TABLE} (
+            txn.execute(f"""CREATE TABLE IF NOT EXISTS {TABLE} (
                 old_id TEXT PRIMARY KEY,
                 merged_id TEXT NOT NULL
-            )"""
-            )
+            )""")
 
         await self._db.runInteraction("pangea_retired_can_do_schema", create)
         self._ready = True

@@ -180,12 +180,10 @@ class UserActivityCache:
     # -- watermarks ---------------------------------------------------------------------------
 
     @overload
-    async def _watermark(self, name: str, *, default: int) -> int:
-        ...
+    async def _watermark(self, name: str, *, default: int) -> int: ...
 
     @overload
-    async def _watermark(self, name: str, *, default: None) -> Optional[int]:
-        ...
+    async def _watermark(self, name: str, *, default: None) -> Optional[int]: ...
 
     async def _watermark(self, name: str, *, default: Optional[int]) -> Optional[int]:
         rows = await self.db.execute(

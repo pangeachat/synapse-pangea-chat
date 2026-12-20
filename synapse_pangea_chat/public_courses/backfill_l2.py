@@ -204,15 +204,13 @@ class PublicCoursesL2Backfill:
     async def _ensure_lease_table(self) -> None:
         def _create(txn: Any) -> None:
             lock_schema(txn)
-            txn.execute(
-                f"""
+            txn.execute(f"""
                 CREATE TABLE IF NOT EXISTS {LEASE_TABLE} (
                     lease_key TEXT PRIMARY KEY,
                     claimed_by TEXT NOT NULL,
                     heartbeat_ms BIGINT NOT NULL
                 )
-                """
-            )
+                """)
 
         await self._store.db_pool.runInteraction(
             "pangea_public_courses_backfill_l2_create_lease_table",

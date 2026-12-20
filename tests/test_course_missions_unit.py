@@ -964,8 +964,9 @@ class TestRankedReadsAreBounded(unittest.IsolatedAsyncioTestCase):
             limits.append(limit)
             return original(func, args, limit)
 
-        with patch.object(module, "concurrently_execute", recording), patch.object(
-            module, "capture_message"
+        with (
+            patch.object(module, "concurrently_execute", recording),
+            patch.object(module, "capture_message"),
         ):
             built = await reader.read("quest-1")
 

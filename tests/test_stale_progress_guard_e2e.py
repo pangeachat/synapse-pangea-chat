@@ -86,8 +86,8 @@ class TestStaleProgressGuard(BaseSynapseE2ETest):
 
     async def test_a_stale_write_keeps_the_migrated_record(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, learner) = await self.new_user("ana")
+        _, admin = await self.new_user("op", admin=True)
+        _, learner = await self.new_user("ana")
         tag = self.tag
         old1, old2, merged, other = f"x1-{tag}", f"x2-{tag}", f"M-{tag}", f"Z-{tag}"
         self._load(admin, {old1: merged, old2: merged})
@@ -115,8 +115,8 @@ class TestStaleProgressGuard(BaseSynapseE2ETest):
 
     async def test_a_completion_made_on_a_stale_app_is_kept(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, learner) = await self.new_user("ben")
+        _, admin = await self.new_user("op", admin=True)
+        _, learner = await self.new_user("ben")
         tag = self.tag
         old1, merged = f"x1-{tag}", f"M-{tag}"
         self._load(admin, {old1: merged})
@@ -137,8 +137,8 @@ class TestStaleProgressGuard(BaseSynapseE2ETest):
 
     async def test_a_current_write_and_writes_with_no_map_pass_as_sent(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, learner) = await self.new_user("cai")
+        _, admin = await self.new_user("op", admin=True)
+        _, learner = await self.new_user("cai")
         tag = self.tag
         old1, merged = f"x1-{tag}", f"M-{tag}"
         self._load(admin, {old1: merged})
@@ -168,8 +168,8 @@ class TestStaleProgressGuard(BaseSynapseE2ETest):
 
     async def test_a_course_list_naming_a_retired_id_is_accepted(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, teacher) = await self.new_user("dee")
+        _, admin = await self.new_user("op", admin=True)
+        _, teacher = await self.new_user("dee")
         tag = self.tag
         old1, merged = f"x1-{tag}", f"M-{tag}"
         self._load(admin, {old1: merged})
@@ -190,8 +190,8 @@ class TestStaleProgressGuard(BaseSynapseE2ETest):
 
     async def test_the_map_endpoint_is_for_server_admins(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, learner) = await self.new_user("eve")
+        _, admin = await self.new_user("op", admin=True)
+        _, learner = await self.new_user("eve")
         tag = self.tag
 
         resp = requests.put(

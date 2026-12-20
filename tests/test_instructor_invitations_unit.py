@@ -143,8 +143,9 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         request = MagicMock()
         request.args = args or {}
         respond = MagicMock()
-        with patch(f"{MODULE}.respond_with_json", respond), patch(
-            f"{MODULE}.extract_body_json", AsyncMock(return_value=body)
+        with (
+            patch(f"{MODULE}.respond_with_json", respond),
+            patch(f"{MODULE}.extract_body_json", AsyncMock(return_value=body)),
         ):
             await self.resource.handle(request, method)
         respond.assert_called_once()
@@ -166,11 +167,11 @@ class TestPrepare(_Base):
         self.assertEqual(answer["delivery_outcome"], "unsent")
         self.assertNotIn(EMAIL, str(answer))
         self.assertNotIn("n3wcd", str(answer))
-        [
-            digest_row
-        ] = self.api._hs.get_datastores.return_value.main.db_pool.connection.execute(
-            "SELECT invitation_id FROM pangea_course_invitation_code"
-        ).fetchall()
+        [digest_row] = (
+            self.api._hs.get_datastores.return_value.main.db_pool.connection.execute(
+                "SELECT invitation_id FROM pangea_course_invitation_code"
+            ).fetchall()
+        )
         self.assertEqual(digest_row[0], answer["invitation_id"])
         row = await self.invitations.get(answer["invitation_id"])
 

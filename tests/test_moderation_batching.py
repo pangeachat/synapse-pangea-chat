@@ -880,9 +880,11 @@ class BatchOrderingTestCase(unittest.TestCase):
                     200,
                     _body(
                         [
-                            _verdict(index in flagged_at, ["harassment"])
-                            if index in flagged_at
-                            else _verdict(False)
+                            (
+                                _verdict(index in flagged_at, ["harassment"])
+                                if index in flagged_at
+                                else _verdict(False)
+                            )
                             for index in range(32)
                         ]
                     ),
