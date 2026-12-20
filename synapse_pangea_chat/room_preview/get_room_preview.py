@@ -31,7 +31,14 @@ from synapse_pangea_chat.room_preview.course_list import (
 # room preview. Under activities-v2 the event carries only a reference, but
 # legacy rooms still embed the full plan body (title, description, goals, vocab,
 # media) in this state event; only the reference is exposed publicly.
-ACTIVITY_PLAN_PREVIEW_KEYS = ("activity_id", "version_id", "source_course_id")
+# play_level is the session's play choice (easy, medium or hard), written once at
+# session creation, so the open-session list can show it and match on it.
+ACTIVITY_PLAN_PREVIEW_KEYS = (
+    "activity_id",
+    "version_id",
+    "source_course_id",
+    "play_level",
+)
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -125,8 +132,9 @@ def _filter_activity_plan_content(event_data: Dict[str, Any]) -> Dict[str, Any]:
     unauthenticated preview (mirrors _filter_join_rules_content).
 
     Legacy activity rooms embed the full plan body in this state event; only the
-    reference (activity_id, version_id, source_course_id) is ever exposed in the
-    public preview, never the activity body, goals, or media.
+    reference (activity_id, version_id, source_course_id) and the session's
+    play_level are ever exposed in the public preview, never the activity body,
+    goals, or media.
     """
     if not isinstance(event_data, dict):
         return event_data

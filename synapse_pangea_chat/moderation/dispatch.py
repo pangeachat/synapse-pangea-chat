@@ -79,7 +79,11 @@ from synapse_pangea_chat.moderation.compat import (
     register_shutdown_handler,
     reraise_if_cancelled,
 )
-from synapse_pangea_chat.moderation.log_safety import error_site, scrubbing_logger
+from synapse_pangea_chat.moderation.log_safety import (
+    error_site,
+    report_failure,
+    scrubbing_logger,
+)
 
 logger = scrubbing_logger("synapse.modules.synapse_pangea_chat.moderation.dispatch")
 
@@ -278,6 +282,11 @@ class Tier2Dispatcher:
                 job.event_id,
                 error_site(exc),
                 type(exc).__name__,
+            )
+            report_failure(
+                "moderation.tier2.enqueue_failed",
+                "tier2 enqueue failed; the message will not be checked",
+                exc,
             )
             return False
 
@@ -659,6 +668,12 @@ class Tier2Dispatcher:
                 jobs[0].event_id,
                 error_site(exc),
                 type(exc).__name__,
+            )
+            report_failure(
+                "moderation.tier2.batch_failed",
+                "a tier2 batch failed; its messages will not be checked",
+                exc,
+                counts={"messages": len(jobs)},
             )
         finally:
             # In a `finally` on every path - completion, failure,

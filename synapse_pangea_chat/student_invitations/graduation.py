@@ -7,7 +7,8 @@ their power level is set below sending: the history stays readable, not
 changeable. The course's admins leave the student's analytics rooms, the
 share being managed gave them (``managed_analytics.py``); one the student gave
 by allowing an admin's request stays theirs. The app offers the existing share
-flow. Membership and bans are never changed.
+flow. Membership and bans are never changed. Graduating from the last
+managing course ends a course's suspension of the account (``suspension.py``).
 
 A graduate who joins the course again is managed again, and ``regained``
 gives back what graduation took: the read-only level in the course's rooms."""
@@ -91,8 +92,13 @@ def writable(content: Mapping[str, Any], user_id: str) -> Optional[Dict[str, Any
 
 
 class Graduation:
-    def __init__(self, api: Any, admins: Any, store: Any) -> None:
+    def __init__(
+        self, api: Any, admins: Any, store: Any, suspensions: Any = None
+    ) -> None:
         self._api = api
+        # Ends a course's suspension once no course manages the student
+        # (``suspension.py``).
+        self._suspensions = suspensions
         self._store = store
         self._main = api._hs.get_datastores().main
         self._admins = admins
@@ -130,6 +136,11 @@ class Graduation:
                         await self._unshare(room, user_id, room_id, graduated_at_ms)
                 except Exception as error:
                     report_failure("graduation", error, room=room, user=user_id)
+            if self._suspensions is not None:
+                try:
+                    await self._suspensions.after_graduation(room_id, user_id)
+                except Exception as error:
+                    report_failure("graduation", error, room=room_id, user=user_id)
 
     def regained(self, room_id: str, user_id: str) -> None:
         self._api.run_as_background_process(

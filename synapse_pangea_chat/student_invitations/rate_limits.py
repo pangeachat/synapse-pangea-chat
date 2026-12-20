@@ -1,9 +1,9 @@
-"""Per-route request limits for the student invitation, Canvas and
+"""Per-route request limits for the student invitation, claim link, Canvas and
 discussion room routes.
 
 Each route reads ``<route>_requests_per_burst`` and
 ``<route>_burst_duration_seconds`` from the module config. Authenticated
-routes count per caller; the two public routes count per client IP.
+routes count per caller; the public routes count per client IP.
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     "student_invitations_mine_joined": (120, 60),
     # Per client IP, and a class signing up together shares its school's IP.
     "student_invitations_hint": (120, 60),
+    # The same read for a course's claim link, also per client IP.
+    "course_invitations_hint": (120, 60),
     # Protected courses (#799).
     "course_management": (30, 60),
     "course_management_members": (60, 60),
@@ -46,6 +48,12 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     "course_management_graduate": (30, 60),
     "course_management_graduation_seen": (10, 60),
     "course_management_move": (10, 60),
+    "course_management_suspend": (30, 60),
+    # The app reads it with /mine; the choreographer per AI request, cached.
+    "course_management_suspension": (120, 60),
+    # A suspended student's messages to a course admin or support; Synapse's
+    # own message limit applies too.
+    "course_management_suspended_message": (10, 60),
     # Canvas (CONTRACTS C5 L1-L2, C2 T10-T11). The link step may come without
     # a token (a bound ticket), so it counts per client IP.
     "lti_link": (30, 60),

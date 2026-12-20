@@ -14,6 +14,7 @@ Unified [Synapse](https://github.com/element-hq/synapse) module that bundles all
 | [Delete Room](#delete-room)                   | `synapse_pangea_chat/delete_room/`          | `POST /_synapse/client/pangea/v1/delete_room`             | Room deletion for highest-power-level members     |
 | [Delete User](#delete-user)                   | `synapse_pangea_chat/delete_user/`          | `POST /_synapse/client/pangea/v1/delete_user`             | Delete user associations then deactivate account   |
 | [Find User By Email](#find-user-by-email)     | `synapse_pangea_chat/find_user_by_email/`   | `POST /_synapse/client/pangea/v1/find_user_by_email`      | Server-admin lookup of the account holding an email |
+| [Remove Email Pusher](#remove-email-pusher)   | `synapse_pangea_chat/remove_email_pusher/`  | `POST /_synapse/client/pangea/v1/remove_email_pusher`     | Server-admin removal of an account's missed-message email to one address |
 | [Course Member Emails](#course-member-emails) | `synapse_pangea_chat/course_member_emails/` | `POST /_synapse/client/pangea/v1/course_member_emails`    | A course admin reads their joined students' sign-in emails (off by default) |
 | [Direct Message](#direct-message)             | `synapse_pangea_chat/direct_message/`       | `POST /_synapse/client/pangea/v1/ensure_direct_message`   | Create or repair a 1:1 DM for two local users     |
 | [Analytics Forward](#analytics-forward)       | `synapse_pangea_chat/analytics_forward/`    | `GET /_synapse/client/pangea/v1/analytics_forward/head`, `POST /_synapse/client/pangea/v1/analytics_state` | Pushes the dashboard's Matrix inputs from course and analytics rooms to admin-dash-api (runs when configured) |
@@ -71,6 +72,10 @@ modules:
       # --- Find User By Email ---
       find_user_by_email_requests_per_burst: 10 # default: 10
       find_user_by_email_burst_duration_seconds: 60 # default: 60
+
+      # --- Remove Email Pusher ---
+      remove_email_pusher_requests_per_burst: 10 # default: 10
+      remove_email_pusher_burst_duration_seconds: 60 # default: 60
 
       # --- Course Member Emails (disabled by default) ---
       course_member_emails_enabled: false # default: false
@@ -409,6 +414,32 @@ Resolve an email address to the local account that has it bound. Synapse's admin
 ```
 
 Matching is case-insensitive and whole-address only — no domain or substring search. An address with no live account returns an empty `results`, not a 404. Synapse removes threepid bindings when an account is deactivated, so an empty result means "no live account", not "never registered".
+
+---
+
+## Remove Email Pusher
+
+Stop Synapse's missed-message email to one address of an account, for an address that hard-bounces. Synapse's admin API lists an account's pushers but cannot remove one.
+
+**Route:** `POST /_synapse/client/pangea/v1/remove_email_pusher`
+
+**Server admins only**: other callers get `403`. Rate limited per caller (default 10 calls per 60 seconds, `429` beyond).
+
+**Body:**
+
+```json
+{ "user_id": "@jdoe:example.com", "address": "person@school.edu" }
+```
+
+**Response (200):**
+
+```json
+{ "user_id": "@jdoe:example.com", "removed": 1 }
+```
+
+`removed` is `0` when the account has no email pusher for the address, or when there is no such account, so a repeated call is safe. The address is matched whole and case-insensitively. It stays on the account, because password reset is sent to it, and the account's other pushers are untouched.
+
+The app adds the pusher back when the person next signs in, unless they have refused missed-message email, or when they turn that email on in settings, so a caller must expect to remove the same one again.
 
 ---
 

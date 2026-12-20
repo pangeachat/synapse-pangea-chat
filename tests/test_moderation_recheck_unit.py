@@ -18,6 +18,7 @@ from synapse_pangea_chat.moderation.recheck import MAX_AGE_SECONDS
 
 from .moderation_doubles import EventStoreDouble, HomeServerDouble, MetricReader
 from .moderation_doubles import module_api as module_api_double
+from .sentry_doubles import capture_sentry
 
 ROOM = "!room:example.org"
 REFUSED = "pangea_moderation_encryption_refused_total"
@@ -255,6 +256,27 @@ class TestAnUncheckedMessageIsQueued(_Base):
                 await mod._screen_batch((_job("$a"), _job("$b")))
         self.assertEqual(self._rows(), [("$a", ROOM, 0), ("$b", ROOM, 0)])
 
+    async def test_a_decision_that_raises_is_queued_and_reported(self) -> None:
+        mod = self._module()
+        assert mod._checker is not None
+        sent = capture_sentry(self)
+        verdicts = BatchVerdicts(results=[CLEAN, CLEAN], confirmed=[False, False])
+        with patch.object(
+            mod._checker, "check_batch", AsyncMock(return_value=verdicts)
+        ), patch.object(
+            mod,
+            "_decide_screened",
+            AsyncMock(side_effect=[RuntimeError("$secret"), True]),
+        ), self.assertLogs(
+            "synapse.modules.synapse_pangea_chat", "WARNING"
+        ):
+            await mod._screen_batch((_job("$a"), _job("$b")))
+        self.assertEqual(self._rows(), [("$a", ROOM, 0)])
+        self.assertEqual(
+            [e["reason"] for e in sent], ["moderation.tier2.decision_failed"]
+        )
+        self.assertNotIn("$secret", repr(sent))
+
     async def test_a_batch_entry_with_no_verdict_is_queued(self) -> None:
         mod = self._module()
         assert mod._checker is not None
@@ -447,6 +469,7 @@ class TestTheRecheckPass(_Base):
         self.store.events["$old"] = _Event(event_id="$old")
         self.homeserver.clock.now += MAX_AGE_SECONDS + 1
         self.metrics.snapshot(RECHECK, outcome="expired")
+        sent = capture_sentry(self)
         with self._check(mod) as check, self.assertLogs(
             "synapse.modules.synapse_pangea_chat", "WARNING"
         ):
@@ -454,6 +477,24 @@ class TestTheRecheckPass(_Base):
         check.assert_not_awaited()
         self.assertEqual(self._rows(), [])
         self.assertEqual(self.metrics.delta(RECHECK, outcome="expired"), 1)
+        # A message never checked is reported, without its id.
+        self.assertEqual([e["reason"] for e in sent], ["moderation.recheck.expired"])
+        self.assertNotIn("$old", repr(sent))
+
+    async def test_an_unreadable_list_is_reported_and_the_pass_ends(self) -> None:
+        mod = self._module()
+        sent = capture_sentry(self)
+        with patch.object(
+            mod._recheck, "oldest", AsyncMock(side_effect=RuntimeError("$secret"))
+        ), self._check(mod) as check, self.assertLogs(
+            "synapse.modules.synapse_pangea_chat", "WARNING"
+        ):
+            await mod._recheck_pass()
+        check.assert_not_awaited()
+        self.assertEqual(
+            [e["reason"] for e in sent], ["moderation.recheck.read_failed"]
+        )
+        self.assertNotIn("$secret", repr(sent))
 
     async def test_one_bad_row_does_not_block_the_others(self) -> None:
         mod = self._module()

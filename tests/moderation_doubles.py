@@ -162,6 +162,27 @@ class RecordingClock:
         self.now += seconds
         self.drain()
 
+    def stop(self) -> None:
+        """Shut down the way Synapse's `Clock` does at process exit, then run
+        everything still parked on it to its end.
+
+        A background process parked on a timer that never fires is not inert:
+        it is collected later, at whatever moment the garbage collector picks,
+        and collecting it runs Synapse's `BackgroundProcessLoggingContext`
+        exit, which takes a non-reentrant metrics lock. Collected while
+        another background process holds that lock, it deadlocks the whole
+        test run. Run to its end here, it exits at a known point instead: a
+        retry loop fires its last attempt and, the clock refusing the next
+        wait, gives up.
+        """
+        self.shutdown = True
+        for _ in range(100):
+            if not self.pending:
+                return
+            self.now = max(entry[0] for entry in self.pending)
+            self.drain()
+        raise AssertionError(f"timers still pending after stop: {self.pending}")
+
 
 class StoredEvent:
     """What `get_event` gives back, as far as the redaction guard reads it."""

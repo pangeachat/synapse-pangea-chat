@@ -120,6 +120,7 @@ class TestV2RemindCallerRendered(unittest.IsolatedAsyncioTestCase):
             return_value={"invitation_id": "inv-1", "status": "prepared"}
         )
         invitations.delivery_address = AsyncMock(return_value="t@x.org")
+        invitations.claim_code = AsyncMock(return_value=("prepared", "c0de123"))
         invitations.set_delivery_address = AsyncMock(return_value=True)
         resource = CourseInvitationAPI(
             api, PangeaChatConfig(), MagicMock(), invitations, MagicMock(), "reminder"
@@ -270,6 +271,7 @@ class TestV2PrepareWithoutEmail(unittest.IsolatedAsyncioTestCase):
         api._hs.get_clock.return_value.time_msec.return_value = 7
         invitations = MagicMock()
         invitations.prepare = AsyncMock(return_value=("inv-9", True))
+        invitations.claim_code = AsyncMock(return_value=("prepared", "c0de123"))
         invitations.status = AsyncMock(
             return_value={"invitation_id": "inv-9", "status": "prepared"}
         )

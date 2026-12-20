@@ -43,7 +43,7 @@ from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
-from synapse.types import RoomID
+from synapse.types import Requester, RoomID
 from synapse.util.threepids import validate_email
 from twisted.internet.error import ConnectError, DNSLookupError
 from twisted.mail.smtp import SMTPClientError, SMTPConnectError, SMTPDeliveryError
@@ -821,17 +821,26 @@ class StudentInvitationRoute(Resource):
         if self._kind == "public":
             if self._limiter.is_rate_limited(request.getClientAddress().host):
                 return 429, RATE_LIMITED
-            return await self._handler(_read_query(request))
+            return await self._handler(self._args(request))
         caller = await self._caller(request)
         if not isinstance(caller, str):
             return caller
         if self._kind == "student" and self._method == "GET":
             return await self._handler(caller)
-        args = read_json(request) if self._method == "POST" else _read_query(request)
-        return await self._handler(caller, args)
+        return await self._handler(caller, self._args(request))
+
+    def _args(self, request: SynapseRequest) -> Any:
+        return read_json(request) if self._method == "POST" else _read_query(request)
 
     async def _caller(self, request: SynapseRequest) -> Union[str, Result]:
         """The signed-in caller, or the 401 or 429 to answer."""
+        requester = await self._requester(request)
+        if isinstance(requester, tuple):
+            return requester
+        return requester.user.to_string()
+
+    async def _requester(self, request: SynapseRequest) -> Union[Requester, Result]:
+        """The signed-in requester, or the 401 or 429 to answer."""
         try:
             requester = await self._auth.get_user_by_req(request)
         # silent-ok: the caller's own auth failure, answered 401
@@ -842,10 +851,9 @@ class StudentInvitationRoute(Resource):
             AuthError,
         ):
             return 401, UNAUTHORIZED
-        caller = requester.user.to_string()
-        if self._limiter.is_rate_limited(caller):
+        if self._limiter.is_rate_limited(requester.user.to_string()):
             return 429, RATE_LIMITED
-        return caller
+        return requester
 
 
 class InvitationOpenRoute(StudentInvitationRoute):

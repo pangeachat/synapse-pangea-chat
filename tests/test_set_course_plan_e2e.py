@@ -449,13 +449,13 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         steps: List[Tuple[str, str, Dict[str, Any]]] = [
             (f"{orphan_path}/invite", teacher_token, {"user_id": student_id}),
             (f"{orphan_path}/join", student_token, {}),
-            (f"{orphan_path}/leave", teacher_token, {}),
         ]
         for url, token, body in steps:
             step = requests.post(
                 url, json=body, headers={"Authorization": f"Bearer {token}"}
             )
             self.assertEqual(step.status_code, 200, step.text)
+        await self.leave_as_last_teacher(orphan, teacher_token)
         orphan_before = self._admin_state(admin_token, orphan)
         resp = self._call({**switch, "room_id": orphan}, admin_token)
         self.assertEqual(resp.status_code, 409, resp.text)

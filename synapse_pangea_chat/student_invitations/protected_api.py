@@ -3,7 +3,8 @@ student invitation routes are: ``course_management/set`` and ``/members``
 (course admin), ``/answer`` (the member asked), ``/mine`` (the caller's
 managing courses, effective controls, unseen graduations and the courses
 asking them), ``/verified`` (whether the caller is a verified educator),
-``/graduate`` (course admin, one or all), ``/graduation_seen`` (the student)
+``/graduate`` (course admin, one or all), ``/graduation_seen`` (the student),
+``/suspend`` and ``/suspension`` (``suspension.py``)
 and the Pangea team's, a Synapse server admin's: ``/manage_members``
 (manages without asking) and ``/move`` (moves a student's management to
 another Protected course)."""
@@ -34,6 +35,7 @@ from synapse_pangea_chat.student_invitations.protected import (
     COURSE_SETTINGS,
     DEFAULTS,
     KNOCK,
+    PROTECTED_START,
     REQUIRE_ANALYTICS,
     how_joined,
     management,
@@ -86,6 +88,13 @@ def _wanted(current: dict, body: dict) -> Optional[dict]:
         ):
             return None
         wanted[group] = {**current[group], **given}
+    if wanted["protected"] and not current["protected"]:
+        # A course made Protected now starts with images and videos off
+        # outside it and on in it; one Protected before the switches keeps
+        # them (no key: on).
+        for (group, name), on in PROTECTED_START.items():
+            if name not in body.get(group, {}):
+                wanted[group][name] = on
     return wanted
 
 
@@ -101,6 +110,7 @@ class ProtectedCourseHandlers:
         controls: Controls,
         graduation: Graduation,
         share: Callable[[str, str], None] = lambda _room, _user: None,
+        suspensions: Any = None,
     ) -> None:
         self._api = api
         self._main = api._hs.get_datastores().main
@@ -115,6 +125,9 @@ class ProtectedCourseHandlers:
         # Shares a student's analytics with the course's admins once they are
         # managed by an answer, the team, or a move (``managed_analytics.py``).
         self._share = share
+        # Whether each account is suspended (``suspension.py``), for the
+        # roster and the student's own read.
+        self._suspensions = suspensions
         self._locks = Linearizer("pangea_course_management", clock=api._hs.get_clock())
 
     def _room(self, args: Any) -> Optional[str]:
@@ -255,7 +268,14 @@ class ProtectedCourseHandlers:
             return _bad("'room_id' must be a valid Matrix room ID")
         if not await self._admins.is_course_admin(room_id, caller):
             return 403, FORBIDDEN
-        return 200, {"members": await self._store.managed_in_room(room_id)}
+        members = await self._store.managed_in_room(room_id)
+        if self._suspensions is not None:
+            suspended = await self._suspensions.suspended(
+                [m["user_id"] for m in members]
+            )
+            for m in members:
+                m["suspended"] = m["user_id"] in suspended
+        return 200, {"members": members}
 
     async def left_unseen(self, caller: str, query: Any) -> Result:
         """How many students left this course since ``since_ms`` and are still
@@ -296,10 +316,32 @@ class ProtectedCourseHandlers:
             # 2026-11-30): declining removes the member from the course and
             # its rooms, recorded once they are out; a later join by code or
             # link manages them. A course admin is never managed, so their
-            # decline is only recorded.
-            await self._controls.remove_from_course(caller, room_id)
-            await self._store.record_removal(room_id, caller, now_ms())
+            # decline is only recorded. After the reply: a course's rooms
+            # outlast the app's wait (client#10030).
+            self._api.run_as_background_process(
+                "pangea_course_management_remove_declined",
+                self._remove_declined,
+                caller,
+                room_id,
+            )
         return 200, {"status": status}
+
+    async def _remove_declined(self, user_id: str, room_id: str) -> None:
+        """Take a declined member out of the course, then record it. Never
+        raises: a failure is reported, and declining again finishes it
+        (``remove_from_course`` and ``record_removal`` are both safe to
+        repeat)."""
+        try:
+            # Under the course's lock, which the team's ``manage`` takes too,
+            # and read now: a student managed again is not removed.
+            async with self._locks.queue(room_id):
+                record = await self._store.managed_record(user_id, room_id)
+                if record is None or record["status"] != DECLINED:
+                    return
+                await self._controls.remove_from_course(user_id, room_id)
+                await self._store.record_removal(room_id, user_id, now_ms())
+        except Exception as error:
+            report_failure("declined member removal", error, room=room_id)
 
     async def mine(self, caller: str) -> Result:
         status = await self._controls.status(caller)
@@ -308,6 +350,8 @@ class ProtectedCourseHandlers:
         status["asked"] = [
             {"room_id": room_id} for room_id in await self._store.asked_courses(caller)
         ]
+        if self._suspensions is not None:
+            _, status["suspension"] = await self._suspensions.mine(caller)
         return 200, status
 
     async def graduate(self, caller: str, body: Any) -> Result:
@@ -379,16 +423,18 @@ class ProtectedCourseHandlers:
         if not await self._accounts.is_server_admin(caller):
             return TEAM_ONLY
         managed = []
-        for user_id in user_ids:
-            status = await self._store.answer(
-                room_id,
-                user_id,
-                accept=True,
-                actor=caller,
-                now_ms=now_ms(),
-                from_statuses=(ASKED, DECLINED),
-            )
-            if status is not None:
-                managed.append(user_id)
-                self._share(room_id, user_id)
+        # The course's lock: a declined member's removal holds it too.
+        async with self._locks.queue(room_id):
+            for user_id in user_ids:
+                status = await self._store.answer(
+                    room_id,
+                    user_id,
+                    accept=True,
+                    actor=caller,
+                    now_ms=now_ms(),
+                    from_statuses=(ASKED, DECLINED),
+                )
+                if status is not None:
+                    managed.append(user_id)
+                    self._share(room_id, user_id)
         return 200, {"managed": managed}

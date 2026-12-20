@@ -35,7 +35,7 @@ the only thing standing between "we are shedding" and "we are fine".
 from typing import Any, Optional, Tuple
 
 from synapse_pangea_chat.moderation import metrics
-from synapse_pangea_chat.moderation.log_safety import scrubbing_logger
+from synapse_pangea_chat.moderation.log_safety import report_failure, scrubbing_logger
 
 logger = scrubbing_logger("synapse.modules.synapse_pangea_chat.moderation.breaker")
 
@@ -241,6 +241,12 @@ class CircuitBreaker:
                 "unchecked until it closes",
                 self._name,
                 self._cooldown,
+            )
+            report_failure(
+                "moderation.tier2.breaker_open",
+                "moderation breaker opened; messages go unchecked until it closes",
+                tags={"breaker": self._name},
+                counts={"cooldown_seconds": int(self._cooldown)},
             )
         self._set_state(BREAKER_OPEN)
 

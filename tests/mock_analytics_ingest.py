@@ -9,9 +9,25 @@ something while a delivery is in flight.
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, List, Optional, Set, Tuple
+from typing import Any, Callable, Iterable, List, Optional, Set, Tuple
 
 INGEST_PATH = "/api/internal/matrix-events"
+
+
+def held_by_the_ingest(bodies: Iterable[dict]) -> List[Tuple[int, List[dict]]]:
+    """What the ingest holds after each acknowledged batch, as
+    ``fixtures/analytics_forward/ingest_contract.json`` has it: the fence
+    raised to every batch's ``accept_join_pos`` and never lowered, and the
+    owed set replaced only by a batch with a newer ``pending_accepts_rev``.
+    Each entry is the fence and the owed set."""
+    fence, rev, owed = 0, 0, []
+    held: List[Tuple[int, List[dict]]] = []
+    for body in bodies:
+        fence = max(fence, body["accept_join_pos"] or 0)
+        if body["pending_accepts_rev"] > rev:
+            rev, owed = body["pending_accepts_rev"], body["pending_accepts"]
+        held.append((fence, owed))
+    return held
 
 
 class _IngestServer(ThreadingHTTPServer):

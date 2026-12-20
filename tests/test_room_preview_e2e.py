@@ -319,6 +319,7 @@ class TestRoomPreview(RoomPreviewEndpointMixin, BaseSynapseE2ETest):
             "activity_id": "act-123",
             "version_id": "0123456789abcdef0123456789abcdef",
             "source_course_id": "!course:my.domain.name",
+            "play_level": "hard",
             # Embedded body (legacy) — must NOT appear in the public preview.
             "title": "Weekly Team Standup",
             "description": "Regular team sync meeting to discuss progress and blockers",
@@ -446,12 +447,18 @@ class TestRoomPreview(RoomPreviewEndpointMixin, BaseSynapseE2ETest):
                     # reference keys and strip the embedded plan body.
                     if event_type == "pangea.activity_plan":
                         content = full_event.get("content", {})
-                        for field in ("activity_id", "version_id", "source_course_id"):
+                        for field in (
+                            "activity_id",
+                            "version_id",
+                            "source_course_id",
+                            "play_level",
+                        ):
                             self.assertIn(
                                 field,
                                 content,
                                 f"Activity plan preview should keep reference field '{field}'",
                             )
+                        self.assertEqual(content["play_level"], "hard")
                         for leaked in (
                             "title",
                             "description",

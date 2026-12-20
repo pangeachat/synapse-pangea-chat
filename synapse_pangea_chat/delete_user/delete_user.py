@@ -22,6 +22,14 @@ from twisted.web.resource import Resource
 
 from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.delete_user.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.delete_user.only_teacher import (
+    DELETE_LOCK_KEY,
+    DELETE_LOCK_NAME,
+    ONLY_TEACHER_ERRCODE,
+    ONLY_TEACHER_REASON,
+    OnlyTeacherRefused,
+    courses_only_taught_by,
+)
 from synapse_pangea_chat.schema_lock import lock_schema
 
 if TYPE_CHECKING:
@@ -75,6 +83,7 @@ class DeleteUser(Resource):
         self._deactivate_account_handler = (
             self._api._hs.get_deactivate_account_handler()
         )
+        self._worker_locks = self._api._hs.get_worker_locks_handler()
         self._schedule_table_ready = False
 
         self._clock.looping_call(
@@ -218,10 +227,23 @@ class DeleteUser(Resource):
                 )
                 return
 
-            delete_result = await self._delete_user_now(
-                user_id=target_user_id,
-                by_admin=target_user_id != requester_id,
-            )
+            try:
+                delete_result = await self._delete_user_now(
+                    user_id=target_user_id,
+                    by_admin=target_user_id != requester_id,
+                )
+            except OnlyTeacherRefused as refusal:
+                # Refused for good: drop the schedule, so the delete the
+                # caller was told did not happen cannot run later.
+                await self._delete_schedule(target_user_id)
+                logger.info("Refused delete: %s", refusal)
+                respond_with_json(
+                    request,
+                    409,
+                    {"errcode": ONLY_TEACHER_ERRCODE, "error": ONLY_TEACHER_REASON},
+                    send_cors=True,
+                )
+                return
             await self._delete_schedule(target_user_id)
 
             respond_with_json(
@@ -267,6 +289,15 @@ class DeleteUser(Resource):
             )
 
     async def _delete_user_now(self, user_id: str, by_admin: bool) -> Dict[str, int]:
+        """Deletes the account, unless she is the only teacher of a course
+        (raises ``OnlyTeacherRefused`` before anything is changed)."""
+        async with self._worker_locks.acquire_lock(DELETE_LOCK_NAME, DELETE_LOCK_KEY):
+            sole = await courses_only_taught_by(self._api, user_id)
+            if sole:
+                raise OnlyTeacherRefused(user_id, sole)
+            return await self._deactivate(user_id, by_admin)
+
+    async def _deactivate(self, user_id: str, by_admin: bool) -> Dict[str, int]:
         external_ids = await self._datastores.main.get_external_ids_by_user(user_id)
         for auth_provider, external_id in external_ids:
             await self._datastores.main.remove_user_external_id(
@@ -449,6 +480,11 @@ class DeleteUser(Resource):
                     user_id=user_id,
                     by_admin=bool(schedule["requested_by_admin"]),
                 )
+            except OnlyTeacherRefused as refusal:
+                # Retrying cannot change the answer until another teacher
+                # joins; the schedule (already claimed) is dropped.
+                logger.warning("Scheduled delete refused, dropped: %s", refusal)
+                continue
             except Exception as e:
                 attempts = int(schedule.get("attempts") or 0) + 1
                 # A 404 means the user row is already gone; retrying can

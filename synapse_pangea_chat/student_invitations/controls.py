@@ -12,8 +12,24 @@ control is on or they graduate. A direct message is a room no course owns
 whose joined and invited members are two people, and needs ``dms`` both ways;
 a call event needs ``calls`` in any room, both ways in a
 direct message and in a course room of two. The admins of every managing course and the configured
-always-reachable accounts can always be messaged and called. A state that
+always-reachable accounts can always be messaged and called. Sending an
+image, video or sticker needs ``media``, for the sender alone: inside a course
+in its rooms and in a direct message with a classmate, outside it anywhere
+else, except in a room of two with an always-reachable account or a managing
+course's admin. A state that
 cannot be read raises, and the request fails: never allowed by default.
+
+A managed student's own analytics room (create type ``p.analytics``, made by
+the student) is not a chat, though the app links it into every course they
+are in and it can look like a direct message: it has its own rule
+(``_analytics``), checked before both. The student may always send their
+analytics and state there;
+the admins of every managing course and the always-reachable accounts may
+always be invited and join; teachers of the student's other courses follow
+``OTHER_COURSE_TEACHERS_SEE_ANALYTICS``; anyone else is refused, whoever
+invites them and however many members the room has. No one may chat or call
+there, so the room is never a way around the controls
+(pangeachat/synapse-pangea-chat#438).
 """
 
 from __future__ import annotations
@@ -27,6 +43,7 @@ from typing import (
     Iterable,
     List,
     Literal,
+    Mapping,
     NamedTuple,
     Optional,
     Sequence,
@@ -36,12 +53,18 @@ from typing import (
     cast,
 )
 
+from synapse.api.constants import EventTypes
 from synapse.api.errors import Codes
 from synapse.module_api import NOT_SPAM
 from synapse.util.caches.descriptors import CachedFunction, cached
 
+from synapse_pangea_chat.analytics_push_suppression import ANALYTICS_ROOM_TYPE
+from synapse_pangea_chat.announcements_entry import (
+    is_announcements_alias,
+    is_announcements_entry,
+)
 from synapse_pangea_chat.blocked_join_gate import set_membership
-from synapse_pangea_chat.moderation.courses import ChatCourses
+from synapse_pangea_chat.moderation.courses import ChatCourses, is_course
 from synapse_pangea_chat.protected_refusal import (
     CONTROL_BY_FIELD,
     CONTROL_FIELD,
@@ -58,17 +81,22 @@ from synapse_pangea_chat.student_invitations.protected import (
     management,
 )
 from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.store import DECLINED
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.student_invitations.controls"
 )
 
-OTHER_COURSES, DMS, CALLS = CONTROLS
+OTHER_COURSES, DMS, CALLS, MEDIA = CONTROLS
 OUTSIDE, IN_COURSE = DEFAULTS
 # The refusal when a managed party's controls cannot be read.
 UNAVAILABLE = "unavailable"
 # Who is managed, per user, kept on each process until a write changes it.
 MANAGED_CACHE_ENTRIES = 100_000
+# Rooms whose analytics owner (or that they have none) is kept.
+ANALYTICS_OWNER_CACHE_ENTRIES = 100_000
+# A space is a course when it carries a course plan.
+COURSE_PLAN = "pangea.course_plan"
 # Every event of a call, by namespace: the VoIP and group-call events the
 # Matrix SDK sends, and MatrixRTC's, which the app's ring and decline are
 # (MSC4075 notification, MSC4310 decline, MSC4143 membership, each under its
@@ -96,6 +124,37 @@ STREAM_INVALIDATION_PARAMS = ("txn", "cache_name", "keys")
 SYNAPSE_VERIFIED = "1.159.0"
 # The reason on the removal after a member declines management.
 DECLINED_REASON = "Declined to have the account managed by this Protected course"
+# Whether the teachers of a managed student's other courses (ones they were
+# already in, which keep them on the roster) may be added to the student's
+# analytics room. managed-accounts both keeps "their progress" with those
+# teachers and lets "nobody outside the course" invite the student; the owner
+# decision is pangeachat/.github#1039. Flip this one value to follow it.
+OTHER_COURSE_TEACHERS_SEE_ANALYTICS = True
+# The refusal for anyone else in a managed student's analytics room: they are
+# outside the student's courses, and the room would be a direct message.
+ANALYTICS_OUTSIDER = f"{OUTSIDE}.{DMS}"
+# The refusal for another course's teacher while they may not see analytics.
+ANALYTICS_OTHER_TEACHER = f"{OUTSIDE}.{OTHER_COURSES}"
+ANALYTICS_CALL = f"{OUTSIDE}.{CALLS}"
+# The events of a conversation, refused in a managed student's analytics room
+# (``analytics_chat``). Not ``m.room.encrypted``: an encrypted room's own
+# analytics uploads travel as that.
+CHAT_EVENTS = frozenset(
+    (
+        "m.room.message",
+        "m.sticker",
+        "m.reaction",
+        "m.poll.start",
+        "org.matrix.msc3381.poll.start",
+    )
+)
+
+# What the media control covers: images and videos, as their own message
+# types or as a file of an image or video type, and stickers. Not voice
+# messages (``m.audio``), which are how students practise speaking.
+MEDIA_MSGTYPES = ("m.image", "m.video")
+MEDIA_MIMETYPES = ("image/", "video/")
+STICKER = "m.sticker"
 
 Answer = Union[Literal["NOT_SPAM"], Tuple[Codes, dict]]
 
@@ -129,6 +188,7 @@ def in_room(
     courses: Sequence[Managing],
     room_id: str,
     owners: Collection[str],
+    exempt_inside: bool = False,
 ) -> Optional[str]:
     """Joining, inviting into, or sending in a room the courses ``owners``
     own: inside a managing course when it owns the room, and always allowed
@@ -140,10 +200,16 @@ def in_room(
     to a sibling managing course: only its owners' in-course controls apply.
     A room shared with any course that does not manage them stays another
     course to the rest, or a shared room would lift their outside controls.
-    A course only asking the student is another course until they accept."""
+    A course only asking the student is another course until they accept.
+
+    With ``exempt_inside``, the owners' own in-course controls do not apply;
+    only the default-chat sync's entry into its course's Announcements asks
+    for it (``Controls._exempt_inside``). Every outside control still does."""
     if not owners:
         return None
     others = [course for course in courses if course.room_id != room_id]
+    if exempt_inside:
+        others = [course for course in others if course.room_id not in owners]
     mine = {course.room_id for course in courses}
     if all(owner in mine for owner in owners):
         others = [course for course in others if course.room_id in owners]
@@ -166,6 +232,14 @@ def outside(courses: Sequence[Managing], name: str) -> Optional[str]:
     return _first(courses, lambda _: False, name)
 
 
+def media_in_room(
+    courses: Sequence[Managing], owners: Collection[str]
+) -> Optional[str]:
+    """An image or video in a room the courses ``owners`` own (none: outside
+    every course), as ``call_in_room``."""
+    return _first(courses, lambda c: c.room_id in owners, MEDIA)
+
+
 def effective(courses: Sequence[Managing]) -> Dict[str, Dict[str, bool]]:
     active = [course for course in courses if not course.is_admin]
     return {
@@ -174,8 +248,44 @@ def effective(courses: Sequence[Managing]) -> Dict[str, Dict[str, bool]]:
     }
 
 
+def _media_content(content: Any) -> bool:
+    if not isinstance(content, Mapping):
+        return False
+    msgtype = content.get("msgtype")
+    if msgtype in MEDIA_MSGTYPES:
+        return True
+    if msgtype != "m.file":
+        return False
+    info = content.get("info")
+    mimetype = info.get("mimetype") if isinstance(info, Mapping) else None
+    return isinstance(mimetype, str) and mimetype.lower().startswith(MEDIA_MIMETYPES)
+
+
+def is_media(event: Any) -> bool:
+    """An image, video or sticker, sent or swapped in by an edit. The content
+    is read only for a message."""
+    if event.type == STICKER:
+        return True
+    # Not ``m.room.encrypted``: chat moderation (on in staging and production)
+    # refuses encryption server-wide, so media never travels encrypted.
+    if event.type != "m.room.message" or not isinstance(event.content, Mapping):
+        return False
+    content = event.content
+    return _media_content(content) or _media_content(content.get("m.new_content"))
+
+
 def is_call(event_type: str) -> bool:
     return event_type.startswith(CALL_PREFIXES)
+
+
+def analytics_chat(event_type: str) -> Optional[str]:
+    """The refusal of a chat or call event in a managed student's analytics
+    room, by anyone: the app sends only analytics and state there, and a
+    teacher of another course allowed in must not be able to talk with the
+    student through it."""
+    if is_call(event_type):
+        return ANALYTICS_CALL
+    return ANALYTICS_OUTSIDER if event_type in CHAT_EVENTS else None
 
 
 # A refusal and whose course's control it is (``YOU`` the requester's).
@@ -354,6 +464,30 @@ class Controls:
             raise failure
         return False
 
+    async def _joining(self, user_id: str, room_id: str) -> bool:
+        return await self._in_small_room(
+            user_id, room_id
+        ) or await self._enters_managed_analytics(room_id, (user_id,))
+
+    async def _inviting(self, inviter: str, invitee: str, room_id: str) -> bool:
+        return await self._involves(
+            [inviter, invitee]
+        ) or await self._enters_managed_analytics(room_id, (inviter, invitee))
+
+    async def _sending(self, event: Any) -> bool:
+        """Any event in a managed student's analytics room, of any type and
+        however many members it has, is judged by the room's rule: a member
+        let in before the student was managed must not keep writing there,
+        whether analytics, encrypted events or chat."""
+        if await self._in_small_room(event.sender, event.room_id):
+            return True
+        return await self._enters_managed_analytics(event.room_id, (event.sender,))
+
+    async def _inviting_email(self, inviter: str, room_id: str) -> bool:
+        return await self._involves([inviter]) or await self._enters_managed_analytics(
+            room_id, (inviter,)
+        )
+
     async def _guard(self, what: str, involved: Any, decide: Any) -> Answer:
         """``decide()`` only for an action a managed user is party to: before
         that is known a failure allows, after it refuses."""
@@ -433,6 +567,78 @@ class Controls:
                 return True
         return False
 
+    async def _analytics_owner(self, room_id: str) -> Optional[str]:
+        """The student whose own analytics room ``room_id`` is (its creator),
+        or None for any other room."""
+        # cast: mypy reads Synapse's @cached descriptor as the unbound function.
+        lookup = cast(CachedFunction[Any], self.analytics_owner_lookup)
+        owner: Optional[str] = await lookup(room_id)
+        return owner
+
+    # Asked for every event, join and invitation, managed party or not, and
+    # the filtered state read below is not cached by Synapse. A room's create
+    # event never changes, so the answer is kept with no invalidation.
+    @cached(max_entries=ANALYTICS_OWNER_CACHE_ENTRIES)
+    async def analytics_owner_lookup(self, room_id: str) -> Optional[str]:
+        create = (
+            await self._api._hs.get_storage_controllers().state.get_current_state_event(
+                room_id, EventTypes.Create, ""
+            )
+        )
+        if create is None or create.content.get("type") != ANALYTICS_ROOM_TYPE:
+            return None
+        return str(create.sender)
+
+    async def _analytics(self, room_id: str) -> Optional[Tuple[str, List[Managing]]]:
+        """The room's owner and their managing courses when it is a managed
+        student's own analytics room; None otherwise, and the usual rules
+        decide."""
+        owner = await self._analytics_owner(room_id)
+        if owner is None:
+            return None
+        courses = (await self.managing([owner])).get(owner)
+        return (owner, courses) if courses else None
+
+    async def _enters_managed_analytics(
+        self, room_id: str, users: Collection[str]
+    ) -> bool:
+        """``room_id`` is the own analytics room of a managed student other
+        than ``users``: someone joining or being invited into it is party to
+        an action of theirs however many members it has, or a member could
+        let anyone in."""
+        owner = await self._analytics_owner(room_id)
+        return owner is not None and owner not in users and await self.is_managed(owner)
+
+    async def _teaches(self, student: str, other: str) -> bool:
+        """``other`` is an admin of a course ``student`` is joined to. A
+        space without a course plan (a community) is not a course, and its
+        admins do not see the student's analytics."""
+        shared = set(await self._main.get_rooms_for_user(student)) & set(
+            await self._main.get_rooms_for_user(other)
+        )
+        for room_id in sorted(shared):
+            if not await self._admins.is_course_admin(room_id, other):
+                continue
+            plan = await self._api.get_room_state(room_id, [(COURSE_PLAN, "")])
+            if is_course(plan):
+                return True
+        return False
+
+    async def _analytics_member(
+        self, owner: str, courses: Sequence[Managing], other: str
+    ) -> Optional[str]:
+        """Whether ``other`` may be invited to, join or act in the managed
+        ``owner``'s analytics room: the refusing control, or None."""
+        if other == owner or all(course.is_admin for course in courses):
+            return None
+        if await self._always_reachable(courses, other):
+            return None
+        if await self._teaches(owner, other):
+            if OTHER_COURSE_TEACHERS_SEE_ANALYTICS:
+                return None
+            return ANALYTICS_OTHER_TEACHER
+        return ANALYTICS_OUTSIDER
+
     async def _with(
         self, courses: Sequence[Managing], other: str, names: Sequence[str]
     ) -> Optional[str]:
@@ -500,33 +706,57 @@ class Controls:
         room_id: str,
         owners: Collection[str],
         parties: Sequence[str],
+        entering: Optional[str] = None,
     ) -> Answer:
         """Each managed party's being in a course room; ``parties`` start
-        with the change's sender."""
+        with the change's sender. ``entering``, the user a membership change
+        puts into the room, is spared the owners' in-course controls when the
+        change is the default-chat sync's entry into Announcements."""
         ordered, asked = by_requester(parties)
+        exempt = entering is not None and await self._exempt_inside(entering, room_id)
         for user_id in ordered:
             if user_id in managed:
-                refusal = in_room(managed[user_id], room_id, owners)
+                refusal = in_room(
+                    managed[user_id],
+                    room_id,
+                    owners,
+                    exempt_inside=exempt and user_id == entering,
+                )
                 if refusal is not None:
                     return refused(refusal, YOU if user_id == asked else THEM)
         return NOT_SPAM
 
+    async def _exempt_inside(self, user_id: str, room_id: str) -> bool:
+        """Whether this change is the default-chat sync putting ``user_id``
+        into an Announcements chat: only admins post there, so a managed
+        student stays in it while their course's chats are off
+        (synapse-pangea-chat#463). The module's own marker names the user and
+        the room, and the room carries the client's Announcements alias, the
+        mark the sync itself reads. A client's own join never carries it."""
+        if not is_announcements_entry(user_id, room_id):
+            return False
+        # cast: mypy reads Synapse's @cached descriptor as the unbound function.
+        aliases: Sequence[str] = await cast(Any, self._main).get_aliases_for_room(
+            room_id
+        )
+        return any(is_announcements_alias(alias) for alias in aliases)
+
     # --- spam-checker callbacks ---
 
     async def check_event_for_spam(self, event: Any) -> Answer:
-        involved = self._in_small_room(event.sender, event.room_id)
+        involved = self._sending(event)
         return await self._guard("send", involved, lambda: self._send(event))
 
     async def user_may_join_room(
         self, user_id: str, room_id: str, is_invited: bool
     ) -> Answer:
-        involved = self._in_small_room(user_id, room_id)
+        involved = self._joining(user_id, room_id)
         return await self._guard("join", involved, lambda: self._join(user_id, room_id))
 
     async def user_may_invite(self, inviter: str, invitee: str, room_id: str) -> Answer:
         return await self._guard(
             "invite",
-            self._involves([inviter, invitee]),
+            self._inviting(inviter, invitee, room_id),
             lambda: self._invite(inviter, invitee, room_id),
         )
 
@@ -535,7 +765,7 @@ class Controls:
     ) -> Answer:
         return await self._guard(
             "email invite",
-            self._involves([inviter]),
+            self._inviting_email(inviter, room_id),
             lambda: self._invite_email(inviter, room_id),
         )
 
@@ -551,15 +781,63 @@ class Controls:
 
     async def _send(self, event: Any) -> Answer:
         sender, room_id = event.sender, event.room_id
+        analytics = await self._analytics(room_id)
+        if analytics is not None:
+            owner, mine = analytics
+            # Leaving never opens a channel; refusing it would trap a member.
+            if (
+                event.type == "m.room.member"
+                and event.state_key == sender
+                and event.content.get("membership") == "leave"
+            ):
+                return NOT_SPAM
+            refusal = await self._analytics_member(owner, mine, sender)
+            if refusal is None and not all(c.is_admin for c in mine):
+                refusal = analytics_chat(event.type)
+            return refused_for(refusal, owner)
         other = await self._dm_other(room_id, sender)
         managed = await self.managing([sender] + ([other] if other else []))
         if not managed:
             return NOT_SPAM
+        owners = await self._owners(room_id)
+        decided = await self._send_in(event, other, managed, owners)
+        if decided != NOT_SPAM:
+            return decided
+        media = await self._media(event, other, managed.get(sender), owners)
+        return refused_for(media, sender)
+
+    async def _media(
+        self,
+        event: Any,
+        other: Optional[str],
+        courses: Optional[List[Managing]],
+        owners: Collection[str],
+    ) -> Optional[str]:
+        """The sender's media control, for an image, video or sticker: in a
+        course's rooms its in-course one, in a direct message as the dms
+        control reads the other person, elsewhere the outside one; never with
+        an always-reachable account or a managing course's admin, as calls."""
+        if not courses or not is_media(event):
+            return None
+        if other is not None and await self._always_reachable(courses, other):
+            return None
+        if not owners and other is not None:
+            return await self._with(courses, other, (MEDIA,))
+        return media_in_room(courses, owners)
+
+    async def _send_in(
+        self,
+        event: Any,
+        other: Optional[str],
+        managed: Dict[str, List[Managing]],
+        owners: Collection[str],
+    ) -> Answer:
+        """Being in the room, direct messages and calls."""
+        sender, room_id = event.sender, event.room_id
         call = is_call(event.type)
         if event.type == "m.room.redaction" and event.redacts:
             target = await self._main.get_event(event.redacts, allow_none=True)
             call = target is not None and is_call(target.type)
-        owners = await self._owners(room_id)
         courses = managed.get(sender)
         if owners:
             refusal = in_room(courses, room_id, owners) if courses else None
@@ -578,24 +856,41 @@ class Controls:
         )
 
     async def _join(self, user_id: str, room_id: str) -> Answer:
+        analytics = await self._analytics(room_id)
+        if analytics is not None:
+            owner, mine = analytics
+            return refused_for(
+                await self._analytics_member(owner, mine, user_id), owner
+            )
         other = await self._dm_other(room_id, user_id)
         managed = await self.managing([user_id] + ([other] if other else []))
         if not managed:
             return NOT_SPAM
         owners = await self._owners(room_id)
         if owners:
-            return await self._present(managed, room_id, owners, [user_id])
+            return await self._present(
+                managed, room_id, owners, [user_id], entering=user_id
+            )
         if other is None:
             return NOT_SPAM
         return answer(await self._both_ways(managed, (user_id, other), (DMS,)))
 
     async def _invite(self, inviter: str, invitee: str, room_id: str) -> Answer:
+        analytics = await self._analytics(room_id)
+        if analytics is not None:
+            # Who may be in the room decides, whoever invites them.
+            owner, mine = analytics
+            return refused_for(
+                await self._analytics_member(owner, mine, invitee), owner
+            )
         managed = await self.managing([inviter, invitee])
         if not managed:
             return NOT_SPAM
         owners = await self._owners(room_id)
         if owners:
-            return await self._present(managed, room_id, owners, [inviter, invitee])
+            return await self._present(
+                managed, room_id, owners, [inviter, invitee], entering=invitee
+            )
         # In any room no course owns, an invitation between a managed student
         # and someone outside their courses needs the direct-messages control,
         # both ways (managed-accounts: someone outside "cannot message, invite
@@ -604,6 +899,11 @@ class Controls:
 
     async def _invite_email(self, inviter: str, room_id: str) -> Answer:
         """An email invitation no account answers yet: someone outside."""
+        analytics = await self._analytics(room_id)
+        if analytics is not None:
+            owner, mine = analytics
+            outsider = None if all(c.is_admin for c in mine) else ANALYTICS_OUTSIDER
+            return refused_for(outsider, owner)
         managed = await self.managing([inviter])
         if not managed:
             return NOT_SPAM
@@ -621,6 +921,16 @@ class Controls:
         if not managed:
             return NOT_SPAM
         creation = config.get("creation_content") or {}
+        if user_id in managed and creation.get("type") == ANALYTICS_ROOM_TYPE:
+            # The student's own new analytics room: its rule, not a DM's.
+            mine = managed[user_id]
+            for invitee in invites:
+                refusal = await self._analytics_member(user_id, mine, invitee)
+                if refusal is not None:
+                    return refused_for(refusal, user_id)
+            if emails and not all(c.is_admin for c in mine):
+                return refused_for(ANALYTICS_OUTSIDER, user_id)
+            return NOT_SPAM
         if user_id in managed and creation.get("type") == SPACE:
             refusal = outside(managed[user_id], OTHER_COURSES)
             if refusal is not None:
@@ -672,20 +982,30 @@ class Controls:
         """Kick ``user_id`` (not ban) from the rooms of ``course_id`` they are
         joined to, its space last, as a joined admin of each room: a member
         who declined management (``answer``); a later join by code or link
-        manages them.
-        Returns the rooms they were removed from; raises on a failure, so a
-        retried decline finishes it."""
+        manages them. Their own analytics room, which the app links into
+        their courses, is theirs and is left alone. A chat with no joined
+        admin to remove them (one every admin has left) they leave as
+        themselves (SYNAPSE-DV); the space itself needs an admin.
+        Stops once they are no longer declined. Returns the rooms they were
+        removed from; raises on a failure, so a retried decline finishes it."""
         rooms = sorted(await self._main.get_rooms_for_user(user_id))
         removed = 0
         for room_id in sorted(rooms, key=lambda room: room == course_id):
             if course_id not in await self._owners(room_id):
                 continue
+            if await self._analytics_owner(room_id) == user_id:
+                continue
+            # Read before each removal: managed again meanwhile (the team, a
+            # move) stops it.
+            record = await self._store.managed_record(user_id, course_id)
+            if record is None or record["status"] != DECLINED:
+                break
             remover = await get_inviter_user(self._api, room_id)
-            if remover is None:
+            if remover is None and room_id == course_id:
                 raise RuntimeError(f"no admin can remove a member from {room_id}")
             await set_membership(
                 self._api,
-                remover.to_string(),
+                remover.to_string() if remover is not None else user_id,
                 user_id,
                 room_id,
                 "leave",

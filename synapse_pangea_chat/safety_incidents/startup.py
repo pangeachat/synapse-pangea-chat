@@ -53,8 +53,12 @@ from synapse_pangea_chat.moderation.incidents import (
     mod_incident_id,
     started_by_this_process,
 )
-from synapse_pangea_chat.moderation.log_safety import error_site, scrubbing_logger
-from synapse_pangea_chat.moderation.room_names import RoomNames
+from synapse_pangea_chat.moderation.log_safety import (
+    error_site,
+    report_failure,
+    scrubbing_logger,
+)
+from synapse_pangea_chat.moderation.room_names import RoomNames, RoomSnapshot
 
 logger = scrubbing_logger(
     "synapse.modules.synapse_pangea_chat.moderation.safety_startup"
@@ -246,7 +250,7 @@ class SafetyIncidentsStartup:
         subject_id: Optional[str] = None
         text: Optional[str] = None
         courses: Tuple[str, ...] = ()
-        room_name: Optional[str] = None
+        room = RoomSnapshot()
         if row is not None:
             sender, stream_ordering, event_type, raw_json = row
             subject_id = sender
@@ -258,8 +262,16 @@ class SafetyIncidentsStartup:
             # incident event's own position rather than now.
             courses = await self._courses.for_room(room_id, int(stream_ordering))
             # The room's name as it was at the incident event, too.
-            room_name = await self._room_names.label(
+            room = await self._room_names.snapshot(
                 room_id, sender, int(stream_ordering)
+            )
+        if row is None:
+            # The event is gone, so no course can be named: the incident is
+            # stored on no course page.
+            report_failure(
+                "safety.backfill.no_courses",
+                "legacy safety incident's event is gone; stored with no course",
+                every_seconds=3600.0,
             )
         redacted = await self._is_redacted(event_id)
         preserved = disposition == ACTION_PRESERVED
@@ -279,7 +291,9 @@ class SafetyIncidentsStartup:
             reporter_id=None,
             room_id=room_id,
             event_id=event_id,
-            room_name=room_name,
+            room_name=room.name,
+            room_members=room.members,
+            room_member_count=room.member_count,
             course_ids=courses,
             categories=(category,),
             # Preservation only ever happened for self-harm; the stored

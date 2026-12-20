@@ -36,6 +36,7 @@ from synapse_pangea_chat.analytics_forward.wire import (
     is_forwarded,
 )
 from synapse_pangea_chat.moderation.incidents import (
+    SOURCE_NAME,
     Incident,
     IncidentStore,
     read_outbox,
@@ -43,7 +44,9 @@ from synapse_pangea_chat.moderation.incidents import (
     settle_outbox,
 )
 
+from .mock_analytics_ingest import held_by_the_ingest
 from .moderation_doubles import DbPoolDouble, EventStoreDouble, HomeServerDouble
+from .sentry_doubles import capture_sentry
 
 SECRET = "s" * 40
 
@@ -961,6 +964,65 @@ class TestConsentFence(unittest.IsolatedAsyncioTestCase):
         await fwd.step()
         self.assertEqual(ingest.bodies[-1]["accept_join_pos"], 9)
 
+    async def test_invite_answered_again_in_flight_is_fenced_before_release(
+        self,
+    ) -> None:
+        """The room's create goes out with the room's current state, which
+        can already hold an invite the head read stopped short of. The next
+        read brings the invite again, after its join, and it is owed again.
+        Its second answer can land while the batch carrying the fence, and
+        naming the invite, is in flight; that batch's acknowledgement clears
+        the fence, so the release goes out without it. The ingest keeps the
+        highest fence it was sent, so it holds the join's position before the
+        release and after."""
+        create = FakeEvent(2, "m.room.create", "", {"type": "p.analytics"}, "!a:hs")
+        invite = self._invite(4)
+        store = FakeStore([create, invite], head=2)
+        store.state["!a:hs"] = [create, invite]
+        consent = FakeConsent()
+        consent.position = 9
+        clock = Clock()
+        launched: List[Any] = []
+        acked: List[dict] = []
+
+        async def post(body: dict) -> Any:
+            sent = json.loads(json.dumps(body))
+            while launched:  # each answer launched so far lands in flight
+                await launched.pop(0)()
+            acked.append(sent)
+            return {"delivered_through": body["delivered_through"], "rejected": 0}
+
+        fwd = Forwarder(
+            store=store,
+            post=post,
+            consent=consent,
+            clock_ms=clock.now,
+            sleep=clock.sleep,
+            run_in_background=lambda f: (
+                None if f == fwd.drain else launched.append(f)
+            ),
+            batch_max=10,
+            poll_seconds=5,
+            start_position=0,
+        )
+        await fwd.start()
+        await fwd.step()  # the create, and the invite from its state
+        self.assertEqual(store.cursor, 2)  # below the invite
+        store.events.append(
+            FakeEvent(
+                9, "m.room.member", "@teacher:hs", {"membership": "join"}, "!a:hs"
+            )
+        )
+        store.head_pos = 9
+        await fwd.step()  # the invite again: owed again, answered in flight
+        clock.ms += 5_000
+        await fwd.step()  # the heartbeat carries the release
+
+        self.assertEqual(consent.calls, [self.INVITE, self.INVITE])
+        self.assertEqual(
+            held_by_the_ingest(acked), [(0, self.OWED), (9, self.OWED), (9, [])]
+        )
+
     async def test_failing_join_retried_once_per_poll(self) -> None:
         store = FakeStore([self._invite()], head=4)
         consent = FakeConsent()
@@ -1153,6 +1215,45 @@ class TestDrain(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delays[:7], [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0])
         self.assertEqual(delays[-1], MAX_BACKOFF_SECONDS)
 
+    def test_a_delivery_failure_is_reported_at_most_every_15_minutes(self) -> None:
+        sent = capture_sentry(self)
+        fwd = _forwarder(FakeStore([], 0), Ingest(), Clock())
+        for _ in range(10):
+            fwd._backoff(DeliveryError("http", "HTTP 503"))
+        self.assertEqual(
+            [(e["reason"], e["level"], e["tags"]) for e in sent],
+            [
+                (
+                    "safety.forward.delivery_failed",
+                    "error",
+                    {
+                        "cause": "http",
+                        "detail": "HTTP 503",
+                        "reason": "safety.forward.delivery_failed",
+                    },
+                )
+            ],
+        )
+
+    def test_a_step_failure_reports_its_type_and_site_never_a_traceback(
+        self,
+    ) -> None:
+        sent = capture_sentry(self)
+        fwd = _forwarder(FakeStore([], 0), Ingest(), Clock())
+        try:
+            raise RuntimeError("learner text")
+        except RuntimeError as exc:
+            with self.assertLogs(
+                "synapse.modules.synapse_pangea_chat.analytics_forward", "WARNING"
+            ) as logs:
+                fwd._backoff(exc)
+        self.assertFalse(any("Traceback" in line for line in logs.output))
+        self.assertFalse(any(line.startswith("ERROR") for line in logs.output))
+        (event,) = sent
+        self.assertEqual(event["reason"], "safety.forward.step_failed")
+        self.assertEqual(event["tags"]["error_type"], "RuntimeError")
+        self.assertNotIn("learner", repr(sent))
+
     async def test_catch_up_is_paced(self) -> None:
         store = FakeStore(_events(1, 2, 3, 4, 5), head=5)
         clock = Clock()
@@ -1333,6 +1434,35 @@ class TestWire(unittest.TestCase):
         self.assertEqual(
             check_safety_ack(answer, [wire_incident["incident_id"]]), set()
         )
+
+    def test_a_refused_name_fits_the_contract(self) -> None:
+        """A name incident (synapse-pangea-chat#455) has no chat; its record
+        must still be one admin-dash-api accepts."""
+        import jsonschema
+
+        item_schema = self._contract()["request_schema"]["properties"][
+            "safety_incidents"
+        ]["items"]
+        incident = Incident(
+            incident_id="name:abc",
+            source=SOURCE_NAME,
+            action="blocked",
+            outcome=None,
+            subject_id="@s:example.org",
+            reporter_id=None,
+            room_id=None,
+            event_id=None,
+            course_ids=("!course:example.org",),
+            categories=("self_harm",),
+            self_harm=True,
+            rule="refused_score_self_harm",
+            top_score=None,
+            text="a name",
+            reason=None,
+            created_ms=1,
+            updated_ms=1,
+        )
+        jsonschema.validate(incident_record(incident, 1), item_schema)
 
     def test_check_safety_ack(self) -> None:
         both = {"safety_rejected": ["a", "z"], "safety_unnamed": 0}
@@ -1977,6 +2107,22 @@ class TestSafetyPush(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ingest.bodies), 2)
         self.assertEqual(_sent_incidents(ingest.bodies[-1]), [])
 
+    async def test_a_mark_with_no_incident_row_is_cleared_and_reported(
+        self,
+    ) -> None:
+        store, ingest, _clock, fwd = await self._started()
+        await store.incidents.insert(_safety_incident())
+        store.safety_pool.connection.execute(
+            "DELETE FROM pangea_safety_incidents WHERE incident_id = ?",
+            ("mod:$dm",),
+        )
+        store.safety_pool.connection.commit()
+        sent = capture_sentry(self)
+        await fwd.step()
+        self.assertEqual(_sent_incidents(ingest.bodies[-1]), [])
+        self.assertEqual([e["reason"] for e in sent], ["safety.forward.orphan_mark"])
+        self.assertNotIn("$dm", repr(sent))
+
     async def test_a_failed_delivery_keeps_the_mark(self) -> None:
         store, ingest, _clock, fwd = await self._started()
         await store.incidents.insert(_safety_incident())
@@ -2032,10 +2178,17 @@ class TestSafetyPush(unittest.IsolatedAsyncioTestCase):
         await store.incidents.insert(_safety_incident("mod:$ok", updated_ms=6_000))
         await store.incidents.insert(_safety_incident("mod:$bad", updated_ms=9_000))
         ingest.reject_safety = {"mod:$bad"}
+        sent = capture_sentry(self)
         await fwd.step()
         self.assertEqual(
             sorted(_sent_incidents(ingest.bodies[-1])), ["mod:$bad", "mod:$ok"]
         )
+        # Reported with a count, never the incident's id.
+        self.assertEqual(
+            [(e["reason"], e["context"]) for e in sent],
+            [("safety.forward.incident_refused", {"refused": 1})],
+        )
+        self.assertNotIn("mod:", repr(sent))
         self.assertEqual(store.outbox_row("mod:$ok"), (1, False, False))
         self.assertEqual(store.outbox_row("mod:$bad"), (1, False, True))
         # The watermark counts only what was stored.
@@ -2209,10 +2362,14 @@ class TestSafetyPush(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_reconciliation_never_holds_the_stream(self) -> None:
         store = FakeStore(_events(2), head=2)
         store.reconcile_error = RuntimeError("database hiccup")
+        sent = capture_sentry(self)
         with self.assertLogs(
-            "synapse.modules.synapse_pangea_chat.analytics_forward", "ERROR"
+            "synapse.modules.synapse_pangea_chat.analytics_forward", "WARNING"
         ):
             store, ingest, clock, fwd = await self._started(store)
+        self.assertEqual(
+            [e["reason"] for e in sent], ["safety.forward.reconcile_failed"]
+        )
         await store.incidents.insert(_safety_incident())
         await fwd.step()
         body = ingest.bodies[-1]

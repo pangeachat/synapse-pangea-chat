@@ -37,9 +37,16 @@ logger = logging.getLogger(
 )
 
 COURSE_MANAGEMENT = "pangea.course_management"
-CONTROLS = ("other_courses", "dms", "calls")
+MEDIA = "media"
+CONTROLS = ("other_courses", "dms", "calls", MEDIA)
 # Outside the course: off until turned on. Inside it: on until turned off.
 DEFAULTS = {"outside": False, "in_course": True}
+# Images and videos (pangeachat/admin-dash#524) are on in both groups when the
+# key is missing, so a course Protected before the switches keeps them on.
+ON_WHEN_MISSING = frozenset({MEDIA})
+# What a course made Protected from now on starts with, where the request
+# does not say (``protected_api._wanted``).
+PROTECTED_START = {("outside", MEDIA): False, ("in_course", MEDIA): True}
 KNOCK = "knock"
 # A Protected course always shares its students' analytics with its admins:
 # joining it is the agreement, as with the course toggle, and a managed student
@@ -62,7 +69,11 @@ def management(content: Any) -> Dict[str, Any]:
         given = content.get(group)
         given = given if isinstance(given, Mapping) else {}
         view[group] = {
-            name: given[name] if isinstance(given.get(name), bool) else default
+            name: (
+                given[name]
+                if isinstance(given.get(name), bool)
+                else name in ON_WHEN_MISSING or default
+            )
             for name in CONTROLS
         }
     return view
@@ -95,10 +106,21 @@ class ProtectedRules:
     ``joined_via`` mark, the module did not write; the redaction of a ``pangea.course_management`` event; and in a
     Protected course, a join rule other than ``knock``, course settings that
     stop requiring analytics access, redacting either of them and listing it
-    in the room directory."""
+    in the room directory; and a managed student leaving the course that
+    manages them (``_kept_in``).
 
-    def __init__(self, api: Any) -> None:
+    ``store`` and ``admins`` are needed only for the leave rule: without them
+    (tests of the other rules) no leave is refused."""
+
+    def __init__(
+        self,
+        api: Any,
+        store: Optional[StudentInvitationStore] = None,
+        admins: Any = None,
+    ) -> None:
         self._main = api._hs.get_datastores().main
+        self._store = store
+        self._admins = admins
         api.register_third_party_rules_callbacks(
             check_event_allowed=self.check_event_allowed,
             check_visibility_can_be_modified=self.check_visibility_can_be_modified,
@@ -131,6 +153,19 @@ class ProtectedRules:
             return _REFUSE
         if event.type == "m.room.member" and JOINED_VIA in event.content:
             return _REFUSE
+        if (
+            event.type == "m.room.member"
+            and event.content.get("membership") == "leave"
+            and event.sender == event.state_key
+            and is_protected(state)
+        ):
+            current = state.get(("m.room.member", event.state_key))
+            if (
+                current is not None
+                and current.content.get("membership") == "join"
+                and await self._kept_in(event.room_id, event.state_key)
+            ):
+                return _REFUSE
         if event.type == "m.room.join_rules" and event.get_state_key() == "":
             if is_protected(state) and event.content.get("join_rule") != KNOCK:
                 return _REFUSE
@@ -145,6 +180,23 @@ class ProtectedRules:
             if target is not None and target.type in kept:
                 return _REFUSE
         return _ALLOW
+
+    async def _kept_in(self, room_id: str, user_id: str) -> bool:
+        """Whether this member may not leave the course on their own: they
+        are managed by it, not graduated, not its admin, and their account is
+        not being deleted (Synapse marks it deactivated before parting it from
+        its rooms, and deleting the account is how a student ends management).
+        Pangea support takes a student out by removing them, which this does
+        not cover (managed-accounts.instructions.md). A failed read raises,
+        and Synapse refuses the event: an unconfirmed leave is refused."""
+        if self._store is None or self._admins is None:
+            return False
+        record = await self._store.managed_record(user_id, room_id)
+        if record is None or record["status"] != MANAGED:
+            return False
+        if await self._main.get_user_deactivated_status(user_id):
+            return False
+        return not await self._admins.is_course_admin(room_id, user_id)
 
     async def check_visibility_can_be_modified(
         self, room_id: str, state: StateMap, new_visibility: str
@@ -199,6 +251,7 @@ class ManagedMembership:
         regained: Callable[[str, str], None],
         share: Callable[[str, str], None] = lambda _room, _user: None,
         levels_changed: Callable[[Any], None] = lambda _event: None,
+        member_joined: Callable[[str, str], None] = lambda _room, _user: None,
     ) -> None:
         self._main = api._hs.get_datastores().main
         self._store = store
@@ -212,6 +265,9 @@ class ManagedMembership:
         # Shares the managed students' analytics with an admin added later
         # (``ManagedAnalyticsShare.levels_changed``).
         self._levels_changed = levels_changed
+        # Shares them with an admin raised while only invited, who is a
+        # course admin only once joined (``ManagedAnalyticsShare.member_joined``).
+        self._member_joined = member_joined
 
     async def on_new_event(self, event: Any, state: StateMap) -> None:
         if not is_protected(state):
@@ -239,6 +295,7 @@ class ManagedMembership:
         prior = await prior_member(self._main, event)
         before = prior.content.get("membership") if prior is not None else None
         if membership == "join" and before != "join":
+            self._member_joined(room_id, user_id)
             record = await self._store.managed_record(user_id, room_id)
             # Managed before this join: a rejoin, however they came back. A
             # claim's own record is written after its join.

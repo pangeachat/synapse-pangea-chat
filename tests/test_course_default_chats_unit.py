@@ -1,5 +1,11 @@
 import unittest
+from typing import Any, Optional
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from synapse.api.errors import Codes, SynapseError
+
+from synapse_pangea_chat.announcements_entry import is_announcements_entry
+from synapse_pangea_chat.course_default_chats import course_default_chats as cdc
 from synapse_pangea_chat.course_default_chats.course_default_chats import (
     ChatRecoveryPlan,
     ChatState,
@@ -11,6 +17,7 @@ from synapse_pangea_chat.course_default_chats.course_default_chats import (
     owned_by_space_admin,
     plan_recovery,
 )
+from synapse_pangea_chat.protected_refusal import CONTROL_BY_FIELD, CONTROL_FIELD
 
 TEACHER = "@teacher:example.com"
 CO_TEACHER = "@co:example.com"
@@ -192,3 +199,280 @@ class TestPlanRecovery(unittest.TestCase):
     def test_a_chat_with_no_current_state_is_refused(self):
         chat = ChatState(power_content={}, memberships={}, immutable=frozenset())
         self.assertEqual(self._refusal(chat, TEACHER), "no_current_state")
+
+
+# -- The sync against the Protected course controls (synapse-pangea-chat#463) --
+
+SPACE = "!space:example.com"
+CHAT = "!announcements:example.com"
+MODULE = "synapse_pangea_chat.course_default_chats.course_default_chats"
+
+
+def _control_refusal(message: str = "Not allowed to join this room") -> SynapseError:
+    """A refusal by the Protected course controls, as Synapse raises it from
+    the spam checker's answer (controls.refused)."""
+    return SynapseError(
+        403,
+        message,
+        errcode=Codes.FORBIDDEN,
+        additional_fields={
+            CONTROL_FIELD: "in_course.other_courses",
+            CONTROL_BY_FIELD: "you",
+        },
+    )
+
+
+def _syncer(background: bool = True) -> Any:
+    api = MagicMock()
+    api.should_run_background_tasks.return_value = background
+    api.is_mine.side_effect = _is_local
+    syncer = cdc.CourseDefaultChats(api)
+    syncer._store = MagicMock()
+    syncer._store.get_local_current_membership_for_user_in_room = AsyncMock(
+        return_value=(None, None)
+    )
+    # Introductions unless a test says otherwise.
+    syncer._store.get_aliases_for_room = AsyncMock(
+        return_value=["#introductionChat_x_1:example.com"]
+    )
+    api.update_room_membership = AsyncMock()
+    return syncer
+
+
+def _admitting_chat() -> ChatState:
+    return ChatState(
+        power_content={"users": {TEACHER: 100}, "invite": 50},
+        memberships={TEACHER: "join"},
+        immutable=frozenset(),
+        creator=TEACHER,
+    )
+
+
+class TestJoinRefusedByAControl(unittest.IsolatedAsyncioTestCase):
+    """A join the course's own controls refuse is an expected result: recorded,
+    never retried as an invite, never sent to Sentry."""
+
+    async def _join(
+        self, join_error: Exception, invite_error: Optional[Exception] = None
+    ):
+        syncer = _syncer()
+        if invite_error is not None:
+            syncer._api.update_room_membership.side_effect = invite_error
+        report = cdc.ChatSyncReport(chat_id=CHAT)
+        inviter = MagicMock()
+        inviter.to_string.return_value = TEACHER
+        with patch(
+            f"{MODULE}.server_initiated_join", AsyncMock(side_effect=join_error)
+        ), patch(f"{MODULE}.get_inviter_user", AsyncMock(return_value=inviter)), patch(
+            f"{MODULE}._capture_exception"
+        ) as captured:
+            await syncer._join_member(CHAT, STUDENT, _admitting_chat(), report, True)
+        return syncer, report, captured
+
+    async def test_a_control_refusal_is_recorded_without_invite_or_sentry(self):
+        syncer, report, captured = await self._join(_control_refusal())
+        syncer._api.update_room_membership.assert_not_awaited()
+        captured.assert_not_called()
+        self.assertEqual(report.failed, [])
+        self.assertEqual(report.joined, [])
+        self.assertEqual(
+            report.refused,
+            [
+                {
+                    "user_id": STUDENT,
+                    "step": "join",
+                    "control": "in_course.other_courses",
+                }
+            ],
+        )
+
+    async def test_any_other_403_still_falls_back_to_an_invite(self):
+        # A chat made before the restricted join rule: the join is refused
+        # by the room, not by a control, and an invite lets the member in.
+        plain = SynapseError(403, "You are not invited to this room.")
+        syncer, report, captured = await self._join(plain)
+        syncer._api.update_room_membership.assert_awaited_once()
+        self.assertEqual(report.refused, [])
+
+    async def test_an_invite_refused_by_a_control_is_recorded_too(self):
+        plain = SynapseError(403, "You are not invited to this room.")
+        syncer, report, captured = await self._join(
+            plain, _control_refusal("Invites have been disabled on this server")
+        )
+        captured.assert_not_called()
+        self.assertEqual(report.failed, [])
+        self.assertEqual(
+            [r["user_id"] for r in report.refused],
+            [STUDENT],
+        )
+
+    async def test_a_real_failure_is_still_reported(self):
+        syncer, report, captured = await self._join(RuntimeError("database down"))
+        captured.assert_called_once()
+        self.assertEqual([f["user_id"] for f in report.failed], [STUDENT])
+        self.assertEqual(report.refused, [])
+
+    async def test_a_control_refusal_text_alone_is_not_taken_for_one(self):
+        # Told apart by the control the refusal carries, not by its wording.
+        worded = SynapseError(403, "Invites have been disabled on this server")
+        syncer, report, captured = await self._join(
+            SynapseError(403, "You are not invited to this room."), worded
+        )
+        captured.assert_called_once()
+        self.assertEqual(report.refused, [])
+
+    async def test_a_power_change_refused_by_a_control_is_not_reported(self):
+        syncer = _syncer()
+        report = cdc.ChatSyncReport(chat_id=CHAT)
+        with patch(f"{MODULE}._capture_exception") as captured:
+            syncer._record_failure(report, CO_TEACHER, _control_refusal(), "demote")
+        captured.assert_not_called()
+        self.assertEqual(report.failed, [])
+        self.assertEqual(
+            report.refused,
+            [
+                {
+                    "user_id": CO_TEACHER,
+                    "step": "demote",
+                    "control": "in_course.other_courses",
+                }
+            ],
+        )
+
+
+class TestOneProcessRunsTheHook(unittest.TestCase):
+    """Synapse calls on_new_event in every process; only the one that runs
+    background tasks syncs, so a refusal or failure is handled once."""
+
+    def test_the_background_tasks_process_registers_the_hook(self):
+        syncer = _syncer(background=True)
+        syncer._api.register_third_party_rules_callbacks.assert_called_once_with(
+            on_new_event=syncer.on_new_event
+        )
+
+    def test_other_processes_do_not(self):
+        syncer = _syncer(background=False)
+        syncer._api.register_third_party_rules_callbacks.assert_not_called()
+
+
+def _management_event(content: Any, replaces_state: Optional[str] = "$prev"):
+    event = MagicMock()
+    event.is_state.return_value = True
+    event.type = "pangea.course_management"
+    event.state_key = ""
+    event.room_id = SPACE
+    event.event_id = "$new"
+    event.content = content
+    event.unsigned = (
+        {} if replaces_state is None else {"replaces_state": replaces_state}
+    )
+    return event
+
+
+OFF = {"protected": True, "in_course": {"other_courses": False}}
+ON = {"protected": True, "in_course": {"other_courses": True}}
+
+
+class TestChatsTurnedBackOn(unittest.IsolatedAsyncioTestCase):
+    """Turning "Course chats and sessions" back on adds the members it kept
+    out to the course's default chats."""
+
+    async def test_the_hook_hands_a_management_change_to_the_background(self):
+        syncer = _syncer()
+        with patch.object(syncer, "_in_background") as background:
+            await syncer.on_new_event(_management_event(ON), {})
+        background.assert_called_once_with(
+            "management", syncer.sync_kept_out, SPACE, ON, "$prev"
+        )
+
+    async def _kept_out(self, content: Any, previous: Optional[Any]):
+        syncer = _syncer()
+        prev = None
+        if previous is not None:
+            prev = MagicMock()
+            prev.content = previous
+        syncer._store.get_event = AsyncMock(return_value=prev)
+        roster = SpaceRoster(
+            members=frozenset({TEACHER, STUDENT, OUTSIDER}),
+            admins=frozenset({TEACHER}),
+        )
+        chat = ChatState(
+            power_content={"users": {TEACHER: 100}, "invite": 50},
+            # The outsider joined the chat once and left; the student never
+            # got in, because the switch refused them.
+            memberships={TEACHER: "join", OUTSIDER: "leave"},
+            immutable=frozenset(),
+            creator=TEACHER,
+        )
+        syncer._space_roster = AsyncMock(return_value=roster)
+        syncer._default_chat_ids = AsyncMock(return_value=[CHAT])
+        syncer._chat_state = AsyncMock(return_value=chat)
+        syncer._join_member = AsyncMock()
+        syncer._promote_admins = AsyncMock(return_value=chat)
+        syncer._demote_admins = AsyncMock()
+
+        class _Queue:
+            async def __aenter__(self):
+                return None
+
+            async def __aexit__(self, *exc):
+                return None
+
+        syncer._chat_locks = MagicMock()
+        syncer._chat_locks.queue.return_value = _Queue()
+        result = await syncer.sync_kept_out(SPACE, content, "$prev")
+        joined = [c.args[1] for c in syncer._join_member.await_args_list]
+        return result, joined
+
+    async def test_off_to_on_joins_the_members_kept_out(self):
+        result, joined = await self._kept_out(ON, OFF)
+        self.assertIsNotNone(result)
+        # Only the member never in the chat: one who left stays out.
+        self.assertEqual(joined, [STUDENT])
+
+    async def test_a_course_no_longer_protected_counts_as_on(self):
+        result, joined = await self._kept_out({"protected": False}, OFF)
+        self.assertEqual(joined, [STUDENT])
+
+    async def test_on_to_on_does_nothing(self):
+        result, joined = await self._kept_out(ON, ON)
+        self.assertIsNone(result)
+        self.assertEqual(joined, [])
+
+    async def test_still_off_does_nothing(self):
+        result, joined = await self._kept_out(OFF, OFF)
+        self.assertIsNone(result)
+        self.assertEqual(joined, [])
+
+    async def test_a_first_management_event_does_nothing(self):
+        result, joined = await self._kept_out(ON, None)
+        self.assertIsNone(result)
+        self.assertEqual(joined, [])
+
+
+class TestAnnouncementsJoinedPastTheSwitch(unittest.IsolatedAsyncioTestCase):
+    """The sync's join to Announcements is made as the module's own
+    Announcements entry, which the controls let past "Course chats and
+    sessions"; any other default chat is joined as before."""
+
+    async def _entry_seen(self, alias: str) -> bool:
+        syncer = _syncer()
+        syncer._store.get_aliases_for_room = AsyncMock(return_value=[alias])
+        seen = []
+
+        async def join(_api: Any, room_id: str, user_id: str) -> None:
+            seen.append(is_announcements_entry(user_id, room_id))
+
+        with patch(f"{MODULE}.server_initiated_join", join):
+            await syncer._join(CHAT, STUDENT, invited=False)
+        self.assertEqual(len(seen), 1)
+        return seen[0]
+
+    async def test_announcements(self):
+        self.assertTrue(await self._entry_seen("#announcementsChat_x_1:example.com"))
+
+    async def test_introductions(self):
+        self.assertFalse(await self._entry_seen("#introductionChat_x_1:example.com"))
+
+    def test_nothing_is_exempt_outside_the_sync(self):
+        self.assertFalse(is_announcements_entry(STUDENT, CHAT))

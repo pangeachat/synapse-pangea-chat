@@ -316,6 +316,9 @@ def mint_token(env: Environment) -> str:
             "identifier": {"type": "m.id.user", "user": cred["username"]},
             "password": cred["password"],
             "device_id": env.device_id,
+            # Production tokens never expire unless the login is refreshable;
+            # a refreshable one lapses after 24 hours, so the token this run
+            # leaves behind (the device is never logged out) dies on its own.
             "refresh_token": True,
         }
     ).encode()

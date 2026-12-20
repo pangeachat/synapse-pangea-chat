@@ -105,6 +105,7 @@ from synapse_pangea_chat.moderation.incidents import (
 from synapse_pangea_chat.moderation.log_safety import (
     error_site,
     new_digest_key,
+    report_failure,
     scrub_reachable_handlers,
     scrubbing_logger,
     sender_digest,
@@ -1087,6 +1088,12 @@ class ChatModeration:
                 error_site(exc),
                 type(exc).__name__,
             )
+            report_failure(
+                "moderation.tier1.failed",
+                "tier1 pre-filter failed; the message was let through to Tier 2",
+                exc,
+                level="warning",
+            )
             return NOT_SPAM
 
     def _record_block(self, event: EventBase, rule: str, text: str) -> None:
@@ -1232,6 +1239,11 @@ class ChatModeration:
                 error_site(exc),
                 type(exc).__name__,
             )
+            report_failure(
+                "moderation.tier2.dispatch_failed",
+                "tier2 dispatch failed; the message will not be checked",
+                exc,
+            )
 
     @staticmethod
     def _room_has_activity_plan(
@@ -1349,6 +1361,11 @@ class ChatModeration:
                     job.room_id,
                     error_site(exc),
                     type(exc).__name__,
+                )
+                report_failure(
+                    "moderation.tier2.decision_failed",
+                    "tier2 decision failed; message queued for re-check",
+                    exc,
                 )
                 self._queue_recheck((job,))
 
@@ -1577,6 +1594,10 @@ class ChatModeration:
                 "no decision taken",
                 job.event_id,
                 job.room_id,
+            )
+            report_failure(
+                "moderation.tier2.unusable_verdict",
+                "tier2 flagged a message with no usable category; no decision taken",
             )
             return False
         category = _summarize_categories(categories)
@@ -1943,6 +1964,11 @@ class ChatModeration:
         )
         if claimed is None:
             metrics.record_redaction_skip("disposition_unknown")
+            report_failure(
+                "moderation.redaction.disposition_unknown",
+                "tier2 will not redact a flagged message: its disposition could "
+                "not be established",
+            )
             logger.warning(
                 "tier2 will not redact %s in %s: its disposition could not be "
                 "established, and an unknown disposition is never a redaction",
@@ -2074,6 +2100,11 @@ class ChatModeration:
             # it is not redacted, so the send did not happen and the claim
             # would otherwise turn a transient failure into a permanent one.
             metrics.record_redaction_failure(cause)
+            report_failure(
+                "moderation.redaction.failed",
+                "tier2 redaction did not land; the flagged message stays up",
+                counts={"cause": cause},
+            )
             await disposition.release_redaction_claim(job.event_id, claim_id)
             return
         if landed is True:
@@ -2189,6 +2220,12 @@ class ChatModeration:
                 error_site(exc),
                 type(exc).__name__,
             )
+            report_failure(
+                "moderation.redaction.lookup_failed",
+                "tier2 could not re-read a flagged message before redacting; "
+                "it stays up",
+                exc,
+            )
             return "lookup_failed"
         if existing is None:
             metrics.record_redaction_skip("event_missing")
@@ -2289,6 +2326,11 @@ class ChatModeration:
                     error_site(exc),
                     type(exc).__name__,
                 )
+                report_failure(
+                    "moderation.recheck.read_failed",
+                    "tier2 could not read the re-check list",
+                    exc,
+                )
                 return
             for event_id, room_id, queued_at_ms in rows:
                 try:
@@ -2333,6 +2375,10 @@ class ChatModeration:
                 event_id,
                 room_id,
                 MAX_AGE_SECONDS // 86400,
+            )
+            report_failure(
+                "moderation.recheck.expired",
+                "tier2 gave up re-checking a message; it was never checked",
             )
             return
         if self._breaker is not None and self._breaker.is_shedding():

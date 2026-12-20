@@ -76,6 +76,12 @@ async def course_admins(api, space_id) -> FrozenSet[str]:
             (EventTypes.Member, None),
         ],
     )
+    return course_admins_in(api, state)
+
+
+def course_admins_in(api, state) -> FrozenSet[str]:
+    """``course_admins`` over a given state: the room's, or one a change
+    would make."""
     return frozenset(
         user_id
         for user_id in joined_local_instructors(api, state)

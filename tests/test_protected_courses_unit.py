@@ -119,18 +119,108 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         ]
 
 
+class TestManagedStudentCannotLeave(_Base):
+    """A managed student cannot leave the course that manages them; support
+    removes them instead, and deleting the account still parts it from the
+    course (managed-accounts.instructions.md)."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.rules = ProtectedRules(self.h.api, self.store, self.h.admins)
+        self.deactivated: set = set()
+
+        async def deactivated(user_id: str) -> bool:
+            return user_id in self.deactivated
+
+        self.h.main.get_user_deactivated_status = deactivated
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="email", joined_at_ms=1, now_ms=2
+        )
+
+    async def allowed(
+        self, e: Any, *, protected: bool = True, joined: bool = True
+    ) -> bool:
+        given = state(protected)
+        if joined:
+            given[("m.room.member", e.state_key)] = member(e.state_key, "join")
+        ok, replacement = await self.rules.check_event_allowed(e, given)
+        self.assertIsNone(replacement)
+        return ok
+
+    async def test_their_own_leave_is_refused(self):
+        self.assertFalse(await self.allowed(member(STUDENT, "leave")))
+
+    async def test_what_is_still_allowed(self):
+        # Removed by an admin or support, an unmanaged member, a course that
+        # is not Protected, withdrawing a knock, and the module's own write.
+        self.assertTrue(await self.allowed(member(STUDENT, "leave", sender=TEACHER)))
+        self.assertTrue(await self.allowed(member(OTHER, "leave")))
+        self.assertTrue(await self.allowed(member(STUDENT, "leave"), protected=False))
+        self.assertTrue(await self.allowed(member(STUDENT, "leave"), joined=False))
+        with module_write():
+            self.assertTrue(await self.allowed(member(STUDENT, "leave")))
+
+    async def test_a_deleted_account_leaves(self):
+        self.deactivated.add(STUDENT)
+        self.assertTrue(await self.allowed(member(STUDENT, "leave")))
+
+    async def test_an_admin_or_a_graduate_leaves(self):
+        self.h.admins.admins.add((ROOM, STUDENT))
+        self.assertTrue(await self.allowed(member(STUDENT, "leave")))
+        self.h.admins.admins.discard((ROOM, STUDENT))
+        await self.store.graduate(ROOM, [STUDENT], TEACHER, 3)
+        self.assertTrue(await self.allowed(member(STUDENT, "leave")))
+
+    async def test_an_unreadable_record_refuses(self):
+        async def broken(*_: Any) -> None:
+            raise RuntimeError("db down")
+
+        self.store.managed_record = broken  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            await self.allowed(member(STUDENT, "leave"))
+
+
 class TestManagementContent(unittest.TestCase):
     def test_defaults_outside_off_in_course_on_and_malformed_values_ignored(self):
         self.assertEqual(
             management({"protected": "yes", "outside": {"dms": 1, "calls": True}}),
             {
                 "protected": False,
-                "outside": {"other_courses": False, "dms": False, "calls": True},
-                "in_course": {"other_courses": True, "dms": True, "calls": True},
+                "outside": {
+                    "other_courses": False,
+                    "dms": False,
+                    "calls": True,
+                    "media": True,
+                },
+                "in_course": {
+                    "other_courses": True,
+                    "dms": True,
+                    "calls": True,
+                    "media": True,
+                },
             },
         )
         self.assertTrue(management(PROTECTED)["protected"])
         self.assertFalse(management(None)["protected"])
+
+    def test_media_is_on_in_both_groups_unless_the_event_turns_it_off(self):
+        # A course Protected before the media controls has no key: on, both
+        # outside and in the course, unlike the other outside controls.
+        view = management(PROTECTED)
+        self.assertEqual(
+            (view["outside"]["media"], view["in_course"]["media"]), (True, True)
+        )
+        self.assertNotIn("media", view)
+        view = management(
+            {
+                "protected": True,
+                "outside": {"media": False},
+                "in_course": {"media": "no"},
+            }
+        )
+        self.assertEqual(
+            (view["outside"]["media"], view["in_course"]["media"]), (False, True)
+        )
 
 
 class TestRules(_Base):
@@ -281,6 +371,23 @@ class TestJoinRecords(_Base):
         )
         # Starting management gives back anything graduation took.
         self.assertEqual(self.regained, [(ROOM, STUDENT)])
+
+    async def test_a_join_lets_a_late_admin_have_the_analytics(self):
+        """synapse#447: an admin raised while only invited is no course admin
+        at the power level change; their join is when the share reaches them."""
+        joined: List[Tuple[str, str]] = []
+        self.callback = ManagedMembership(
+            self.h.api,
+            self.store,
+            self.h.claims.unmanaged,
+            lambda room, user: None,
+            member_joined=lambda room, user: joined.append((room, user)),
+        )
+        self.events.add(member(TEACHER, "join", event_id="$tj", replaces="$code"))
+        await self.on(member(TEACHER, "join", replaces="$code"))
+        await self.on(member(TEACHER, "join", replaces="$tj"))  # a profile change
+        await self.on(member(STUDENT, "join", replaces="$code"), protected=False)
+        self.assertEqual(joined, [(ROOM, TEACHER)])
 
     async def test_a_failed_record_is_retried_once_then_reported(self):
         real, calls = self.store.start_managed, []
@@ -526,6 +633,18 @@ class TestExistingAccountConsent(_Base):
         assert record is not None
         self.assertEqual((record["status"], record["joined_via"]), ("managed", "email"))
 
+    async def test_an_account_already_managed_here_is_not_asked(self):
+        # Joined by class code first: the course already manages it, so the
+        # invitation claims at once rather than asking (and a decline could
+        # not take the student out).
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=1
+        )
+        self.h.main.membership[(ROOM, STUDENT)] = "join"
+        (inv,) = await self.h.add(INVITED)
+        status, body = await self.h.handlers.open(STUDENT, inv["invitation_id"])
+        self.assertEqual((status, body["result"]), (200, "claimed"))
+
     async def test_a_new_account_or_a_course_that_is_not_protected_claims_at_once(
         self,
     ):
@@ -592,6 +711,7 @@ class FakeApi:
         self._hs = h.api._hs
         self.sent: List[Tuple[Dict[str, Any], bool]] = []
         self.unlisted: List[str] = []
+        self.jobs: List[Any] = []
         self.joins_before_flag = False
         self.room_state: Dict[Tuple[str, str], Any] = {
             ("m.room.join_rules", ""): event(
@@ -608,6 +728,14 @@ class FakeApi:
         self.public_room_list_manager = SimpleNamespace(
             remove_room_from_public_room_list=self._unlist
         )
+
+    def run_as_background_process(self, desc: str, func: Any, *args: Any) -> None:
+        """Held until ``background`` runs it, as after the reply."""
+        self.jobs.append(func(*args))
+
+    async def background(self) -> None:
+        while self.jobs:
+            await self.jobs.pop(0)
 
     async def _unlist(self, room_id: str) -> None:
         self.unlisted.append(room_id)
@@ -744,6 +872,7 @@ class TestCourseManagementRoute(_Base):
             [
                 (None, TEACHER, "control_changed", None, "protected=on"),
                 (None, TEACHER, "control_changed", None, "outside.dms=on"),
+                (None, TEACHER, "control_changed", None, "outside.media=off"),
                 (STUDENT, TEACHER, "management_asked", "unknown", None),
             ],
         )
@@ -763,6 +892,73 @@ class TestCourseManagementRoute(_Base):
         self.assertEqual((status, body["errcode"]), (409, "ORG.PANGEA.PROTECTED_STAYS"))
         status, _ = await h.set(TEACHER, {"room_id": ROOM, "outside": {"dms": "on"}})
         self.assertEqual(status, 400)
+
+    async def test_a_course_made_protected_starts_with_outside_media_off(self):
+        h = self.handlers(True)
+        status, body = await h.set(TEACHER, {"room_id": ROOM, "protected": True})
+        self.assertEqual(status, 200, body)
+        written = self.fake.sent[-1][0]["content"]
+        self.assertEqual(
+            (written["outside"]["media"], written["in_course"]["media"]), (False, True)
+        )
+        self.assertNotIn("media", written)
+        self.assertEqual(
+            [r[4] for r in await self.ledger() if r[2] == "control_changed"],
+            ["protected=on", "outside.media=off"],
+        )
+        # Teachers turn each on and off anytime; a malformed value is refused.
+        status, body = await h.set(
+            TEACHER, {"room_id": ROOM, "outside": {"media": True}}
+        )
+        self.assertEqual((status, body["management"]["outside"]["media"]), (200, True))
+        self.assertEqual((await self.ledger())[-1][4], "outside.media=on")
+        status, body = await h.set(
+            TEACHER, {"room_id": ROOM, "in_course": {"media": False}}
+        )
+        self.assertEqual((await self.ledger())[-1][4], "in_course.media=off")
+        status, _ = await h.set(TEACHER, {"room_id": ROOM, "outside": {"media": "on"}})
+        self.assertEqual(status, 400)
+
+    async def test_media_asked_for_with_protection_is_kept(self):
+        status, body = await self.handlers(True).set(
+            TEACHER,
+            {
+                "room_id": ROOM,
+                "protected": True,
+                "outside": {"media": True},
+                "in_course": {"media": False},
+            },
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            (
+                body["management"]["outside"]["media"],
+                body["management"]["in_course"]["media"],
+            ),
+            (True, False),
+        )
+
+    async def test_an_already_protected_course_keeps_media_on(self):
+        # Protected before the control existed: no key, so on, and another
+        # control's change leaves it on.
+        self.fake.room_state[(COURSE_MANAGEMENT, "")] = event(
+            COURSE_MANAGEMENT, {"protected": True}
+        )
+        self.fake.room_state[("pangea.course_settings", "")] = event(
+            "pangea.course_settings", {"require_analytics_access": True}
+        )
+        status, body = await self.handlers(True).set(
+            TEACHER, {"room_id": ROOM, "outside": {"dms": True}}
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            (
+                body["management"]["outside"]["media"],
+                body["management"]["in_course"]["media"],
+            ),
+            (True, True),
+        )
+        self.assertFalse([r for r in await self.ledger() if "media" in (r[4] or "")])
 
     async def test_members_are_asked_after_the_flag_so_no_join_is_missed(self):
         self.fake.joins_before_flag = True
@@ -795,6 +991,16 @@ class TestCourseManagementRoute(_Base):
             "management_declined",
         )
 
+    async def test_a_student_managed_again_before_the_removal_stays(self):
+        h = self.handlers(True)
+        await h.set(TEACHER, {"room_id": ROOM, "protected": True})
+        await h.answer(STUDENT, {"room_id": ROOM, "accept": False})
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=LATER
+        )
+        await self.fake.background()
+        self.assertEqual(self.controls.removed, [])
+
     async def test_answer_members_and_team_routes(self):
         h = self.handlers(True)
         await h.set(TEACHER, {"room_id": ROOM, "protected": True})
@@ -807,12 +1013,20 @@ class TestCourseManagementRoute(_Base):
             await h.mine(OTHER), (200, {"user": OTHER, "graduations": [], "asked": []})
         )
         # Being in a Protected course means being managed: declining removes
-        # the student from the course. ``removed`` is recorded only once they
-        # are out: a removal that fails leaves the decline alone, and
-        # declining again finishes it and records it, once.
+        # the student from the course, after the reply, since a course's rooms
+        # outlast the app's wait (client#10030). ``removed`` is recorded only
+        # once they are out: a removal that fails is reported and leaves the
+        # decline alone, and declining again finishes it and records it, once.
         self.controls.fail_removal = True
-        with self.assertRaises(RuntimeError):
-            await h.answer(STUDENT, {"room_id": ROOM, "accept": False})
+        target = "synapse_pangea_chat.student_invitations.protected_api.report_failure"
+        with patch(target) as report:
+            self.assertEqual(
+                await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
+                (200, {"status": "declined"}),
+            )
+            self.assertEqual(self.controls.removed, [])  # not before the reply
+            await self.fake.background()
+        report.assert_called_once()
         self.assertEqual((await self.ledger())[-1][2], "management_declined")
         self.controls.fail_removal = False
         for _ in range(2):
@@ -820,6 +1034,7 @@ class TestCourseManagementRoute(_Base):
                 await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
                 (200, {"status": "declined"}),
             )
+            await self.fake.background()
         self.assertEqual(self.controls.removed, [(STUDENT, ROOM)] * 3)
         self.assertEqual(
             [(r[1], r[2]) for r in (await self.ledger()) if r[0] == STUDENT][-2:],

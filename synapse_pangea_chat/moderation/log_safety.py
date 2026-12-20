@@ -254,3 +254,34 @@ def error_site(exc: BaseException) -> str:
     while tb.tb_next is not None:
         tb = tb.tb_next
     return f"{os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}"
+
+
+def report_failure(
+    reason: str,
+    message: str,
+    exc: Optional[BaseException] = None,
+    *,
+    level: str = "error",
+    every_seconds: float = 900.0,
+    counts: Optional[dict] = None,
+    tags: Optional[dict] = None,
+) -> None:
+    """A Sentry event for a safety-pipeline failure that otherwise ends at a
+    warning or a metric nobody alerts on. ``reason`` is a stable code and the
+    throttle key; ``message`` is fixed text. Carries the exception's type and
+    :func:`error_site` only, never its message, and fixed ``tags`` and
+    ``counts`` only: no room, event, incident or user id, and no text a person
+    wrote."""
+    from synapse_pangea_chat.sentry_capture import capture_throttled
+
+    tags = dict(tags or {})
+    if exc is not None:
+        tags.update(error_type=type(exc).__name__, error_site=error_site(exc))
+    capture_throttled(
+        reason,
+        message,
+        level=level,
+        every_seconds=every_seconds,
+        tags=tags,
+        context=counts,
+    )
