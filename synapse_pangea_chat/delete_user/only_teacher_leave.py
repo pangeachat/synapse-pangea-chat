@@ -2,8 +2,9 @@
 below teacher (#466), as she cannot delete her account (#464,
 ``only_teacher``).
 
-Refused while no other active teacher would remain, with the body account
-delete answers: ``{"errcode": "PANGEA_ONLY_TEACHER", "error": "only_teacher"}``.
+Refused while no other active teacher would remain, and a leave also while
+no other active teacher holds the leaver's level (an owner, 150, leaving only
+admins), with the body account delete answers: ``{"errcode": "PANGEA_ONLY_TEACHER", "error": "only_teacher"}``.
 A third-party-rules ``check_event_allowed`` callback, so it covers every way
 the change is sent, not one endpoint; Synapse passes the ``SynapseError`` it
 raises on to the client. A course with no students counts: its only teacher
@@ -27,7 +28,7 @@ both get through; accepted to keep this simple (owner, #466).
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, Callable, Mapping, Optional, Tuple
 
 from synapse.api.errors import SynapseError
 
@@ -76,8 +77,17 @@ class OnlyTeacherLeave:
             if event.type == POWER_LEVELS_EVENT_TYPE
             else None
         )
+        # A leave counts only teachers at her level or above: an owner's level
+        # stays listed after she leaves, so with only admins left nobody could
+        # delete the course or make an owner. A step-down needs no such rule,
+        # as below the owner level she no longer holds the highest one.
+        counts = (
+            None
+            if after is not None
+            else _at_or_above(state, power_level(state, user_id))
+        )
         async with self._worker_locks.acquire_lock(DELETE_LOCK_NAME, DELETE_LOCK_KEY):
-            if await sole_teacher(self._api, event.room_id, user_id, after):
+            if await sole_teacher(self._api, event.room_id, user_id, after, counts):
                 raise SynapseError(
                     409,
                     ONLY_TEACHER_REASON,
@@ -106,3 +116,7 @@ class OnlyTeacherLeave:
             after = {**state, (POWER_LEVELS_EVENT_TYPE, ""): event}
             return power_level(after, sender) < COURSE_ADMIN_POWER_LEVEL
         return False
+
+
+def _at_or_above(state: StateMap, level: int) -> Callable[[str], bool]:
+    return lambda user_id: power_level(state, user_id) >= level

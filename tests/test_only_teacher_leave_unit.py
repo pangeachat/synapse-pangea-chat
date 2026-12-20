@@ -148,6 +148,36 @@ class TestOnlyTeacherLeave(IsolatedAsyncioTestCase):
             await self._check(_leave(), _state({"uuid": "p"})), (True, None)
         )
 
+    async def test_the_only_owner_may_not_leave_while_admins_stay(self) -> None:
+        # Her owner level stays listed after she leaves, so the admins left
+        # could neither delete the course nor make anyone its owner.
+        self.teachers = frozenset({ME, OTHER})
+        state = _state({"uuid": "p"})
+        state[("m.room.power_levels", "")] = _event({"users": {ME: 150, OTHER: 100}})
+        await self._assert_refused(_leave(), state)
+
+    async def test_an_owner_leaves_when_another_owner_stays(self) -> None:
+        self.teachers = frozenset({ME, OTHER})
+        state = _state({"uuid": "p"})
+        state[("m.room.power_levels", "")] = _event({"users": {ME: 150, OTHER: 150}})
+        self.assertEqual(await self._check(_leave(), state), (True, None))
+
+    async def test_an_admin_leaves_an_owned_course(self) -> None:
+        self.teachers = frozenset({ME, OTHER})
+        state = _state({"uuid": "p"})
+        state[("m.room.power_levels", "")] = _event({"users": {ME: 100, OTHER: 150}})
+        self.assertEqual(await self._check(_leave(), state), (True, None))
+
+    async def test_the_only_owner_may_step_down_to_admin(self) -> None:
+        # Below the owner level she is no longer the course's highest, so the
+        # admins can still delete it: only her leave is refused.
+        self.teachers = frozenset({ME, OTHER})
+        state = _state({"uuid": "p"})
+        state[("m.room.power_levels", "")] = _event({"users": {ME: 150, OTHER: 100}})
+        self.assertEqual(
+            await self._check(_power({ME: 100, OTHER: 100}), state), (True, None)
+        )
+
     async def test_the_only_teacher_may_not_step_down(self) -> None:
         await self._assert_refused(_power({ME: 50}), _state({"uuid": "p"}))
         self.assertEqual(self.locks.taken, [(DELETE_LOCK_NAME, DELETE_LOCK_KEY)])

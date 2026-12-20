@@ -12,7 +12,7 @@ another worker the cached answer can trail a delete that just finished.
 
 from __future__ import annotations
 
-from typing import Any, Collection, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Collection, List, Mapping, Optional, Set, Tuple
 
 from synapse.storage.database import make_in_list_sql_clause
 
@@ -83,12 +83,14 @@ async def sole_teacher(
     course_id: str,
     user_id: str,
     after: Optional[Mapping[Tuple[str, str], Any]] = None,
+    counts: Optional[Callable[[str], bool]] = None,
 ) -> bool:
     """Whether ``user_id`` teaches the course ``course_id`` with no other
     active teacher. The caller has checked the room is a course. ``after``
     is the state a change would make, to count the teachers it would leave
     (a teacher handing over in one power-levels change), rather than those
-    the room has now; ``user_id`` is then judged a teacher by the caller."""
+    the room has now; ``user_id`` is then judged a teacher by the caller.
+    ``counts``, when given, narrows which other teachers count."""
     if after is not None:
         others = course_admins_in(api, after) - {user_id}
     else:
@@ -96,5 +98,7 @@ async def sole_teacher(
         if user_id not in teachers:
             return False
         others = teachers - {user_id}
+    if counts is not None:
+        others = frozenset(other for other in others if counts(other))
     store = api._hs.get_datastores().main
     return not others or others <= await deactivated(store, others)
