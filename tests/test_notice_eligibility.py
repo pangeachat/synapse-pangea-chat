@@ -263,7 +263,7 @@ class TestBotFillsOpenSeat(unittest.IsolatedAsyncioTestCase):
             )
             for key, role in roles.items()
         }
-        members = {**members, **{reader: "join" for reader in readers}}
+        members = {**members, **dict.fromkeys(readers, "join")}
         state = {
             ("pangea.activity_plan", ""): SimpleNamespace(
                 content={

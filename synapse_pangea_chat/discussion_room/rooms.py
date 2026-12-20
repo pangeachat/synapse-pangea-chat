@@ -387,7 +387,7 @@ def discussion_power_levels(bot_user_id: str, admins: FrozenSet[str]) -> Dict[st
     students, nothing more. Only the server (as the bot) writes the plan and
     the seats. Differs from the client's roleplay ``RoomDefaults`` on
     purpose: no student owns the room."""
-    users: Dict[str, int] = {admin: ADMIN_POWER_LEVEL for admin in admins}
+    users: Dict[str, int] = dict.fromkeys(admins, ADMIN_POWER_LEVEL)
     users[bot_user_id] = BOT_POWER_LEVEL
     return {
         "ban": 50,

@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 import requests
@@ -112,7 +112,7 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
         copy: Optional[Dict[str, Any]] = None,
         mode: Optional[Dict[str, Any]] = None,
     ) -> str:
-        initial_state = [
+        initial_state: List[Dict[str, Any]] = [
             {"type": "pangea.course_plan", "state_key": "", "content": {"uuid": "q"}}
         ]
         for event_type, content in ((_COPY, copy), (_MODE, mode)):

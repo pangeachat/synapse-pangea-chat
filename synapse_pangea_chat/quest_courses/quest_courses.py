@@ -396,7 +396,7 @@ class QuestCoursesStore:
             """,
             *args,
         )
-        counts = {room: 0 for room in room_ids}
+        counts = dict.fromkeys(room_ids, 0)
         counts.update({room: int(count) for room, count in rows})
         return counts
 

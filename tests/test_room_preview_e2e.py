@@ -315,7 +315,7 @@ class TestRoomPreview(RoomPreviewEndpointMixin, BaseSynapseE2ETest):
         # that embeds the full plan body alongside the reference keys; the
         # preview must project it to only the reference (activity_id,
         # version_id, source_course_id) and strip the embedded body.
-        activity_plan_data = {
+        activity_plan_data: Dict[str, Any] = {
             "activity_id": "act-123",
             "version_id": "0123456789abcdef0123456789abcdef",
             "source_course_id": "!course:my.domain.name",
@@ -337,7 +337,7 @@ class TestRoomPreview(RoomPreviewEndpointMixin, BaseSynapseE2ETest):
         self.assertEqual(plan_response.status_code, 200)
 
         # Add pangea.activity_roles state event
-        activity_roles_data = {
+        activity_roles_data: Dict[str, Any] = {
             "roles": {
                 "@admin_user:my.domain.name": {
                     "role": "facilitator",

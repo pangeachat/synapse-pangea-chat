@@ -146,7 +146,7 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         plan: Dict[str, Any] = {"activity_id": activity, "mode": mode}
         if course is not None:
             plan["source_course_id"] = course
-        body = {
+        body: Dict[str, Any] = {
             "visibility": "private",
             "preset": "private_chat",
             "invite": invite or [],
@@ -574,8 +574,8 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         self.assertTrue(ahead["resync"])
         bad = self.call("changes", admin, {"since": "x"})
         self.assertEqual(bad.status_code, 400, bad.text)
-        other = self.call("changes", admin, {"since": "elsewhere.org/5"})
-        self.assertEqual(other.status_code, 409, other.text)
+        moved = self.call("changes", admin, {"since": "elsewhere.org/5"})
+        self.assertEqual(moved.status_code, 409, moved.text)
 
     # -- course Can-Do lists --
 

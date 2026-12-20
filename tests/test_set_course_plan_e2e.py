@@ -119,29 +119,28 @@ class TestSetCoursePlanEndpoint(BaseSynapseE2ETest):
         topic: str = "Old text",
         can_do_list: Optional[Dict[str, Any]] = None,
     ) -> str:
+        body: Dict[str, Any] = {
+            "visibility": "private",
+            "preset": "private_chat",
+            "name": name,
+            "topic": topic,
+            "creation_content": {"type": "m.space"},
+            "initial_state": [{"type": _COURSE_PLAN, "state_key": "", "content": plan}]
+            + (
+                [
+                    {
+                        "type": _CAN_DO_LIST_EVENT,
+                        "state_key": "",
+                        "content": can_do_list,
+                    }
+                ]
+                if can_do_list is not None
+                else []
+            ),
+        }
         resp = requests.post(
             f"{self.server_url}/_matrix/client/v3/createRoom",
-            json={
-                "visibility": "private",
-                "preset": "private_chat",
-                "name": name,
-                "topic": topic,
-                "creation_content": {"type": "m.space"},
-                "initial_state": [
-                    {"type": _COURSE_PLAN, "state_key": "", "content": plan}
-                ]
-                + (
-                    [
-                        {
-                            "type": _CAN_DO_LIST_EVENT,
-                            "state_key": "",
-                            "content": can_do_list,
-                        }
-                    ]
-                    if can_do_list is not None
-                    else []
-                ),
-            },
+            json=body,
             headers={"Authorization": f"Bearer {access_token}"},
         )
         self.assertEqual(resp.status_code, 200, resp.text)

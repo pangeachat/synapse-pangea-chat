@@ -165,7 +165,7 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
                 "power_level_content_override": {
                     "events": {
                         "m.space.child": 0,
-                        **{event_type: 0 for event_type in member_events},
+                        **dict.fromkeys(member_events, 0),
                     }
                 },
                 "initial_state": [

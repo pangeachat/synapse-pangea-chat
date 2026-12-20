@@ -209,7 +209,7 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
         before = {name: self._current(admin, *key) for name, key in mine.items()}
 
         # Only server admins may call it.
-        body = {"can_do_map": can_do_map, "dry_run": True}
+        body: Dict[str, Any] = {"can_do_map": can_do_map, "dry_run": True}
         resp = requests.post(f"{self.server_url}{_PATH}", json=body)
         self.assertEqual(resp.status_code, 401)
         resp = requests.post(
