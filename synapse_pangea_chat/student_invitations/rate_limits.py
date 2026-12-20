@@ -54,6 +54,9 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     # A suspended student's messages to a course admin or support; Synapse's
     # own message limit applies too.
     "course_management_suspended_message": (10, 60),
+    # A course admin's teacher invitations (email_invite.teacher_invitations),
+    # per caller: invite, list and withdraw share it.
+    "course_teacher_invitations": (30, 60),
     # Canvas (CONTRACTS C5 L1-L2, C2 T10-T11). The link step may come without
     # a token (a bound ticket), so it counts per client IP.
     "lti_link": (30, 60),
