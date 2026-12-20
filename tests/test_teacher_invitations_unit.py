@@ -184,6 +184,7 @@ class TestInvite(_TeacherBase):
         does not."""
         for operator_key, room, email, revoke, blocked in (
             ("instructor:same", ROOM, EMAIL.title(), False, True),
+            ("instructor:claiming", ROOM, EMAIL, False, True),
             ("instructor:other-room", "!other:x", EMAIL, False, False),
             ("instructor:withdrawn", ROOM, EMAIL, True, False),
         ):
@@ -199,6 +200,9 @@ class TestInvite(_TeacherBase):
                 )
                 if revoke:
                     await self.invitations.revoke(ident)
+                if operator_key == "instructor:claiming":
+                    # Being claimed: still open until the claim completes.
+                    await self.invitations.reserve_creation(ident, TEACHER)
                 status, answer = await self._invite()
                 if blocked:
                     self.assertEqual(status, 409, answer)
