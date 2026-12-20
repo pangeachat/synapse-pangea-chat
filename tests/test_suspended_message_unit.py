@@ -291,7 +291,7 @@ class TestSuspendedMessage(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_failed_read_sends_nothing(self) -> None:
         self.rooms.fail = True
-        with self.assertLogs(LOGGER, logging.ERROR) as logs:
+        with self.assertLogs(LOGGER, logging.WARNING) as logs:
             result = await self.send(self.body())
         self.assertEqual(result[0], 503)
         self.assertEqual(self.sender.sent, [])
@@ -321,7 +321,7 @@ class TestSuspendedMessage(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_failed_send_is_unavailable(self) -> None:
         self.sender.error = RuntimeError(f"lost {STUDENT} in {DM}")
-        with self.assertLogs(LOGGER, logging.ERROR) as logs:
+        with self.assertLogs(LOGGER, logging.WARNING) as logs:
             result = await self.send(self.body())
         self.assertEqual(result[0], 503)
         self.assertNoIds(logs.output)
@@ -464,7 +464,7 @@ class TestRoomRecheckedAtSend(TestSuspendedMessage):
     async def test_the_flight_ends_with_the_send(self) -> None:
         await self.send(self.body())
         self.sender.error = RuntimeError("down")
-        with self.assertLogs(LOGGER, logging.ERROR):
+        with self.assertLogs(LOGGER, logging.WARNING):
             await self.send(self.body(txn_id="t2"))
         self.assertEqual(self.messages._in_flight, {})
 

@@ -31,9 +31,9 @@ def _detail(fields: Any) -> str:
 
 def report(message: str, level: str = "warning", /, **fields: Any) -> None:
     """A path that skipped, defaulted or left something unmoved; ``level`` is
-    "warning" or "error"."""
-    logger.log(
-        logging.ERROR if level == "error" else logging.WARNING,
+    "warning" or "error". Logged at WARNING either way: an ERROR record would
+    be a second Sentry event through Synapse's logging integration."""
+    logger.warning(
         "%s %s",
         message,
         _detail(fields),

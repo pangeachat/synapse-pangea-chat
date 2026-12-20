@@ -350,7 +350,7 @@ class _EndpointHarness(unittest.IsolatedAsyncioTestCase):
         **extra: Any,
     ) -> Dict[str, Any]:
         with (
-            self.assertLogs(module.logger, level="ERROR"),
+            self.assertLogs(module.logger, level="WARNING"),
             patch(
                 "synapse_pangea_chat.email_invite.course_missions.capture_message"
             ) as capture,
@@ -436,7 +436,7 @@ class TestEndpoint(_EndpointHarness):
             return_value=BuiltCourseMissions(self._BUILT, [], ["lo"])
         )
 
-        with self.assertLogs(module.logger, level="ERROR"):
+        with self.assertLogs(module.logger, level="WARNING"):
             status, body = await self._post(endpoint)
 
         self.assertEqual(status, 502)
@@ -542,7 +542,7 @@ class TestEndpoint(_EndpointHarness):
             403, "User @teacher:test not in room !space:test"
         )
 
-        with self.assertLogs(module.logger, level="ERROR") as logs:
+        with self.assertLogs(module.logger, level="WARNING") as logs:
             status, body = await self._post(endpoint)
 
         self.assertEqual(status, 409)
@@ -559,7 +559,7 @@ class TestEndpoint(_EndpointHarness):
             AuthError(403, "You don't have permission to post that to the room"),
         ]
 
-        with self.assertLogs(module.logger, level="ERROR"):
+        with self.assertLogs(module.logger, level="WARNING"):
             status, body = await self._post(endpoint)
 
         self.assertEqual(status, 409)
@@ -957,7 +957,7 @@ class TestReplaceKeepingProgress(_ReplacingHarness):
                     ["lo-a: Can-Do dropped"],
                 ),
             ),
-            self.assertLogs(module.logger, level="ERROR"),
+            self.assertLogs(module.logger, level="WARNING"),
         ):
             status, body = await self._post(
                 endpoint,

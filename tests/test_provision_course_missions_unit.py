@@ -144,7 +144,7 @@ class TestProvisionCanDoList(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_read_is_logged_without_sentry(self) -> None:
         with self.assertLogs(
             "synapse.module.synapse_pangea_chat.email_invite.course_missions",
-            "ERROR",
+            "WARNING",
         ) as logs:
             await self._claim(CourseMissionsError(QUEST_NOT_FOUND))
 

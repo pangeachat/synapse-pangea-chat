@@ -1143,7 +1143,7 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
                     ) as capture,
                     self.assertLogs(
                         "synapse.module.synapse_pangea_chat.notice_delivery.deliver",
-                        level="ERROR",
+                        level="WARNING",
                     ),
                 ):
                     result = await handler.deliver(self._body())
@@ -1210,7 +1210,7 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
             patch(
                 "synapse_pangea_chat.notice_delivery.deliver.capture_exception"
             ) as capture,
-            self.assertLogs(level="ERROR"),
+            self.assertLogs(level="WARNING"),
         ):
             result = await handler.deliver(self._body())
         self.assertEqual(result["channel"], CHANNEL_NONE)

@@ -99,7 +99,7 @@ class InstructorInvitationAPI(Resource):
                 request, error.code, error.error_dict(None), send_cors=True
             )
         except Exception as error:
-            logger.error(
+            logger.warning(
                 "Instructor invitation request failed: %s", type(error).__name__
             )
             _capture_exception(

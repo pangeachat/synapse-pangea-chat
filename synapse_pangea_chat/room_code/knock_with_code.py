@@ -487,7 +487,7 @@ class KnockWithCode(Resource):
                     # lists, which clients render as "code not found"
                     # (issue #197).
                     failed_rooms.append(match.room_id)
-                    logger.error(
+                    logger.warning(
                         f"Error sending knock with code to {match.room_id}: {e}"
                     )
                     _capture_exception(e)
@@ -609,7 +609,7 @@ class KnockWithCode(Resource):
                 _capture_exception(e)
             respond_with_json(request, e.code, e.error_dict(None), send_cors=True)
         except Exception as e:
-            logger.error(f"Error processing request: {e}")
+            logger.warning(f"Error processing request: {e}")
             _capture_exception(e)
             respond_with_json(
                 request,

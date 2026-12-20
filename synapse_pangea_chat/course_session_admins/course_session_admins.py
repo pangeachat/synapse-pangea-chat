@@ -240,10 +240,11 @@ class CourseSessionAdmins:
                 )
         except Exception as e:
             # A failure here must never reject or delay the event itself.
-            logger.exception(
+            logger.warning(
                 "course_session_admins hook failed for %s in %s",
                 event.event_id,
                 event.room_id,
+                exc_info=True,
             )
             _capture_exception(e)
 
@@ -634,7 +635,7 @@ class BackfillCourseSessionAdmins(Resource):
                 send_cors=True,
             )
         except Exception as e:
-            logger.exception("Error backfilling course session admins")
+            logger.warning("Error backfilling course session admins", exc_info=True)
             _capture_exception(e)
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True

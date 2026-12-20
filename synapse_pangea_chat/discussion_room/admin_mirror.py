@@ -63,8 +63,10 @@ class DiscussionAdminMirror:
                 self._in_background(self.sync_member, event.room_id, event.state_key)
         except Exception as e:
             # A failure here must never reject or delay the event itself.
-            logger.exception(
-                "discussion admin mirror hook failed for %s", event.room_id
+            logger.warning(
+                "discussion admin mirror hook failed for %s",
+                event.room_id,
+                exc_info=True,
             )
             capture_exception(e)
 
@@ -82,7 +84,7 @@ class DiscussionAdminMirror:
         try:
             await func(*args)
         except Exception as e:
-            logger.exception("discussion admin mirror failed for %s", args)
+            logger.warning("discussion admin mirror failed for %s", args, exc_info=True)
             capture_exception(e)
 
     async def sync_member(self, room_id: str, user_id: str) -> None:

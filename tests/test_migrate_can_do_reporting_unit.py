@@ -30,7 +30,7 @@ class TestReport(unittest.TestCase):
         sentry = mock.Mock()
         with (
             mock.patch.object(reporting, "sentry_sdk", sentry),
-            self.assertLogs(reporting.logger, "ERROR") as logs,
+            self.assertLogs(reporting.logger, "WARNING") as logs,
         ):
             reporting.report_failure(
                 "migrate_course_can_dos: a write failed",
