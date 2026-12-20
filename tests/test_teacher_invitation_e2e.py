@@ -21,6 +21,9 @@ from urllib.parse import quote
 
 import requests
 
+from synapse_pangea_chat.email_invite.course_space_defaults import (
+    COURSE_OWNER_POWER_LEVEL,
+)
 from synapse_pangea_chat.email_invite.teacher_invitations import TICK_SECONDS
 from tests.base_e2e import BaseSynapseE2ETest
 from tests.mock_cms_server import MockCmsServer
@@ -180,7 +183,7 @@ class TestTeacherInvitationE2E(TeacherInvitationCase):
         self.assertEqual(claimed.status_code, 200, claimed.text)
         levels = self._power_levels(owner, room_id)
         self.assertEqual(levels["users"].get(colleague_id), 100)
-        self.assertEqual(levels["users"].get(owner_id), 100)
+        self.assertEqual(levels["users"].get(owner_id), COURSE_OWNER_POWER_LEVEL)
 
         # Claimed: no longer waiting, and now a course admin who may invite too.
         waiting = self._get(
@@ -251,7 +254,7 @@ class TestTeacherInvitationE2E(TeacherInvitationCase):
         self.assertIn(room_id, self._joined_rooms(colleague))
         levels = self._power_levels(colleague, room_id)
         self.assertEqual(levels["users"].get(colleague_id), 100)
-        self.assertEqual(levels["users"].get(owner_id), 100)
+        self.assertEqual(levels["users"].get(owner_id), COURSE_OWNER_POWER_LEVEL)
         status = self._get(
             f"/_synapse/client/pangea/v2/course_invitations/{ident}", bot
         )
@@ -306,7 +309,7 @@ class TestTeacherInvitationE2E(TeacherInvitationCase):
         self.assertNotIn(room_id, self._joined_rooms(colleague))
         levels = self._power_levels(owner, room_id)
         self.assertNotIn(colleague_id, levels["users"])
-        self.assertEqual(levels["users"].get(owner_id), 100)
+        self.assertEqual(levels["users"].get(owner_id), COURSE_OWNER_POWER_LEVEL)
         status = self._get(
             f"/_synapse/client/pangea/v2/course_invitations/{ident}", bot
         )
