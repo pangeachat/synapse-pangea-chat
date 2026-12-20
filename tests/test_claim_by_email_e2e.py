@@ -7,6 +7,9 @@ from urllib.parse import quote
 
 import requests
 
+from synapse_pangea_chat.email_invite.course_space_defaults import (
+    COURSE_OWNER_POWER_LEVEL,
+)
 from tests.base_e2e import BaseSynapseE2ETest
 from tests.mock_cms_server import MockCmsServer
 from tests.smtp_sink import SmtpSink, body_text
@@ -115,7 +118,8 @@ class TestClaimByEmailE2E(ClaimByEmailHelpers, BaseSynapseE2ETest):
             + "/state/m.room.power_levels",
             tokens["teacher"],
         ).json()
-        self.assertEqual(power["users"][users["teacher"]], 100)
+        # The claimant is the new course's owner (admin-dash#584).
+        self.assertEqual(power["users"][users["teacher"]], COURSE_OWNER_POWER_LEVEL)
         # The claim email goes to the claiming account's own confirmed address,
         # which here is the requesting address as the account holds it.
         self.assertIsNotNone(self.sink.wait_for(verified, "Get ready for class"))

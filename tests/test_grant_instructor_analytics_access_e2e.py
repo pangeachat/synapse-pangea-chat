@@ -3,6 +3,10 @@ from urllib.parse import quote
 
 import requests
 
+from synapse_pangea_chat.email_invite.course_space_defaults import (
+    COURSE_OWNER_POWER_LEVEL,
+)
+
 from .base_e2e import BaseSynapseE2ETest
 
 
@@ -43,12 +47,22 @@ class GrantInstructorAnalyticsAccessMixin:
         return f"{self.server_url}/_matrix/client/v3/join/{room_id_path}"
 
     async def _create_course_space(
-        self, instructor_token: str, *, require_analytics_access: bool
+        self,
+        instructor_token: str,
+        *,
+        require_analytics_access: bool,
+        power_users: dict[str, int] | None = None,
     ) -> str:
+        extra = (
+            {"power_level_content_override": {"users": power_users}}
+            if power_users
+            else {}
+        )
         response = requests.post(
             self._create_room_url(),
             headers=self._headers(instructor_token),
             json={
+                **extra,
                 "visibility": "public",
                 "preset": "public_chat",
                 "creation_content": {"type": "m.space"},
@@ -530,6 +544,52 @@ class TestGrantInstructorAnalyticsAccessE2E(
         )
         # TA should NOT be a member — endpoint state lookup should 404.
         self.assertEqual(ta_membership.status_code, 404, ta_membership.text)
+
+    async def test_an_owner_and_admins_are_one_cohort(self):
+        """A new course's owner sits above its admins (admin-dash#584), yet
+        both teach it: a co-teacher at admin level is granted with the owner,
+        and a TA below admin level is still left out."""
+        await self.homeserver()
+        owner_user_id, owner_token = await self.new_user("owner")
+        coteacher_user_id, coteacher_token = await self.new_user("coteacher")
+        ta_user_id, ta_token = await self.new_user("ta")
+        _, student_token = await self.new_user("student")
+
+        course_id = await self._create_course_space(
+            owner_token,
+            require_analytics_access=True,
+            power_users={owner_user_id: COURSE_OWNER_POWER_LEVEL},
+        )
+        await self._join_room(course_id, coteacher_token)
+        await self._set_user_power_level(course_id, coteacher_user_id, 100, owner_token)
+        await self._join_room(course_id, ta_token)
+        await self._set_user_power_level(course_id, ta_user_id, 50, owner_token)
+        await self._join_room(course_id, student_token)
+        analytics_room_id = await self._create_analytics_room(student_token)
+
+        response = requests.post(
+            self._endpoint(),
+            headers=self._headers(student_token),
+            json={
+                "mx_course_id": course_id,
+                "mx_analytics_room_id": analytics_room_id,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["errors"], [])
+        self.assertEqual(
+            sorted(entry["user_id"] for entry in response.json()["instructors_joined"]),
+            sorted([owner_user_id, coteacher_user_id]),
+        )
+        for user_id in (owner_user_id, coteacher_user_id):
+            self.assertEqual(
+                await self._membership(analytics_room_id, user_id, student_token),
+                "join",
+            )
+        self.assertIsNone(
+            await self._membership(analytics_room_id, ta_user_id, student_token)
+        )
 
     async def test_400_for_invalid_room_ids(self):
         await self.homeserver()
