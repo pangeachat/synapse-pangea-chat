@@ -179,11 +179,9 @@ class LtiStore:
         await self.ensure()
 
         def select(txn: Any) -> List[dict]:
-            txn.execute(
-                """SELECT platform_id, issuer, client_id, product_family, state,
+            txn.execute("""SELECT platform_id, issuer, client_id, product_family, state,
                 registered_at_ms, approved_at_ms, approved_by
-                FROM lti_platform ORDER BY registered_at_ms, platform_id"""
-            )
+                FROM lti_platform ORDER BY registered_at_ms, platform_id""")
             rows = txn.fetchall()
             txn.execute(
                 "SELECT platform_id, deployment_id FROM lti_deployment"

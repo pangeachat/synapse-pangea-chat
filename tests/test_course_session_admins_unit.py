@@ -371,9 +371,10 @@ class TestJoinAdminsRaisesEachJoinedAdmin(unittest.TestCase):
         module = self._module()
         module._raise_to_invite_level = AsyncMock(side_effect=RuntimeError("nope"))
         capture = Mock()
-        with patch.object(
-            course_session_admins, "_capture_exception", capture
-        ), self.assertLogs(course_session_admins.logger, "WARNING") as logs:
+        with (
+            patch.object(course_session_admins, "_capture_exception", capture),
+            self.assertLogs(course_session_admins.logger, "WARNING") as logs,
+        ):
             joined = asyncio.run(module.join_admins(SPACE, ROOM))
         self.assertEqual(joined, [TEACHER])
         self.assertTrue(any("power level failed" in line for line in logs.output))
@@ -645,11 +646,14 @@ class TestBackfillRunsOnlyOnThePushRulesWriter(unittest.TestCase):
         resource = course_session_admins.BackfillCourseSessionAdmins(api, module)
         resource._auth = Mock(get_user_by_req=AsyncMock(return_value=Mock()))
         respond = Mock()
-        with patch.object(
-            course_session_admins,
-            "extract_body_json",
-            AsyncMock(return_value={"room_id": SPACE}),
-        ), patch.object(course_session_admins, "respond_with_json", respond):
+        with (
+            patch.object(
+                course_session_admins,
+                "extract_body_json",
+                AsyncMock(return_value={"room_id": SPACE}),
+            ),
+            patch.object(course_session_admins, "respond_with_json", respond),
+        ):
             asyncio.run(resource._async_render_POST(Mock()))
         return SimpleNamespace(api=api, module=module, code=respond.call_args.args[1])
 

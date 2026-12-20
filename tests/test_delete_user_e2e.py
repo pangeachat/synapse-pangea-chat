@@ -1,5 +1,5 @@
 import asyncio
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 import requests
@@ -426,7 +426,7 @@ class _CourseHelpers:
         return {"Authorization": f"Bearer {token}"}
 
     def _create_course(self, token: str, plan: Optional[Dict[str, Any]] = None) -> str:
-        initial_state = []
+        initial_state: List[Dict[str, Any]] = []
         if plan is not None:
             initial_state.append(
                 {"type": "pangea.course_plan", "state_key": "", "content": plan}

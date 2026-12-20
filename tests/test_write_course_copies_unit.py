@@ -182,7 +182,7 @@ class TestHowTheAppReadsTheRecord(unittest.TestCase):
             "removed ids not a list": mission(removed_activity_ids="a1"),
             "note over 280": mission(note="x" * 281),
             # Dart counts UTF-16 code units: each of these emoji is two.
-            "note over 280 in UTF-16": mission(note="\U0001F600" * 141),
+            "note over 280 in UTF-16": mission(note="\U0001f600" * 141),
             "lone surrogates over 280": mission(note="\ud800" * 281),
             "due date with no offset": mission(due_at="2026-01-01T00:00:00"),
             "due date only a date": mission(due_at="2026-01-01Z"),
@@ -209,7 +209,7 @@ class TestHowTheAppReadsTheRecord(unittest.TestCase):
             "note of 140 two-unit emoji": {
                 **VALID_LIST,
                 "missions": [
-                    {"lo_id": "lo1", "activity_ids": [], "note": "\U0001F600" * 140}
+                    {"lo_id": "lo1", "activity_ids": [], "note": "\U0001f600" * 140}
                 ],
             },
             "every optional field": {
@@ -274,9 +274,12 @@ class TestWriteCourseCopies(unittest.TestCase):
             return (200, {"state": state}) if state is not None else (500, {})
 
         out = io.StringIO()
-        with mock.patch.object(script, "_call", side_effect=call), mock.patch.object(
-            script, "walk_spaces", return_value=iter(rooms)
-        ), mock.patch.object(script.time, "sleep"), redirect_stdout(out):
+        with (
+            mock.patch.object(script, "_call", side_effect=call),
+            mock.patch.object(script, "walk_spaces", return_value=iter(rooms)),
+            mock.patch.object(script.time, "sleep"),
+            redirect_stdout(out),
+        ):
             code = script.run(HS, "t", commit, undo_out=undo_out)
         return code, posts, out.getvalue()
 
@@ -423,12 +426,11 @@ class TestWriteCourseCopies(unittest.TestCase):
                 script.main(["--homeserver", "https://matrix.pangea.chat"])
 
     def test_undo_out_is_passed_to_the_backfill(self) -> None:
-        with mock.patch.dict(
-            os.environ, {"MATRIX_ADMIN_TOKEN": "t"}
-        ), mock.patch.object(script, "run", return_value=0) as run, mock.patch(
-            "builtins.open", mock.mock_open()
-        ), redirect_stdout(
-            io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"MATRIX_ADMIN_TOKEN": "t"}),
+            mock.patch.object(script, "run", return_value=0) as run,
+            mock.patch("builtins.open", mock.mock_open()),
+            redirect_stdout(io.StringIO()),
         ):
             script.main(["--homeserver", HS, "--commit", "--undo-out", "u.txt"])
         self.assertIsNotNone(run.call_args.kwargs["undo_out"])
@@ -469,9 +471,14 @@ class TestReplaceListedRooms(unittest.TestCase):
             return (200, {"state": state}) if state is not None else (500, {})
 
         out = io.StringIO()
-        with mock.patch.object(script, "_call", side_effect=call), mock.patch.object(
-            script, "walk_spaces", side_effect=AssertionError("no walk")
-        ), mock.patch.object(script.time, "sleep"), redirect_stdout(out):
+        with (
+            mock.patch.object(script, "_call", side_effect=call),
+            mock.patch.object(
+                script, "walk_spaces", side_effect=AssertionError("no walk")
+            ),
+            mock.patch.object(script.time, "sleep"),
+            redirect_stdout(out),
+        ):
             code = script.run_replace(HS, "t", script.parse_rooms(file_text), commit)
         return code, posts, out.getvalue()
 
@@ -632,9 +639,11 @@ class TestReplaceKeepingProgress(unittest.TestCase):
 
         out = io.StringIO()
         undo = io.StringIO()
-        with mock.patch.object(script, "_call", side_effect=call), mock.patch.object(
-            script.time, "sleep"
-        ), redirect_stdout(out):
+        with (
+            mock.patch.object(script, "_call", side_effect=call),
+            mock.patch.object(script.time, "sleep"),
+            redirect_stdout(out),
+        ):
             code = script.run_replace(
                 HS,
                 "t",
@@ -748,9 +757,11 @@ class TestUndo(unittest.TestCase):
             return (200, {"state": _space("q1", has_list=True)})
 
         out = io.StringIO()
-        with mock.patch.object(script, "_call", side_effect=call), mock.patch.object(
-            script.time, "sleep"
-        ), redirect_stdout(out):
+        with (
+            mock.patch.object(script, "_call", side_effect=call),
+            mock.patch.object(script.time, "sleep"),
+            redirect_stdout(out),
+        ):
             code = script.run_undo(HS, "t", [("!a:x", "$merged", "$e1")], False)
 
         self.assertEqual(code, 0)

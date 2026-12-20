@@ -84,8 +84,7 @@ class NoticeSchedule:
                 # IF NOT EXISTS alone can race PostgreSQL's catalog creation
                 # when several processes initialize a newly deployed module.
                 txn.execute("SELECT pg_advisory_xact_lock(741882936)")
-            txn.execute(
-                f"""CREATE TABLE IF NOT EXISTS {TABLE} (
+            txn.execute(f"""CREATE TABLE IF NOT EXISTS {TABLE} (
                 schedule_id TEXT PRIMARY KEY,
                 decision_key TEXT NOT NULL UNIQUE,
                 fingerprint TEXT NOT NULL,
@@ -93,8 +92,7 @@ class NoticeSchedule:
                 status TEXT NOT NULL,
                 payload TEXT,
                 result TEXT
-            )"""
-            )
+            )""")
             txn.execute(
                 f"CREATE INDEX IF NOT EXISTS {TABLE}_due ON {TABLE}(status, scheduled_at_ms)"
             )

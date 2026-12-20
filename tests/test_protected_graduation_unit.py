@@ -213,9 +213,9 @@ class TestRegained(_Base):
             },
         }
         demoted = {"users": {TEACHER: 100, STUDENT: -1}}
-        self.levels = {
-            room: demoted for room in (ROOM, OTHER_ROOM, "!unlinked:x", "!notours:x")
-        }
+        self.levels = dict.fromkeys(
+            (ROOM, OTHER_ROOM, "!unlinked:x", "!notours:x"), demoted
+        )
         api = SimpleNamespace(
             _hs=self.h.api._hs,
             get_room_state=self.room_state,

@@ -2011,7 +2011,7 @@ class TestSnapshotDeclaresForwardedTypes(unittest.IsolatedAsyncioTestCase):
                 return set(room_ids)
 
             async def bump_revisions(self, user_ids: Any) -> Dict[str, int]:
-                return {u: 1 for u in user_ids}
+                return dict.fromkeys(user_ids, 1)
 
             async def profiles(self, user_ids: Any) -> Dict[str, Any]:
                 return {}

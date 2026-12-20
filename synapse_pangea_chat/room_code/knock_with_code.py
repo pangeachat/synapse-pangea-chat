@@ -32,6 +32,7 @@ Bearer auth. Body ``{"access_code": "<7 chars>"}``. Answers:
 Order matters: a private claim or an admin code is processed before the
 "already a member" shortcut, so a member can still be made an admin.
 """
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING

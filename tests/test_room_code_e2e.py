@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from time import perf_counter
-from typing import Union
+from typing import Any, Union
 
 import requests
 
@@ -121,7 +121,7 @@ class TestE2E(BaseSynapseE2ETest):
     ):
         headers = {"Authorization": f"Bearer {access_token}"}
         set_power_levels_url = f"{self.server_url}/_matrix/client/v3/rooms/{room_id}/state/m.room.power_levels"
-        power_levels_content = {
+        power_levels_content: dict[str, Any] = {
             "users": user_power_levels,
             "users_default": 0,
             "events": {},

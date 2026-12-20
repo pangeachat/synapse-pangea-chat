@@ -150,9 +150,11 @@ class NoticeClick(Resource):
                         "notification_event_id": notice_event_id,
                         "check_in_type": payload.get("v") or "default",
                         "opened_at_ts": now_ms(self._api),
-                        "link": payload.get("l")
-                        if payload.get("l") in LINK_NAMES
-                        else "cta",
+                        "link": (
+                            payload.get("l")
+                            if payload.get("l") in LINK_NAMES
+                            else "cta"
+                        ),
                         "destination_kind": token_destination(payload)["k"],
                     },
                 }
