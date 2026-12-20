@@ -131,7 +131,7 @@ class _CapturingHandler(logging.Handler):
         for argument in record.args or ():
             if isinstance(argument, BaseException):
                 self.seen.append(_exception_chain(argument))
-        if record.exc_info is not None:
+        if record.exc_info:
             self.seen.append(logging.Formatter().formatException(record.exc_info))
             # The formatted traceback is not the whole exception. A structured
             # sink serialises `record.exc_info` itself, so the exception's own
