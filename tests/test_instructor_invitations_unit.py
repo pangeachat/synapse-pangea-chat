@@ -40,12 +40,16 @@ EMAIL = "co-teacher@school.example"
 BODY = {"request_key": "invite-1", "room_id": ROOM, "teacher_email": EMAIL}
 
 
-_CODES = itertools.count(1)
+def _fresh_codes():
+    """A code minter for one test: every prepare mints its own code, as the real
+    search does, numbered from 01 within the test so no test's codes depend on
+    which tests ran before it."""
+    codes = itertools.count(1)
 
+    async def mint(*_args):
+        return f"n3wcd{next(codes) % 100:02d}"
 
-async def _fresh_code(*_args):
-    # Every prepare mints its own code, as the real search does.
-    return f"n3wcd{next(_CODES) % 100:02d}"
+    return mint
 
 
 def _event(content: dict, sender: str = OWNER) -> SimpleNamespace:
@@ -118,7 +122,7 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         self.blocked = AsyncMock(return_value=False)
         self.previously_admin = AsyncMock(return_value=False)
         for patcher in (
-            patch(f"{MODULE}.new_unique_code", AsyncMock(side_effect=_fresh_code)),
+            patch(f"{MODULE}.new_unique_code", AsyncMock(side_effect=_fresh_codes())),
             patch(f"{PROVISION}.is_blocked_by_room_admin", self.blocked),
             patch(f"{PROVISION}.was_previously_admin", self.previously_admin),
         ):
@@ -288,11 +292,11 @@ class TestPrepare(_Base):
         # The email carries the link the invitation was prepared with: no fresh one is made.
         self.assertEqual(
             sent["claim_url"],
-            "https://app.example.test/n3wcd31?cinv=" + answer["invitation_id"],
+            "https://app.example.test/n3wcd01?cinv=" + answer["invitation_id"],
         )
         self.assertEqual(result["delivery_outcome"], "accepted")
         self.assertEqual(result["kind"], "instructor")
-        self.assertIsNotNone(await self.invitations.for_code("n3wcd31"))
+        self.assertIsNotNone(await self.invitations.for_code("n3wcd01"))
         self.assertIsNone(await self.invitations.for_code("fr3shcd"))
 
 
@@ -328,11 +332,35 @@ class TestList(_Base):
                 "deliveries",
                 "delivery_outcome",
                 "request_key",
+                "source",
             },
         )
         self.assertEqual(row["deliveries"], 0)
         self.assertEqual(row["room_id"], ROOM)
+        self.assertEqual(row["source"], "operator")
         self.assertNotIn(EMAIL, str(body))
+
+    async def test_tells_a_dashboard_invitation_from_an_operator_one(self):
+        """The engagement runner reads this list and must leave a course admin's
+        dashboard invitation alone (Synapse emails it): each row says its source,
+        and a row written before sources existed reads as the operator's."""
+        operator = await self._prepare()
+        dashboard, _ = await self.invitations.prepare(
+            "@teacher:x",
+            "dashboard:" + "a" * 32,
+            {"kind": "instructor", "source": "dashboard", "title": "Course"},
+            "other@school.example",
+            "d4shcd1",
+            20,
+            room_id=ROOM,
+        )
+        status, body = await self._call("GET")
+        self.assertEqual(status, 200)
+        sources = {r["invitation_id"]: r["source"] for r in body["invitations"]}
+        self.assertEqual(
+            sources,
+            {operator["invitation_id"]: "operator", dashboard: "dashboard"},
+        )
 
     async def test_returns_only_a_request_key_in_the_runners_hashed_shape(self):
         """The runner finds a person's invitations by comparing its own hashed key

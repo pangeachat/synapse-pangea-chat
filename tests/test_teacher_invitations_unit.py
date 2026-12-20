@@ -177,6 +177,40 @@ class TestInvite(_TeacherBase):
         self.assertEqual(answer["errcode"], ALREADY_INVITED)
         self.assertEqual(len(self._sent()), 1)
 
+    async def test_an_open_team_invitation_blocks_a_second_one(self):
+        """The team's own invitation for the same course and address, waiting or
+        being claimed, counts as already invited: two open invitations would
+        send the teacher two links. One withdrawn, or into another course,
+        does not."""
+        for operator_key, room, email, revoke, blocked in (
+            ("instructor:same", ROOM, EMAIL.title(), False, True),
+            ("instructor:other-room", "!other:x", EMAIL, False, False),
+            ("instructor:withdrawn", ROOM, EMAIL, True, False),
+        ):
+            with self.subTest(operator_key=operator_key):
+                ident, _ = await self.invitations.prepare(
+                    "@bot:x",
+                    operator_key,
+                    {"kind": "instructor", "title": "Spanish 101"},
+                    email,
+                    "t3am" + operator_key[-3:],
+                    NOW,
+                    room_id=room,
+                )
+                if revoke:
+                    await self.invitations.revoke(ident)
+                status, answer = await self._invite()
+                if blocked:
+                    self.assertEqual(status, 409, answer)
+                    self.assertEqual(answer["errcode"], ALREADY_INVITED)
+                    await self.invitations.revoke(ident)
+                else:
+                    self.assertEqual(status, 200, answer)
+                    await self.invitations.revoke_teacher_invitation(
+                        answer["invitation_id"], ROOM
+                    )
+        self.assertEqual(len(self._sent()), 2)
+
     async def test_an_address_already_a_course_admin_is_refused(self):
         self.bound[EMAIL] = TEACHER
         self.admins.admins.add(TEACHER)

@@ -176,8 +176,12 @@ class TeacherInvitations:
     ) -> Result:
         if await self._is_admin_address(room_id, email):
             return 409, {"error": "Already a course admin", "errcode": ALREADY_ADMIN}
-        waiting = await self._invitations.teacher_invitations(room_id)
-        if any(row["email"] == email for row in waiting):
+        # Any open invitation for this course and address, the team's as well as
+        # the dashboard's: a second would send the teacher a second link.
+        if any(
+            _canonical(address) == email
+            for address in await self._invitations.open_instructor_addresses(room_id)
+        ):
             return 409, {"error": "Already invited", "errcode": ALREADY_INVITED}
         state = await self._api.get_room_state(room_id)
         plan = state.get(("pangea.course_plan", ""))
@@ -412,3 +416,11 @@ class TeacherInvitationsResource(Resource):
         if method == "GET":
             return await self._logic.list(caller, _query(request))
         return await self._logic.invite(caller, read_json(request))
+
+
+def _canonical(address: str) -> str:
+    """A stored address as ``parse_email`` keys one. The team's invitations
+    store the address as entered; one that no longer parses compares as
+    lower-case."""
+    parsed = parse_email(address)
+    return parsed[1] if parsed else address.strip().lower()

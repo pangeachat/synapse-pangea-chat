@@ -56,6 +56,9 @@ LIST_FIELDS = (
     "created_at_ms",
     "completed_at_ms",
     "delivery_outcome",
+    # Who emails it: the engagement runner leaves a course admin's dashboard
+    # invitation (``dashboard``) to Synapse and emails only ``operator`` ones.
+    "source",
 )
 
 

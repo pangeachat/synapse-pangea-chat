@@ -802,6 +802,29 @@ class CourseInvitationStore:
             == DASHBOARD_SOURCE
         ]
 
+    async def open_instructor_addresses(self, room_id):
+        """The addresses of every open instructor invitation into this course,
+        whoever made it (the team or a course admin on the dashboard): waiting
+        or being claimed. Addresses as stored, so a caller canonicalises before
+        comparing. Only course admins' invite route reads this."""
+        await self.ensure()
+
+        def select(txn):
+            txn.execute(
+                "SELECT requested_email, specification FROM pangea_course_invitation"
+                " WHERE room_id = ? AND status IN ('prepared', 'provisioning')"
+                " AND requested_email IS NOT NULL",
+                (room_id,),
+            )
+            return txn.fetchall()
+
+        rows = await self.db.runInteraction("pangea_open_instructor_addresses", select)
+        return [
+            email
+            for email, spec in rows
+            if invitation_kind({"specification": json.loads(spec)}) == "instructor"
+        ]
+
     async def take_due_teacher_invitation(self, now):
         """The oldest teacher invitation whose send time has come, taken out of
         the due set before its email so it is never emailed twice; None when
