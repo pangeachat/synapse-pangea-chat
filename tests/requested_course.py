@@ -68,7 +68,7 @@ def claimed_course(
         **spec,
     }
     _post(server_url, PREPARE_PATH, operator, body)
-    ready = sink.wait_for(teacher_email, "Your quest is ready")
+    ready = sink.wait_for(teacher_email, "Your course is ready")
     if ready is None:
         raise AssertionError("the preparation sent no claim email")
     found = re.search(re.escape(app_base_url) + r"/([a-zA-Z0-9]{7})", body_text(ready))
