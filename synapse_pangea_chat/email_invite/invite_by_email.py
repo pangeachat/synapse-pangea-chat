@@ -23,7 +23,6 @@ from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from twisted.mail.smtp import SMTPDeliveryError
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.email_invite.build_join_url import build_join_url
@@ -39,6 +38,7 @@ from synapse_pangea_chat.room_code.constants import (
 )
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 from synapse_pangea_chat.sentry_capture import capture_throttled
+from synapse_pangea_chat.smtp_refusal import recipient_refused
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.email_invite.invite_by_email"
@@ -55,11 +55,6 @@ REQUIRED_POWER_LEVEL = 50
 # A failure that repeats for every address in a list reaches Sentry at most once
 # in this window per process, by its reason code and error type only.
 FAILURE_REPORT_EVERY_SECONDS = 900.0
-
-
-def _address_rejected(error: BaseException) -> bool:
-    """The mail server refused this address for good (a 5xx reply to it)."""
-    return isinstance(error, SMTPDeliveryError) and 500 <= int(error.code or 0) < 600
 
 
 class InviteByEmail(Resource):
@@ -207,10 +202,10 @@ class InviteByEmail(Resource):
                         )
                 except Exception as e:
                     logger.warning("Failed to send invite to %s: %s", email, e)
-                    if not _address_rejected(e):
+                    if not recipient_refused(e):
                         # Ours to fix (the mail service, the store, a
-                        # template). An address the mail server rejected is
-                        # the caller's to correct and is not reported.
+                        # template). An address the mail server refused at
+                        # RCPT is the caller's to correct and is not reported.
                         capture_throttled(
                             "invite_by_email_send_failed",
                             "invite by email send failed",

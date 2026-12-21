@@ -52,6 +52,7 @@ from twisted.web.resource import Resource
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.protected_refusal import refusal_body
 from synapse_pangea_chat.sentry_capture import capture_throttled
+from synapse_pangea_chat.smtp_refusal import recipient_refused
 from synapse_pangea_chat.student_invitations.accounts import Accounts, email_key
 from synapse_pangea_chat.student_invitations.approvals import Approvals
 from synapse_pangea_chat.student_invitations.claim import (
@@ -425,11 +426,11 @@ class StudentInvitationHandlers:
                 results.append(
                     {"invitation_id": ident, "outcome": "failed", "reason": reason}
                 )
-                if reason == "mail_error":
-                    # The mail service itself failed: the rest would fail the
-                    # same way, so stop and let the teacher retry them. Ours to
-                    # fix, so reported; an address the mail server rejected is
-                    # the teacher's to correct and is not.
+                if not recipient_refused(error):
+                    # Ours to fix, so reported. Only an address the mail server
+                    # refused at RCPT is the teacher's to correct; a message or
+                    # sender refused with a 5xx is classed ``address_rejected``
+                    # above but fails every send the same way.
                     capture_throttled(
                         "student_invitation_send_failed",
                         "student invitation email send failed",
@@ -437,6 +438,9 @@ class StudentInvitationHandlers:
                         every_seconds=FAILURE_REPORT_EVERY_SECONDS,
                         tags={"error_type": type(error).__name__},
                     )
+                if reason == "mail_error":
+                    # The mail service itself failed: the rest would fail the
+                    # same way, so stop and let the teacher retry them.
                     stopped = reason
                     break
                 continue

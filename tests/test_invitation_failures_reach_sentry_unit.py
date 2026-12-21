@@ -22,6 +22,27 @@ PREVIEW_MODULE = "synapse_pangea_chat.preview_with_code.preview_with_code"
 ADDRESS = "alice@school.example"
 
 
+# Built as Twisted's SMTP client raises them (``SenderMixin.sentMail``): the
+# top-level code is the server's last reply, and ``addresses`` holds the reply
+# to each RCPT.
+def _recipient_refused(address: str) -> SMTPDeliveryError:
+    return SMTPDeliveryError(
+        550, b"No recipients accepted", b"", [(address.encode(), 550, b"no user")]
+    )
+
+
+def _message_refused(address: str) -> SMTPDeliveryError:
+    """A 5xx after DATA, with the recipient accepted."""
+    return SMTPDeliveryError(
+        554, b"message refused", b"", [(address.encode(), 250, b"ok")]
+    )
+
+
+def _sender_refused() -> SMTPDeliveryError:
+    """A 5xx at MAIL FROM, before any recipient is asked."""
+    return SMTPDeliveryError(550, b"sender refused", b"", [])
+
+
 class TestStudentInvitationSendReachesSentry(_Base):
     """The teacher's send route: a mail service failure is reported; an
     address the mail server rejected is the teacher's to correct."""
@@ -61,13 +82,36 @@ class TestStudentInvitationSendReachesSentry(_Base):
         self.assertNotIn(INVITED, str(capture.mock_calls))
 
     async def test_a_rejected_address_reports_nothing(self):
-        self.h.mailer.fail_with = SMTPDeliveryError(550, b"no such user")
+        self.h.mailer.fail_with = _recipient_refused(INVITED)
         with patch(SEND_CAPTURE) as capture:
             result = await self._send()
         self.assertEqual(
             (result["outcome"], result["reason"]), ("failed", "address_rejected")
         )
         capture.assert_not_called()
+
+    async def test_a_message_or_sender_refused_with_a_5xx_is_reported(self):
+        # Classed ``address_rejected`` for the teacher, as before, but it is
+        # the mail service refusing every send, not this address.
+        for error in (_message_refused(INVITED), _sender_refused()):
+            with self.subTest(error.resp):
+                self.h = type(self.h)()
+                self.h.rooms.codes[ROOM] = "cl4sscd"
+                self.h.mailer.fail_with = error
+                with patch(SEND_CAPTURE) as capture:
+                    result = await self._send()
+                self.assertEqual(
+                    (result["outcome"], result["reason"]),
+                    ("failed", "address_rejected"),
+                )
+                capture.assert_called_once_with(
+                    "student_invitation_send_failed",
+                    "student invitation email send failed",
+                    level="error",
+                    every_seconds=900.0,
+                    tags={"error_type": "SMTPDeliveryError"},
+                )
+                self.assertNotIn(INVITED, str(capture.mock_calls))
 
     async def test_a_sent_invitation_reports_nothing(self):
         with patch(SEND_CAPTURE) as capture:
@@ -134,11 +178,26 @@ class TestInviteByEmailReachesSentry(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_rejected_address_reports_nothing(self):
         capture, (status, body) = await self._post(
-            AsyncMock(side_effect=SMTPDeliveryError(550, b"no such user"))
+            AsyncMock(side_effect=_recipient_refused(ADDRESS))
         )
         self.assertEqual(status, 200)
         self.assertEqual([e["email"] for e in body["errors"]], [ADDRESS])
         capture.assert_not_called()
+
+    async def test_a_message_or_sender_refused_with_a_5xx_is_reported(self):
+        for error in (_message_refused(ADDRESS), _sender_refused()):
+            with self.subTest(error.resp):
+                capture, (status, body) = await self._post(AsyncMock(side_effect=error))
+                self.assertEqual(status, 200)
+                self.assertEqual([e["email"] for e in body["errors"]], [ADDRESS])
+                capture.assert_called_once_with(
+                    "invite_by_email_send_failed",
+                    "invite by email send failed",
+                    level="error",
+                    every_seconds=900.0,
+                    tags={"error_type": "SMTPDeliveryError"},
+                )
+                self.assertNotIn("alice", str(capture.mock_calls))
 
     async def test_a_sent_invitation_reports_nothing(self):
         capture, (status, body) = await self._post(AsyncMock())
