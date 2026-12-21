@@ -142,7 +142,7 @@ class UserDirectorySearch(Resource):
             InvalidClientCredentialsError,
             AuthError,
         ) as e:
-            logger.error("Forbidden: %s", e)
+            logger.info("Forbidden: %s", e)
             respond_with_json(request, 403, {"error": "Forbidden"}, send_cors=True)
         except Exception as e:
             logger.error("Unexpected error in user_directory_search: %s", e)

@@ -264,7 +264,7 @@ class DeleteUser(Resource):
             InvalidClientCredentialsError,
             AuthError,
         ) as e:
-            logger.error("Forbidden: %s", e)
+            logger.info("Forbidden: %s", e)
             respond_with_json(
                 request,
                 403,

@@ -596,7 +596,7 @@ class KnockWithCode(Resource):
             InvalidClientCredentialsError,
             AuthError,
         ) as e:
-            logger.error(f"Forbidden: {e}")
+            logger.info("Forbidden: %s", e)
             respond_with_json(
                 request,
                 403,

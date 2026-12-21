@@ -17,6 +17,8 @@ import unittest
 from typing import Iterator, List, Optional, Sequence
 from unittest.mock import patch
 
+from synapse.api.errors import Codes, SynapseError
+
 from synapse_pangea_chat.email_invite import course_missions
 from synapse_pangea_chat.student_invitations import report
 
@@ -151,6 +153,7 @@ class TestStudentInvitationReport(unittest.TestCase):
         sentry.capture_message.assert_called_once_with(
             "managed record power-level update failed (RuntimeError)",
             level="error",
+            tags={},
             contexts={"pangea": {"invitation": "qpIFxBVc", "room": "!r:x"}},
         )
         sentry.capture_exception.assert_not_called()
@@ -177,6 +180,25 @@ class TestStudentInvitationReport(unittest.TestCase):
                 "account suspension failed (ValueError)",
             ],
         )
+
+    def test_a_matrix_error_carries_its_status_and_errcode(self) -> None:
+        with (
+            patch.object(report, "sentry_sdk") as sentry,
+            self.assertLogs(report.logger, "WARNING") as logs,
+        ):
+            report.report_failure(
+                "managed analytics share",
+                SynapseError(403, "not for @someone:x", Codes.FORBIDDEN),
+                room="!r:x",
+            )
+        sentry.capture_message.assert_called_once_with(
+            "managed analytics share failed (SynapseError)",
+            level="error",
+            tags={"http_status": "403", "errcode": "M_FORBIDDEN"},
+            contexts={"pangea": {"room": "!r:x"}},
+        )
+        self.assertIn("http_status=403 errcode=M_FORBIDDEN", logs.output[0])
+        self.assertNotIn("@someone:x", str(sentry.mock_calls))
 
 
 class TestCanDoListReports(unittest.TestCase):
