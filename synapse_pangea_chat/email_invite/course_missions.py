@@ -971,8 +971,7 @@ def report_problems(quest_id: str, problems: Sequence[Problem]) -> None:
     for code, found in by_code.items():
         level = PROBLEM_LEVELS[code]
         entries = [{"lo_id": p.lo_id, **p.counts} for p in found]
-        logger.log(
-            logging.ERROR if level == "error" else logging.WARNING,
+        logger.warning(
             "Can-Do list for quest %s: %s in %d entries: %s",
             quest_id,
             code,
@@ -991,7 +990,7 @@ def capture_read_failure(error: CourseMissionsError, quest_id: str, **ids: str) 
     """The caller's capture of a list that could not be built: its code, the
     quest and the caller's own ids (a room, an invitation). Logged too, so a
     server without Sentry still says which courses need their list built."""
-    logger.error(
+    logger.warning(
         "Can-Do list not built for quest %s (%s): %s",
         quest_id,
         ", ".join(f"{k}={v}" for k, v in ids.items()),

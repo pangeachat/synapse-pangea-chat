@@ -511,7 +511,7 @@ class DeliverNotice(Resource):
             try:
                 contact = await self._contact_refusals.standing(user_id, category)
             except ContactRefusalUnavailable as error:
-                logger.error(
+                logger.warning(
                     "notice not sent: contact refusal unreadable for category=%s: %s",
                     category,
                     error,
@@ -690,7 +690,7 @@ class DeliverNotice(Resource):
                     address, category
                 )
             except ContactRefusalUnavailable as error:
-                logger.error(
+                logger.warning(
                     "notice email not sent: suppression unreadable for category=%s: %s",
                     category,
                     error,

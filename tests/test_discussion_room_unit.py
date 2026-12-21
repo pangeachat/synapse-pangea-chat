@@ -1080,7 +1080,7 @@ class TestDirectJoinCheck(unittest.IsolatedAsyncioTestCase):
         self.read_state.side_effect = RuntimeError("state unavailable")
         with (
             patch.object(join_check, "capture_exception") as capture,
-            self.assertLogs(join_check.logger, "ERROR"),
+            self.assertLogs(join_check.logger, "WARNING"),
         ):
             self.assertEqual(await self._may_join(_student(2)), NOT_SPAM)
         capture.assert_called_once()

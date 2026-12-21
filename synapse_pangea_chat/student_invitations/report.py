@@ -3,7 +3,8 @@
 An exception raised around an invitation can quote its email (a database
 error's DETAIL line, a template error), so neither its message nor its frames
 are reported: the log line and the Sentry event carry the exception type and
-the ids the caller passes. ``capture_message`` is used instead of
+the ids the caller passes. The event's message is the cause alone, so Sentry
+groups one cause as one issue whichever invitation or room it struck. ``capture_message`` is used instead of
 ``capture_exception`` because the latter ships each frame's local variables,
 which here hold addresses.
 """
@@ -32,8 +33,12 @@ def log_id(invitation_id: str) -> str:
 def report_failure(what: str, error: BaseException, **ids: Any) -> None:
     if "invitation" in ids:
         ids["invitation"] = log_id(ids["invitation"])
+    cause = f"{what} failed ({type(error).__name__})"
     detail = " ".join(f"{key}={value}" for key, value in sorted(ids.items()))
-    message = f"{what} failed ({type(error).__name__}) {detail}".rstrip()
-    logger.error("%s", message)
+    # Logged at WARNING: Synapse's Sentry logging integration makes an event of
+    # every ERROR record, which would report this failure a second time, under
+    # one issue for every cause. The capture below is its one event, named by
+    # its cause so each cause is its own issue, with the ids beside it.
+    logger.warning("%s", f"{cause} {detail}".rstrip())
     if sentry_sdk is not None:
-        sentry_sdk.capture_message(message, level="error")
+        sentry_sdk.capture_message(cause, level="error", contexts={"pangea": ids})

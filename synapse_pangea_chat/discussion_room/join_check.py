@@ -78,6 +78,8 @@ class DiscussionJoinCheck:
         except Exception as e:
             # Fails open, captured: a broken check must not block every join
             # on the homeserver.
-            logger.exception("discussion_room join check failed for %s", room_id)
+            logger.warning(
+                "discussion_room join check failed for %s", room_id, exc_info=True
+            )
             capture_exception(e)
             return NOT_SPAM

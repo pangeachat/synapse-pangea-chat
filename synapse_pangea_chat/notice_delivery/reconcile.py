@@ -476,7 +476,7 @@ class ReconcileNotices(Resource):
                 send_cors=True,
             )
         except Exception as error:  # noqa: BLE001
-            logger.exception("Error reconciling scheduled notices")
+            logger.warning("Error reconciling scheduled notices", exc_info=True)
             capture_exception(error)
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True

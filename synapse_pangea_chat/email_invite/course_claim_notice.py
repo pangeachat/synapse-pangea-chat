@@ -112,7 +112,7 @@ class CourseClaimNotifier:
         try:
             owed = await self._store.outstanding_notices(self._clock.time_msec())
         except Exception as e:
-            logger.error(f"Failed to list owed claim notices: {type(e).__name__}")
+            logger.warning(f"Failed to list owed claim notices: {type(e).__name__}")
             _capture_exception(e)
             return
         for room_id, claimer_id in owed:
@@ -160,7 +160,7 @@ class CourseClaimNotifier:
                 room_id, claimer_id, self._clock.time_msec()
             )
         except Exception as e:
-            logger.error(
+            logger.warning(
                 f"Failed to send the claim notice for {room_id} "
                 f"(attempt {attempt}): {type(e).__name__}"
             )
@@ -185,7 +185,7 @@ class CourseClaimNotifier:
                 claimer_id
             )
         except Exception as e:
-            logger.error(
+            logger.warning(
                 f"Could not read the claiming account's addresses: {type(e).__name__}; "
                 "sending to the requesting address"
             )
@@ -216,7 +216,7 @@ class CourseClaimNotifier:
             )
             _capture_exception(e)
         except Exception as e:
-            logger.error(
+            logger.warning(
                 f"Claim email copy read failed for {room_id}: {type(e).__name__}; "
                 "sending the module's template"
             )
