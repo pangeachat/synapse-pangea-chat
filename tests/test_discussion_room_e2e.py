@@ -165,7 +165,7 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
                 "power_level_content_override": {
                     "events": {
                         "m.space.child": 0,
-                        **{event_type: 0 for event_type in member_events},
+                        **dict.fromkeys(member_events, 0),
                     }
                 },
                 "initial_state": [
@@ -394,7 +394,7 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
 
     async def test_the_room_the_bot_sets_up(self):
         (teacher_id, teacher_token), course_id, activity_id = await self._setting()
-        ((s1, s1_token), (s2, _)) = await self._students(course_id, 2)
+        (s1, s1_token), (s2, _) = await self._students(course_id, 2)
         answer = self._placed(s1_token, course_id, activity_id)
         self.assertTrue(answer["created"])
         room_id = answer["room_id"]

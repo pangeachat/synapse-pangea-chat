@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 import requests
@@ -112,7 +112,7 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
         copy: Optional[Dict[str, Any]] = None,
         mode: Optional[Dict[str, Any]] = None,
     ) -> str:
-        initial_state = [
+        initial_state: List[Dict[str, Any]] = [
             {"type": "pangea.course_plan", "state_key": "", "content": {"uuid": "q"}}
         ]
         for event_type, content in ((_COPY, copy), (_MODE, mode)):
@@ -156,8 +156,8 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
 
     async def test_dry_run_then_write_as_the_teacher(self) -> None:
         await self.homeserver()
-        (operator_id, admin) = await self.new_user("op", admin=True)
-        (teacher_id, teacher) = await self.new_user("teacher")
+        operator_id, admin = await self.new_user("op", admin=True)
+        teacher_id, teacher = await self.new_user("teacher")
         space = self._space(teacher, copy=OLD_COPY, mode=OLD_MODE)
         before = self._state(admin, space)
         dry = {"room_id": space, "can_do_map": MAP, "dry_run": True}
@@ -266,8 +266,8 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
         self,
     ) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, teacher) = await self.new_user("teacher")
+        _, admin = await self.new_user("op", admin=True)
+        _, teacher = await self.new_user("teacher")
         space = self._space(teacher, copy=OLD_COPY)
         dry = {"room_id": space, "can_do_map": MAP, "dry_run": True}
         expected = self._call(dry, admin).json()["expected"]
@@ -307,8 +307,8 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
 
     async def test_a_trimmed_note_reaches_no_log_or_report(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, teacher) = await self.new_user("teacher")
+        _, admin = await self.new_user("op", admin=True)
+        _, teacher = await self.new_user("teacher")
         prefix = f"kept-{self.tag}"
         long_note, dropped = prefix + "L" * (270 - len(prefix)), f"dropped-{self.tag}"
         space = self._space(
@@ -349,8 +349,8 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
 
     async def test_an_entry_without_a_note_gains_the_old_wording(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, teacher) = await self.new_user("teacher")
+        _, admin = await self.new_user("op", admin=True)
+        _, teacher = await self.new_user("teacher")
         script = _load_script()
         statements = {
             "lo-a1": "Can order food at a market.",
@@ -411,9 +411,9 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
 
     async def test_a_space_with_no_local_instructor_is_refused(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, teacher) = await self.new_user("teacher")
-        (student_id, student) = await self.new_user("student")
+        _, admin = await self.new_user("op", admin=True)
+        _, teacher = await self.new_user("teacher")
+        student_id, student = await self.new_user("student")
         space = self._space(teacher, copy=OLD_COPY)
         path = f"{self.server_url}/_matrix/client/v3/rooms/{quote(space, safe='')}"
         for url, token, body in (
@@ -440,8 +440,8 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
 
     async def test_the_operator_script_dry_runs_then_applies(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, teacher) = await self.new_user("teacher")
+        _, admin = await self.new_user("op", admin=True)
+        _, teacher = await self.new_user("teacher")
         script = _load_script()
         old = self._space(teacher, copy=OLD_COPY, mode=OLD_MODE)
         edited = self._space(teacher, copy=OLD_COPY)
@@ -494,8 +494,8 @@ class TestMigrateCourseCanDos(BaseSynapseE2ETest):
 
     async def test_the_script_removes_ids_that_are_no_can_do(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (_, teacher) = await self.new_user("teacher")
+        _, admin = await self.new_user("op", admin=True)
+        _, teacher = await self.new_user("teacher")
         script = _load_script()
         gone = f"lo-gone-{self.tag}"
         copy = {

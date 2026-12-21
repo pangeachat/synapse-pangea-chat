@@ -86,8 +86,7 @@ def ticket_arg(value: Any) -> Optional[str]:
 
 
 class CourseAdmins(Protocol):
-    async def is_course_admin(self, room_id: str, user_id: str) -> bool:
-        ...
+    async def is_course_admin(self, room_id: str, user_id: str) -> bool: ...
 
 
 async def issue_connect_url(

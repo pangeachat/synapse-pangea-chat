@@ -1334,9 +1334,9 @@ class TestTier2RecordsEveryVerdict(Tier2Case):
             store.redacted = True
             raise RuntimeError("raised after the write")
 
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = _land_then_raise
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            _land_then_raise
+        )
         with patch(MODERATE_TEXT, _verdict("harassment")):
             await module._check_and_redact(_job())
         self.assertEqual((await self._row(module)).outcome, OUTCOME_REMOVED)
@@ -1349,9 +1349,9 @@ class TestTier2RecordsEveryVerdict(Tier2Case):
             store.missing = True
             raise RuntimeError("raised")
 
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = _vanish_then_raise
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            _vanish_then_raise
+        )
         with patch(MODERATE_TEXT, _verdict("harassment")):
             await module._check_and_redact(_job())
         self.assertEqual((await self._row(module)).outcome, OUTCOME_UNKNOWN)

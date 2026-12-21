@@ -30,9 +30,11 @@ def _claim_store(
     # The rooms whose claim code was submitted: by default the claim's own
     # room when there is a claim, none otherwise.
     store.rooms_for_admin_code = AsyncMock(
-        return_value=claim_rooms
-        if claim_rooms is not None
-        else ([ROOM_1] if claim is not None else [])
+        return_value=(
+            claim_rooms
+            if claim_rooms is not None
+            else ([ROOM_1] if claim is not None else [])
+        )
     )
     store.get = AsyncMock(return_value=claim)
     store.claim = AsyncMock(return_value=wins)

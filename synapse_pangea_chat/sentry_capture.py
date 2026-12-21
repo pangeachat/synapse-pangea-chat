@@ -3,6 +3,12 @@
 Background tasks, module callbacks and ``respond_with_json`` handlers never
 reach Synapse's request-level Sentry capture, so a failure they absorb is
 invisible unless it is captured here (issue #197).
+
+Synapse starts Sentry with the SDK's default logging integration, which makes
+a Sentry event of every log record at ERROR or above. So a failure captured
+explicitly is logged at WARNING (``exc_info=True`` keeps a traceback), or it
+reaches Sentry twice, the second time grouped by the log's format string.
+``tests/test_sentry_single_report_unit.py`` holds every module to this.
 """
 
 from __future__ import annotations

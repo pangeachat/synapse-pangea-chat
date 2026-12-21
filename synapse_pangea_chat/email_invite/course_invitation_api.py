@@ -1,4 +1,5 @@
 """Versioned operator API. Transport acceptance is not inbox delivery."""
+
 from __future__ import annotations
 
 import logging
@@ -154,7 +155,7 @@ class CourseInvitationAPI(Resource):
                 request, error.code, error.error_dict(None), send_cors=True
             )
         except Exception as error:
-            logger.error("Course invitation request failed: %s", type(error).__name__)
+            logger.warning("Course invitation request failed: %s", type(error).__name__)
             _capture_exception(
                 RuntimeError(
                     "Course invitation request failed: " + type(error).__name__
@@ -474,7 +475,7 @@ class CourseInvitationAPI(Resource):
                 if isinstance(error, SMTPDeliveryError) and 400 <= error.code < 600
                 else "uncertain"
             )
-            logger.error(
+            logger.warning(
                 "Invitation %s mail attempt %s outcome %s: %s",
                 ident,
                 attempt,
@@ -505,7 +506,7 @@ class CourseInvitationAPI(Resource):
         try:
             account_refused = await self._account_refused(email)
         except Exception as error:  # noqa: BLE001 - fail closed, captured below
-            logger.error(
+            logger.warning(
                 "Invitation %s not sent: account check failed: %s",
                 ident,
                 type(error).__name__,
@@ -524,7 +525,7 @@ class CourseInvitationAPI(Resource):
                 email, COURSE_INVITE_CATEGORY
             )
         except ContactRefusalUnavailable as error:
-            logger.error(
+            logger.warning(
                 "Invitation %s not sent: contact check failed: %s", ident, error
             )
             _capture_exception(

@@ -18,6 +18,7 @@ engagement runner emails every row it lists, so a course admin's dashboard
 invitation (Synapse emails it) is listed only with ``?source=all``. Revocation
 uses the invitation status resource like any other invitation.
 """
+
 from __future__ import annotations
 
 import logging
@@ -103,7 +104,7 @@ class InstructorInvitationAPI(Resource):
                 request, error.code, error.error_dict(None), send_cors=True
             )
         except Exception as error:
-            logger.error(
+            logger.warning(
                 "Instructor invitation request failed: %s", type(error).__name__
             )
             _capture_exception(

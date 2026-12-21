@@ -118,7 +118,7 @@ class CourseMissionsRebuild:
     def _give_up(
         self, why: str, room_id: str, quest_id: str, attempt: int, **extra: Any
     ) -> None:
-        logger.error(
+        logger.warning(
             "Can-Do list for %s (quest %s) was not built after the claim: %s %s",
             room_id,
             quest_id,

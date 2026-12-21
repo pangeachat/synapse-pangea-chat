@@ -203,7 +203,6 @@ class ManagedAnalyticsShare:
         analytics = await self._student_room(room_id, student)
         if analytics is None:
             return
-        errors = []
         for admin in admins:
             try:
                 await self._grant.force_join_instructor(
@@ -213,8 +212,11 @@ class ManagedAnalyticsShare:
                     marks={SHARED_WHILE_MANAGED_BY: room_id},
                 )
             except Exception as error:
-                errors.append({"user_id": admin, "error": str(error) or "failed"})
-        self._report(errors, analytics)
+                # The error itself, so the report keeps its type and, for a
+                # Matrix error, its status and errcode (SYNAPSE-F3).
+                report_failure(
+                    "managed analytics share", error, room=analytics, user=admin
+                )
         await self._regraduate_if_graduated(room_id, student)
 
     async def _is_managed(self, room_id: str, user_id: str) -> bool:

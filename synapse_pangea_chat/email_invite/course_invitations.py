@@ -4,6 +4,7 @@ A permanent creation reservation is intentional: lease expiry is not evidence
 that Synapse did not create a room. Recovery locates the immutable create-event
 marker, and never starts a second creation on an uncertain operation.
 """
+
 from __future__ import annotations
 
 import hashlib

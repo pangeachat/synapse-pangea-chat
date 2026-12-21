@@ -38,6 +38,8 @@ from synapse_pangea_chat.room_code.constants import (
     USERS_POWER_LEVEL_KEY,
 )
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.sentry_capture import capture_throttled
+from synapse_pangea_chat.smtp_refusal import recipient_refused
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.email_invite.invite_by_email"
@@ -50,6 +52,10 @@ EVENT_TYPE_M_ROOM_AVATAR = "m.room.avatar"
 
 # Power level required to use this endpoint (moderator level, so the bot at PL 50 can call it)
 REQUIRED_POWER_LEVEL = 50
+
+# A failure that repeats for every address in a list reaches Sentry at most once
+# in this window per process, by its reason code and error type only.
+FAILURE_REPORT_EVERY_SECONDS = 900.0
 
 
 class InviteByEmail(Resource):
@@ -197,6 +203,17 @@ class InviteByEmail(Resource):
                         )
                 except Exception as e:
                     logger.warning("Failed to send invite to %s: %s", email, e)
+                    if not recipient_refused(e):
+                        # Ours to fix (the mail service, the store, a
+                        # template). An address the mail server refused at
+                        # RCPT is the caller's to correct and is not reported.
+                        capture_throttled(
+                            "invite_by_email_send_failed",
+                            "invite by email send failed",
+                            level="error",
+                            every_seconds=FAILURE_REPORT_EVERY_SECONDS,
+                            tags={"error_type": type(e).__name__},
+                        )
                     errors.append({"email": email, "error": str(e)})
 
             respond_with_json(

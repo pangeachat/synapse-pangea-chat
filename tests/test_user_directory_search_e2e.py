@@ -243,8 +243,8 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
 
-        (user_a, token_a) = await self.new_user("sharedA")
-        (user_b, token_b) = await self.new_user("sharedB")
+        user_a, token_a = await self.new_user("sharedA")
+        user_b, token_b = await self.new_user("sharedB")
 
         await self._set_public(user_a, False, token_a)
         await self._set_public(user_b, False, token_b)
@@ -286,9 +286,9 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
             module_config=_module_config(),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (kid, kid_token) = await self.new_user("kidM")
-        (_, stranger_token) = await self.new_user("strangerM")
-        (_, classmate_token) = await self.new_user("classmateM")
+        kid, kid_token = await self.new_user("kidM")
+        _, stranger_token = await self.new_user("strangerM")
+        _, classmate_token = await self.new_user("classmateM")
         await self._set_public(kid, True, kid_token)
         self.assertIn(kid, self._search_user_ids(self._term("kidM"), stranger_token))
 
@@ -338,7 +338,7 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
         await self._set_public(creds[1][0], False, creds[1][1])
 
         # Register whitelisted admin
-        (wl_user, wl_token) = await self.new_user("whitelisted", admin=True)
+        wl_user, wl_token = await self.new_user("whitelisted", admin=True)
 
         results = self._search_user_ids(self._term("vis"), wl_token)
         # Whitelisted sees ALL four users
@@ -351,7 +351,7 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
 
-        (user_id, token) = await self.new_user("selftest")
+        user_id, token = await self.new_user("selftest")
         await self._set_public(user_id, True, token)
 
         results = self._search_user_ids(self._term("selftest"), token)
@@ -366,11 +366,11 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
         # Create 5 public users
         lim_users: List[str] = []
         for i in range(5):
-            (uid, tok) = await self.new_user(f"lim{i}")
+            uid, tok = await self.new_user(f"lim{i}")
             await self._set_public(uid, True, tok)
             lim_users.append(uid)
 
-        (searcher, s_token) = await self.new_user("srch")
+        searcher, s_token = await self.new_user("srch")
         await self._set_public(searcher, True, s_token)
 
         data = self._search(self._term("lim"), s_token, limit=2)
@@ -396,7 +396,7 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
 
-        (uid, token) = await self.new_user("emptytest")
+        uid, token = await self.new_user("emptytest")
 
         resp = requests.post(
             self._endpoint(),
@@ -411,9 +411,9 @@ class TestUserDirectorySearchEndpoint(UserDirectorySearchHelpers, BaseSynapseE2E
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
 
-        (admin_user, admin_token) = await self.new_user("adminlock", admin=True)
-        (target_user, target_token) = await self.new_user("lockedtarget")
-        (searcher_user, searcher_token) = await self.new_user("lockedsearcher")
+        admin_user, admin_token = await self.new_user("adminlock", admin=True)
+        target_user, target_token = await self.new_user("lockedtarget")
+        searcher_user, searcher_token = await self.new_user("lockedsearcher")
 
         # Make users public so visibility is not blocked by profile-sharing rules.
         await self._set_public(admin_user, True, admin_token)
@@ -446,9 +446,9 @@ class TestUserDirectorySearchWhitelistedCandidate(
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
 
-        (bot_user, _) = await self.new_user("bot")
-        (other_bot_user, _) = await self.new_user("botfriend")
-        (_, searcher_token) = await self.new_user("candidate_searcher")
+        bot_user, _ = await self.new_user("bot")
+        other_bot_user, _ = await self.new_user("botfriend")
+        _, searcher_token = await self.new_user("candidate_searcher")
         # Managed, and still visible: the allowlist wins.
         self._set_managed(bot_user, "managed")
 
@@ -475,9 +475,9 @@ class TestUserDirectorySearchMissingAttributeVisible(
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
 
-        (pub_user, pub_token) = await self.new_user("pubflag")
-        (miss_user, miss_token) = await self.new_user("missflag")
-        (searcher, searcher_token) = await self.new_user("searcher")
+        pub_user, pub_token = await self.new_user("pubflag")
+        miss_user, miss_token = await self.new_user("missflag")
+        searcher, searcher_token = await self.new_user("searcher")
 
         await self._set_public(pub_user, True, pub_token)
         await self._set_public(searcher, True, searcher_token)

@@ -171,9 +171,9 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
             },
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (teacher_id, teacher) = await self.new_user("teacher")
-        (learner_id, learner) = await self.new_user("learner")
-        (_, outsider) = await self.new_user("outsider")
+        teacher_id, teacher = await self.new_user("teacher")
+        learner_id, learner = await self.new_user("learner")
+        _, outsider = await self.new_user("outsider")
 
         course = self._course(teacher)
         other_course = self._course(teacher)
@@ -251,7 +251,7 @@ class TestSafetyIncidentsE2E(BaseSynapseE2ETest):
         )
 
         # --- A direct message between two learners of the course ---
-        (classmate_id, classmate) = await self.new_user("classmate")
+        classmate_id, classmate = await self.new_user("classmate")
         self._join(course, classmate)
         dm = self._create_room(learner, preset="private_chat", is_direct=True)
         requests.post(

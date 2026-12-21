@@ -264,7 +264,7 @@ class DeleteUser(Resource):
             InvalidClientCredentialsError,
             AuthError,
         ) as e:
-            logger.error("Forbidden: %s", e)
+            logger.info("Forbidden: %s", e)
             respond_with_json(
                 request,
                 403,
@@ -332,8 +332,7 @@ class DeleteUser(Resource):
 
         def _create_table(txn: Any) -> None:
             lock_schema(txn)
-            txn.execute(
-                f"""
+            txn.execute(f"""
                 CREATE TABLE IF NOT EXISTS {SCHEDULE_TABLE} (
                     user_id TEXT PRIMARY KEY,
                     execute_at_ms BIGINT NOT NULL,
@@ -342,22 +341,17 @@ class DeleteUser(Resource):
                     requested_by_admin BOOLEAN NOT NULL DEFAULT FALSE,
                     attempts INTEGER NOT NULL DEFAULT 0
                 )
-                """
-            )
+                """)
             # Migrate pre-existing installs that created the table without
             # the attempts column.
-            txn.execute(
-                f"""
+            txn.execute(f"""
                 ALTER TABLE {SCHEDULE_TABLE}
                 ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0
-                """
-            )
-            txn.execute(
-                f"""
+                """)
+            txn.execute(f"""
                 CREATE INDEX IF NOT EXISTS {SCHEDULE_TABLE}_execute_at_idx
                 ON {SCHEDULE_TABLE}(execute_at_ms)
-                """
-            )
+                """)
 
         await self._datastores.main.db_pool.runInteraction(
             "pangea_delete_user_create_schedule_table",

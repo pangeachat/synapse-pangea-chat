@@ -1,4 +1,5 @@
 """Persistence contracts across retries and reconstructed module instances."""
+
 import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch

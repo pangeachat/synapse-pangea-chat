@@ -242,11 +242,9 @@ class SuspensionFlag(Protocol):
     """Synapse's ``users.suspended``, read and written inside a module
     transaction (``suspension.py``)."""
 
-    def read_txn(self, txn: Any, user_id: str) -> bool:
-        ...
+    def read_txn(self, txn: Any, user_id: str) -> bool: ...
 
-    def set_txn(self, txn: Any, user_id: str, suspended: bool) -> None:
-        ...
+    def set_txn(self, txn: Any, user_id: str, suspended: bool) -> None: ...
 
 
 # (lti_issuer, lti_context_id, lti_user_id): a Canvas identity.
@@ -1450,9 +1448,11 @@ class StudentInvitationStore:
                     before["send_count"],
                     before["last_sent_at_ms"],
                     before["send_at_ms"] if retry_at is not None else None,
-                    retry_at
-                    if retry_at is not None
-                    else (before["send_at_ms"] if keep_schedule else None),
+                    (
+                        retry_at
+                        if retry_at is not None
+                        else (before["send_at_ms"] if keep_schedule else None)
+                    ),
                     before["id"],
                     before["send_count"] + 1,
                 ),

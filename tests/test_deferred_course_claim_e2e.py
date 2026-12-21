@@ -1,4 +1,5 @@
 """Real Synapse/Postgres/SMTP coverage of roomless invitations and recovery."""
+
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor

@@ -981,8 +981,9 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
             ({"version_id": SIGNATURE, "used_fallback_version": True}, False),
         ):
             cms = AsyncMock(return_value=(200, json.dumps(body).encode()))
-            with self.subTest(body=body), patch.object(
-                discussion_room, "cms_request", cms
+            with (
+                self.subTest(body=body),
+                patch.object(discussion_room, "cms_request", cms),
             ):
                 self.assertEqual(
                     await self.resource._choreo_knows(ACTIVITY, SIGNATURE, "tok"),
@@ -1077,8 +1078,9 @@ class TestDirectJoinCheck(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_broken_check_fails_open_and_is_captured(self):
         self.read_state.side_effect = RuntimeError("state unavailable")
-        with patch.object(join_check, "capture_exception") as capture, self.assertLogs(
-            join_check.logger, "ERROR"
+        with (
+            patch.object(join_check, "capture_exception") as capture,
+            self.assertLogs(join_check.logger, "WARNING"),
         ):
             self.assertEqual(await self._may_join(_student(2)), NOT_SPAM)
         capture.assert_called_once()

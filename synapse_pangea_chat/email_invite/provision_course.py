@@ -15,6 +15,7 @@ Design: knock-with-code.instructions.md, "Claiming a course". Mechanics:
   settings verified; the room is answered in ``already_joined``, with no
   asynchronous polling response.
 """
+
 from __future__ import annotations
 
 import json

@@ -28,9 +28,10 @@ NOTE = "a teacher's own words about unit three"
 class TestReport(unittest.TestCase):
     def test_a_failure_is_reported_as_its_type_never_its_message(self) -> None:
         sentry = mock.Mock()
-        with mock.patch.object(reporting, "sentry_sdk", sentry), self.assertLogs(
-            reporting.logger, "ERROR"
-        ) as logs:
+        with (
+            mock.patch.object(reporting, "sentry_sdk", sentry),
+            self.assertLogs(reporting.logger, "WARNING") as logs,
+        ):
             reporting.report_failure(
                 "migrate_course_can_dos: a write failed",
                 ValueError(NOTE),
@@ -47,9 +48,10 @@ class TestReport(unittest.TestCase):
         sentry.capture_exception.assert_not_called()
 
     def test_without_sentry_a_report_is_still_logged(self) -> None:
-        with mock.patch.object(reporting, "sentry_sdk", None), self.assertLogs(
-            reporting.logger, "WARNING"
-        ) as logs:
+        with (
+            mock.patch.object(reporting, "sentry_sdk", None),
+            self.assertLogs(reporting.logger, "WARNING") as logs,
+        ):
             reporting.report("migrate_course_progress: records left unmoved", refused=2)
         self.assertIn("refused=2", logs.output[0])
 

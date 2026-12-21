@@ -5,6 +5,8 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from synapse.api.errors import AuthError, NotFoundError
+
 from synapse_pangea_chat import PangeaChat
 from synapse_pangea_chat.notice_delivery import categories, tokens
 from synapse_pangea_chat.notice_delivery.click import NoticeClick
@@ -1054,8 +1056,9 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
                 threepids=_confirmed("alice@example.test"), currently_active=active
             )
             handler = self._handler(api)
-            with patch(self.CMS_REQUEST, new=self._answer(refused=True)) as ask, patch(
-                self.RULE, new=AsyncMock()
+            with (
+                patch(self.CMS_REQUEST, new=self._answer(refused=True)) as ask,
+                patch(self.RULE, new=AsyncMock()),
             ):
                 result = await handler.deliver(self._body())
             self.assertEqual(result["channel"], CHANNEL_REFUSED)
@@ -1086,8 +1089,9 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(medium="msisdn", address="+1555", validated_at=NOW_MS),
         ]
         handler = self._handler(_api(threepids=threepids))
-        with patch(self.CMS_REQUEST, new=self._answer()) as ask, patch(
-            self.RULE, new=AsyncMock()
+        with (
+            patch(self.CMS_REQUEST, new=self._answer()) as ask,
+            patch(self.RULE, new=AsyncMock()),
         ):
             result = await handler.deliver(self._body())
         self.assertEqual(result["channel"], CHANNEL_PUSH)
@@ -1114,8 +1118,9 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_account_without_a_confirmed_address_makes_no_call(self):
         handler = self._handler(_api(threepids=()))
-        with patch(self.CMS_REQUEST, new=self._answer(refused=True)) as ask, patch(
-            self.RULE, new=AsyncMock()
+        with (
+            patch(self.CMS_REQUEST, new=self._answer(refused=True)) as ask,
+            patch(self.RULE, new=AsyncMock()),
         ):
             result = await handler.deliver(self._body())
         ask.assert_not_awaited()
@@ -1132,13 +1137,16 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name):
                 api = _api(threepids=_confirmed("alice@example.test"))
                 handler = self._handler(api)
-                with patch(self.CMS_REQUEST, new=request), patch(
-                    self.RULE, new=AsyncMock()
-                ), patch(
-                    "synapse_pangea_chat.notice_delivery.deliver.capture_exception"
-                ) as capture, self.assertLogs(
-                    "synapse.module.synapse_pangea_chat.notice_delivery.deliver",
-                    level="ERROR",
+                with (
+                    patch(self.CMS_REQUEST, new=request),
+                    patch(self.RULE, new=AsyncMock()),
+                    patch(
+                        "synapse_pangea_chat.notice_delivery.deliver.capture_exception"
+                    ) as capture,
+                    self.assertLogs(
+                        "synapse.module.synapse_pangea_chat.notice_delivery.deliver",
+                        level="WARNING",
+                    ),
                 ):
                     result = await handler.deliver(self._body())
                 self.assertEqual(result["channel"], CHANNEL_NONE)
@@ -1150,8 +1158,9 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
     async def test_a_suppressed_address_gets_no_email_but_push_still_goes(self):
         api = _api(threepids=_confirmed("alice@example.test"))
         handler = self._handler(api, sent=0, attempted=0)
-        with patch(self.CMS_REQUEST, new=self._answer(suppressed=True)), patch(
-            self.RULE, new=AsyncMock()
+        with (
+            patch(self.CMS_REQUEST, new=self._answer(suppressed=True)),
+            patch(self.RULE, new=AsyncMock()),
         ):
             result = await handler.deliver(self._body())
         self.assertEqual(result["channel"], CHANNEL_NONE)
@@ -1160,8 +1169,9 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
         api._hs.get_send_email_handler.return_value.send_email.assert_not_awaited()
 
         pushed = self._handler(_api(threepids=_confirmed("alice@example.test")), sent=1)
-        with patch(self.CMS_REQUEST, new=self._answer(suppressed=True)), patch(
-            self.RULE, new=AsyncMock()
+        with (
+            patch(self.CMS_REQUEST, new=self._answer(suppressed=True)),
+            patch(self.RULE, new=AsyncMock()),
         ):
             self.assertEqual(
                 (await pushed.deliver(self._body()))["channel"], CHANNEL_PUSH
@@ -1196,12 +1206,13 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
                 (503, b"{}"),
             ]
         )
-        with patch(self.CMS_REQUEST, new=answers), patch(
-            self.RULE, new=AsyncMock()
-        ), patch(
-            "synapse_pangea_chat.notice_delivery.deliver.capture_exception"
-        ) as capture, self.assertLogs(
-            level="ERROR"
+        with (
+            patch(self.CMS_REQUEST, new=answers),
+            patch(self.RULE, new=AsyncMock()),
+            patch(
+                "synapse_pangea_chat.notice_delivery.deliver.capture_exception"
+            ) as capture,
+            self.assertLogs(level="WARNING"),
         ):
             result = await handler.deliver(self._body())
         self.assertEqual(result["channel"], CHANNEL_NONE)
@@ -1218,3 +1229,132 @@ class TestContactRefusal(unittest.IsolatedAsyncioTestCase):
             result = await self._handler(api).deliver(self._body())
         self.assertEqual(result["reason"], "category_refused")
         ask.assert_not_awaited()
+
+
+DELIVER_CAPTURE = "synapse_pangea_chat.notice_delivery.deliver.capture_throttled"
+CLICK_CAPTURE = "synapse_pangea_chat.notice_delivery.click.capture_throttled"
+PUSH_RULE = "synapse_pangea_chat.notice_delivery.deliver.ensure_bot_notice_push_rule"
+
+
+class TestFailuresReachSentry(unittest.IsolatedAsyncioTestCase):
+    """A failure answered with a plausible value is reported to Sentry by its
+    reason code and error type only; an expected state reports nothing."""
+
+    def setUp(self):
+        reset_confirmed_users_for_tests()
+
+    async def test_an_unreadable_presence_counts_as_not_in_app_and_is_reported(self):
+        api = _api()
+        api._hs.get_presence_handler.return_value.current_state_for_user = AsyncMock(
+            side_effect=RuntimeError("presence down for @alice:my.domain.name")
+        )
+        handler = DeliverNotice(api, _config(), _direct_push(0, 0))
+        with patch(DELIVER_CAPTURE) as capture:
+            self.assertFalse(await handler._is_in_app(USER))
+        capture.assert_called_once_with(
+            "notice_presence_read_failed",
+            "notice delivery could not read presence",
+            level="error",
+            every_seconds=900.0,
+            tags={"error_type": "RuntimeError"},
+        )
+        self.assertNotIn("alice", str(capture.mock_calls))
+
+    async def test_a_presence_read_reports_nothing(self):
+        handler = DeliverNotice(_api(), _config(), _direct_push(0, 0))
+        with patch(DELIVER_CAPTURE) as capture:
+            self.assertFalse(await handler._is_in_app(USER))
+        capture.assert_not_called()
+
+    async def test_a_failed_email_send_answers_send_failed_and_is_reported(self):
+        api = _api(
+            threepids=[SimpleNamespace(medium="email", address="alice@example.test")]
+        )
+        api._hs.get_send_email_handler.return_value.send_email = AsyncMock(
+            side_effect=ConnectionRefusedError("smtp refused alice@example.test")
+        )
+        handler = DeliverNotice(api, _config(), _direct_push(0, 0))
+        with (
+            patch(PUSH_RULE, new=AsyncMock(return_value=False)),
+            patch(DELIVER_CAPTURE) as capture,
+        ):
+            result = await handler.deliver(
+                {
+                    "user_id": USER,
+                    "category": "activity_nudges",
+                    "variant": "do_activity",
+                    "body": "Ready for an activity?",
+                }
+            )
+        self.assertEqual(result["channel"], CHANNEL_NONE)
+        self.assertEqual(result["reason"], "send_failed")
+        capture.assert_called_once_with(
+            "notice_email_send_failed",
+            "notice email send failed",
+            level="error",
+            every_seconds=900.0,
+            tags={"error_type": "ConnectionRefusedError"},
+        )
+        self.assertNotIn("alice", str(capture.mock_calls))
+
+    async def test_a_sent_email_reports_nothing(self):
+        api = _api(
+            threepids=[SimpleNamespace(medium="email", address="alice@example.test")]
+        )
+        handler = DeliverNotice(api, _config(), _direct_push(0, 0))
+        with (
+            patch(PUSH_RULE, new=AsyncMock(return_value=False)),
+            patch(DELIVER_CAPTURE) as capture,
+        ):
+            result = await handler.deliver(
+                {
+                    "user_id": USER,
+                    "category": "activity_nudges",
+                    "variant": "do_activity",
+                    "body": "Ready for an activity?",
+                }
+            )
+        self.assertEqual(result["channel"], CHANNEL_EMAIL)
+        capture.assert_not_called()
+
+    def _payload(self):
+        return {"k": "click", "u": USER, "e": "$notice:x", "r": "!dm:x"}
+
+    async def test_an_open_that_could_not_be_written_is_reported(self):
+        api = _api()
+        api.create_and_send_event_into_room = AsyncMock(
+            side_effect=RuntimeError("database down for @alice:my.domain.name")
+        )
+        with patch(CLICK_CAPTURE) as capture:
+            recorded = await NoticeClick(api, _config()).record_open(self._payload())
+        self.assertFalse(recorded)
+        capture.assert_called_once_with(
+            "notice_open_not_recorded",
+            "notice open could not be recorded",
+            level="error",
+            every_seconds=900.0,
+            tags={"error_type": "RuntimeError"},
+        )
+        self.assertNotIn("alice", str(capture.mock_calls))
+
+    async def test_a_room_that_refuses_the_open_reports_nothing(self):
+        # The person left their bot DM, or it is gone: expected for an old link.
+        for error in (
+            AuthError(403, "not in room"),
+            NotFoundError("no such room"),
+        ):
+            with self.subTest(type(error).__name__):
+                api = _api()
+                api.create_and_send_event_into_room = AsyncMock(side_effect=error)
+                with patch(CLICK_CAPTURE) as capture:
+                    recorded = await NoticeClick(api, _config()).record_open(
+                        self._payload()
+                    )
+                self.assertFalse(recorded)
+                capture.assert_not_called()
+
+    async def test_a_recorded_open_reports_nothing(self):
+        with patch(CLICK_CAPTURE) as capture:
+            recorded = await NoticeClick(_api(), _config()).record_open(self._payload())
+        self.assertTrue(recorded)
+        capture.assert_not_called()

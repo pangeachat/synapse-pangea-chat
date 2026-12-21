@@ -105,10 +105,11 @@ class StaleProgressGuard:
         # since raising here would refuse it with a 500, and the nightly pass
         # repairs a stale record
         except Exception as e:
-            logger.exception(
+            logger.warning(
                 "stale_progress_guard: checking %s in %s failed",
                 event.type,
                 event.room_id,
+                exc_info=True,
             )
             capture_exception(e)
             return _ALLOW
@@ -237,7 +238,7 @@ class RetiredCanDos(Resource):
                 send_cors=True,
             )
         except Exception as e:
-            logger.exception("Error handling the retired Can-Do map")
+            logger.warning("Error handling the retired Can-Do map", exc_info=True)
             capture_exception(e)
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True

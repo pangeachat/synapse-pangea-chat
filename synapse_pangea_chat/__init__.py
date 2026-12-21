@@ -1770,9 +1770,7 @@ class PangeaChat:
                 moderation_exempt.legacy_key_error(
                     [str(value) for value in legacy_exempt]
                     if isinstance(legacy_exempt, (list, tuple))
-                    else []
-                    if legacy_exempt is None
-                    else [str(legacy_exempt)]
+                    else [] if legacy_exempt is None else [str(legacy_exempt)]
                 )
             )
 

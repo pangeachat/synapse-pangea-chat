@@ -93,9 +93,12 @@ class TestProvisionCanDoList(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         for code in (CMS_UNAVAILABLE, TIMEOUT):
-            with self.subTest(code=code), patch(
-                "synapse_pangea_chat.email_invite.course_missions.capture_message"
-            ) as capture:
+            with (
+                self.subTest(code=code),
+                patch(
+                    "synapse_pangea_chat.email_invite.course_missions.capture_message"
+                ) as capture,
+            ):
                 create_room, reader, room = await self._claim(
                     CourseMissionsError(code, "detail")
                 )
@@ -143,7 +146,7 @@ class TestProvisionCanDoList(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_read_is_logged_without_sentry(self) -> None:
         with self.assertLogs(
             "synapse.module.synapse_pangea_chat.email_invite.course_missions",
-            "ERROR",
+            "WARNING",
         ) as logs:
             await self._claim(CourseMissionsError(QUEST_NOT_FOUND))
 

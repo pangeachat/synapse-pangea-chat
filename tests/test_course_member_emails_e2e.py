@@ -115,16 +115,16 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
             module_config=_module_config(),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (_, root) = await self.new_user("root", admin=True)
-        (teacher_id, teacher) = await self.new_user("teacher")
-        (coteacher_id, coteacher) = await self.new_user("coteacher")
-        (s1_id, s1) = await self.new_user("student1")
-        (s2_id, s2) = await self.new_user("student2")
-        (s3_id, s3) = await self.new_user("student3")
+        _, root = await self.new_user("root", admin=True)
+        teacher_id, teacher = await self.new_user("teacher")
+        coteacher_id, coteacher = await self.new_user("coteacher")
+        s1_id, s1 = await self.new_user("student1")
+        s2_id, s2 = await self.new_user("student2")
+        s3_id, s3 = await self.new_user("student3")
         # A bot by the module's naming rule (`bot-*`): every localpart here
         # carries the test's tag, so the bare `bot` form cannot be used.
-        (bot_id, bot) = await self.new_user("bot-helper")
-        (_, outsider) = await self.new_user("outsider")
+        bot_id, bot = await self.new_user("bot-helper")
+        _, outsider = await self.new_user("outsider")
 
         # Addresses are unique server-wide, so each carries the test's tag.
         tag = self.tag
@@ -227,7 +227,7 @@ class TestCourseMemberEmailsDisabled(CourseMemberEmailsHelpers, BaseSynapseE2ETe
             module_config=_module_config(enabled=False),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (_, teacher) = await self.new_user("teacher")
+        _, teacher = await self.new_user("teacher")
         course = self._create_room(teacher, creation_content={"type": "m.space"})
         # With the flag off the path does not exist.
         self.assertEqual(self._call(course, teacher).status_code, 404)
@@ -241,8 +241,8 @@ class TestCourseMemberEmailsRateLimit(CourseMemberEmailsHelpers, BaseSynapseE2ET
             module_config=_module_config(requests_per_burst=2),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (_, teacher) = await self.new_user("teacher")
-        (_, other) = await self.new_user("otherteacher")
+        _, teacher = await self.new_user("teacher")
+        _, other = await self.new_user("otherteacher")
         course = self._create_room(teacher, creation_content={"type": "m.space"})
         other_course = self._create_room(other, creation_content={"type": "m.space"})
         self.assertEqual(self._call(course, teacher).status_code, 200)

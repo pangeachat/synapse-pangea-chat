@@ -351,16 +351,20 @@ def register_student_invitations(
             base,
         ),
     )
-    api.register_third_party_rules_callbacks(
-        on_new_event=MembershipRelease(store, claims).on_new_event
-    )
     # Protected courses: the event and directory rules and the controls on
     # every process; the membership records once, on the main process (the
-    # hook fires on every process that sees the event).
+    # hook fires on every process that sees the event). The release on leave
+    # and the managed rule on a power-level change write the same rows, so
+    # they too run on the main process only: on every process at once, all
+    # but one write failed serialization (SYNAPSE-F4). The main process sees
+    # every event: those it persists, and the rest through replication.
     ProtectedRules(api, store, admins)
     controls.register()
     suspensions.check()
     if api.worker_name is None:
+        api.register_third_party_rules_callbacks(
+            on_new_event=MembershipRelease(store, claims).on_new_event
+        )
         joins = ManagedMembership(
             api,
             store,

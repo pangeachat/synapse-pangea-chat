@@ -400,9 +400,11 @@ class CourseClaimStore:
                 "invitation_id": room_id,
                 "room_id": room_id,
                 "claimant": claimant,
-                "status": "completed"
-                if completed is not None
-                else ("provisioning" if claimant else "prepared"),
+                "status": (
+                    "completed"
+                    if completed is not None
+                    else ("provisioning" if claimant else "prepared")
+                ),
                 "created_at_ms": created,
                 "completed_at_ms": completed,
                 "deliveries": [],

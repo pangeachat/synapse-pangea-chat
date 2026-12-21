@@ -90,7 +90,6 @@ replacement, ``scripts/write_course_copies.py --undo``.
 A dry run does everything but the writes, including the CMS read.
 """
 
-
 from __future__ import annotations
 
 import logging
@@ -550,7 +549,7 @@ class SetCoursePlan(Resource):
             try:
                 result = await self._course_missions.read(req.quest_id)
             except CourseMissionsError as e:
-                logger.error(
+                logger.warning(
                     "set_course_plan: no Can-Do list could be built for quest "
                     "%s in %s (%s); refused, nothing written",
                     req.quest_id,

@@ -418,10 +418,11 @@ class CourseDefaultChats:
                 )
         except Exception as e:
             # A failure here must never reject or delay the event itself.
-            logger.exception(
+            logger.warning(
                 "course_default_chats hook failed for %s in %s",
                 event.event_id,
                 event.room_id,
+                exc_info=True,
             )
             _capture_exception(e)
 
@@ -1127,7 +1128,7 @@ class SyncCourseDefaultChats(Resource):
                 send_cors=True,
             )
         except Exception as e:
-            logger.exception("Error syncing course default chats")
+            logger.warning("Error syncing course default chats", exc_info=True)
             _capture_exception(e)
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
@@ -1242,7 +1243,7 @@ class RecoverCourseDefaultChat(Resource):
                 send_cors=True,
             )
         except Exception as e:
-            logger.exception("Error recovering a course default chat")
+            logger.warning("Error recovering a course default chat", exc_info=True)
             _capture_exception(e)
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True

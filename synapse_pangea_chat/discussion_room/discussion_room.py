@@ -340,11 +340,11 @@ class DiscussionRoom(Resource):
             status = 429
             body = {"error": "Busy, try again", "errcode": "M_LIMIT_EXCEEDED"}
         except (CmsUnavailable, ChoreoUnavailable) as e:
-            logger.error("discussion_room: %s: %s", type(e).__name__, e)
+            logger.warning("discussion_room: %s: %s", type(e).__name__, e)
             capture_exception(e)
             status, body = 502, {"error": "Could not check the discussion"}
         except Exception as e:
-            logger.exception("discussion_room request failed")
+            logger.warning("discussion_room request failed", exc_info=True)
             capture_exception(e)
             status, body = 500, {"error": "Internal server error"}
         respond_with_json(request, status, body, send_cors=True)
@@ -479,7 +479,7 @@ class DiscussionRoom(Resource):
                 # The bot can't be removed, so this is a bug or a manual change.
                 self._reported_botless.add(ref.room_id)
                 error = RuntimeError(f"discussion room {ref.room_id} has no bot")
-                logger.error("discussion_room: %s", error)
+                logger.warning("discussion_room: %s", error)
                 capture_exception(error)
             views.append(view)
         return views
@@ -716,10 +716,11 @@ class DiscussionRoom(Resource):
                 )
                 self._views.pop(key, None)
         except Exception as e:
-            logger.exception(
+            logger.warning(
                 "discussion_room: could not release %s's seat in %s",
                 user_id,
                 reservation.room_id,
+                exc_info=True,
             )
             capture_exception(e)
 
@@ -936,7 +937,9 @@ class DiscussionRoom(Resource):
                 new_membership="leave",
             )
         except Exception as e:
-            logger.exception("discussion_room: bot could not leave %s", room_id)
+            logger.warning(
+                "discussion_room: bot could not leave %s", room_id, exc_info=True
+            )
             capture_exception(e)
         raise RuntimeError(f"could not list {room_id} under {course_id}") from failure
 

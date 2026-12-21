@@ -269,7 +269,7 @@ class TestClaimRules(_Base):
 
     async def test_claim_transaction_rechecks_every_rule_itself(self):
         """The database step refuses on its own, whatever the caller checked."""
-        (inv, by_match) = await self.h.add(INVITED, "second@school.example")
+        inv, by_match = await self.h.add(INVITED, "second@school.example")
         ident = inv["invitation_id"]
         # No match, no request: refused, even with the teacher's grant.
         for grant in (False, True):
@@ -340,7 +340,7 @@ class TestClaimRules(_Base):
     async def test_course_admin_claiming_own_course_invitation_is_joined_but_not_managed(
         self,
     ):
-        (own, elsewhere) = await self.h.add(INVITED, "second@school.example")
+        own, elsewhere = await self.h.add(INVITED, "second@school.example")
         (other_course,) = await self.h.add(INVITED, room=OTHER_ROOM)
         self.h.admins.admins.add((ROOM, STUDENT))
         self.h.verify(STUDENT, INVITED_KEY)
@@ -521,7 +521,7 @@ class TestClaimRules(_Base):
         self.assertIsNotNone(await self.h.store.managed_record(STUDENT, OTHER_ROOM))
 
     async def test_every_claim_writes_managed_record_revoke_keeps_it(self):
-        (by_email, by_grant) = await self.h.add(INVITED, "third@school.example")
+        by_email, by_grant = await self.h.add(INVITED, "third@school.example")
         self.h.verify(STUDENT, INVITED_KEY)
         await self.h.open(STUDENT, by_email["invitation_id"])
         await self.h.open(OTHER, by_grant["invitation_id"])
@@ -1600,6 +1600,43 @@ class TestClaimByEmailHook(_Base):
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
 
 
+def _new_event_owners(worker_name: Optional[str]) -> List[str]:
+    """The classes whose ``on_new_event`` the module registers on a process."""
+    import synapse_pangea_chat.student_invitations as module
+
+    api = MagicMock()
+    api.worker_name = worker_name
+    api.read_templates.return_value = [MagicMock(), MagicMock()]
+    config = MagicMock()
+    config.student_invitation_rate_limits = {}
+    # The startup checks of Synapse internals and the send loop are not what
+    # this reads; each has its own tests.
+    with (
+        patch.object(module.Controls, "register"),
+        patch.object(module.Suspensions, "check"),
+        patch.object(module.ScheduledInvites, "start"),
+    ):
+        module.register_student_invitations(api, config)
+    return [
+        type(call.kwargs["on_new_event"].__self__).__name__
+        for call in api.register_third_party_rules_callbacks.call_args_list
+        if "on_new_event" in call.kwargs
+    ]
+
+
+class TestMembershipReleaseRunsOnOneProcess(unittest.TestCase):
+    """Synapse calls on_new_event for every event on every process. The
+    release and the managed rule write the same rows wherever they run, so
+    on every process at once all but one write failed serialization
+    (SYNAPSE-F4). The main process sees every event, so it alone runs them."""
+
+    def test_the_main_process_registers_the_release(self):
+        self.assertIn("MembershipRelease", _new_event_owners(None))
+
+    def test_a_worker_does_not(self):
+        self.assertNotIn("MembershipRelease", _new_event_owners("generic-0"))
+
+
 class TestMembershipRelease(_Base):
     async def test_leave_kick_or_ban_sets_the_invitation_left_and_keeps_the_managed_record(
         self,
@@ -1919,7 +1956,7 @@ class TestEvents(_Base):
     course admins, never logged."""
 
     async def test_every_invitation_action_writes_its_event_with_its_actor(self):
-        (a, b, c) = await self.h.add(
+        a, b, c = await self.h.add(
             INVITED, "second@school.example", "third@school.example"
         )
         send = {
