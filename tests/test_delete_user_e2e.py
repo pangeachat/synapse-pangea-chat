@@ -425,20 +425,28 @@ class _CourseHelpers:
     def _headers(self, token: str) -> Dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
 
-    def _create_course(self, token: str, plan: Optional[Dict[str, Any]] = None) -> str:
+    def _create_course(
+        self,
+        token: str,
+        plan: Optional[Dict[str, Any]] = None,
+        levels: Optional[Dict[str, int]] = None,
+    ) -> str:
         initial_state: List[Dict[str, Any]] = []
         if plan is not None:
             initial_state.append(
                 {"type": "pangea.course_plan", "state_key": "", "content": plan}
             )
+        body: Dict[str, Any] = {
+            "preset": "public_chat",
+            "creation_content": {"type": "m.space"},
+            "initial_state": initial_state,
+        }
+        if levels is not None:
+            body["power_level_content_override"] = {"users": levels}
         response = requests.post(
             f"{self.server_url}/_matrix/client/v3/createRoom",
             headers=self._headers(token),
-            json={
-                "preset": "public_chat",
-                "creation_content": {"type": "m.space"},
-                "initial_state": initial_state,
-            },
+            json=body,
         )
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["room_id"]
@@ -507,6 +515,18 @@ class TestDeleteUserOnlyTeacherE2E(
         # schedule is left to carry the delete out later.
         self.assertTrue(self._can_log_in("soleteacher", "pw1"))
         self.assertEqual(self._count_schedules(teacher_id), 0)
+
+    async def test_the_only_owner_is_refused_while_only_admins_stay(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        owner_id, owner_token = await self.new_user("soleowner", password="pw1")
+        admin_id, admin_token = await self.new_user("coadmin", password="pw2")
+        course = self._create_course(owner_token, self._PLAN, {owner_id: 150})
+        self._join(course, admin_token)
+        self._make_teacher(course, admin_id, owner_token)
+
+        self.assertEqual(self._post_delete(owner_token, "schedule").status_code, 200)
+        self._assert_only_teacher(self._post_delete(owner_token, "force"))
+        self.assertTrue(self._can_log_in("soleowner", "pw1"))
 
     async def test_co_teacher_deletes_then_the_last_is_refused(self):
         await self.homeserver(module_config=self._MODULE_CONFIG)
@@ -657,6 +677,23 @@ class TestOnlyTeacherLeaveE2E(_CourseHelpers, _DeleteUserHelpers, BaseSynapseE2E
         self.assertEqual(response.status_code, 200, response.text)
         self._assert_only_teacher(self._leave(course, first_token))
         self.assertEqual(self._membership(course, first_id, first_token), "join")
+
+    async def test_the_only_owner_is_refused_until_another_owner_stays(self):
+        # The app makes a course's creator its owner, a level above admin.
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        owner_id, owner_token = await self.new_user("leaveowner")
+        admin_id, admin_token = await self.new_user("leaveadmin")
+        course = self._create_course(owner_token, self._PLAN, {owner_id: 150})
+        self._join(course, admin_token)
+        self._make_teacher(course, admin_id, owner_token)
+
+        self._assert_only_teacher(self._leave(course, owner_token))
+        self.assertEqual(self._membership(course, owner_id, owner_token), "join")
+
+        response = self._set_level(course, owner_token, admin_id, 150)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = self._leave(course, owner_token)
+        self.assertEqual(response.status_code, 200, response.text)
 
     async def test_a_deleted_co_teacher_no_longer_counts(self):
         await self.homeserver(module_config=self._MODULE_CONFIG)

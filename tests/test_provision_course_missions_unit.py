@@ -84,7 +84,9 @@ class TestProvisionCanDoList(unittest.IsolatedAsyncioTestCase):
             create_room.await_args.kwargs["requester"].user.to_string(), TEACHER
         )
         power = state["m.room.power_levels"]["content"]
-        self.assertEqual(power["users"], {TEACHER: 100})
+        # The claimant is the course's owner (admin-dash#584): above the admins'
+        # 100, so only an owner can demote or remove an admin.
+        self.assertEqual(power["users"], {TEACHER: 150})
         self.assertEqual(power["events"]["pangea.course_missions"], 100)
 
     async def test_a_cms_failure_creates_the_course_captures_and_rebuilds_later(

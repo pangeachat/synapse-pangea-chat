@@ -25,6 +25,9 @@ from synapse_pangea_chat.analytics_push_suppression import (
 )
 from synapse_pangea_chat.blocked_join_gate import server_initiated_join
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
+from synapse_pangea_chat.course_member_emails.members import (
+    COURSE_ADMIN_POWER_LEVEL,
+)
 from synapse_pangea_chat.protected_refusal import (
     CONTROL_BY_FIELD,
     CONTROL_FIELD,
@@ -392,16 +395,18 @@ class InstructorGrant:
                 if isinstance(creator, str) and creator in joined_members:
                     creator_power_users.add(creator)
 
+        # Levels above admin rank as admin: a course's owner (admin-dash#584)
+        # and its creators teach alongside its admins, one cohort, so a
+        # co-teacher at 100 is not left out next to an owner at 150.
         member_powers: dict[str, int] = {}
         for member_id in joined_members:
             if member_id in creator_power_users:
-                member_powers[member_id] = 100
+                power = COURSE_ADMIN_POWER_LEVEL
             elif member_id in users_power_levels:
-                member_powers[member_id] = self._coerce_int(
-                    users_power_levels[member_id], users_default
-                )
+                power = self._coerce_int(users_power_levels[member_id], users_default)
             else:
-                member_powers[member_id] = users_default
+                power = users_default
+            member_powers[member_id] = min(power, COURSE_ADMIN_POWER_LEVEL)
 
         caller_power = member_powers.get(caller_id, users_default)
 

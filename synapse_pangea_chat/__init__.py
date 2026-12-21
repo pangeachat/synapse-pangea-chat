@@ -64,6 +64,16 @@ from synapse_pangea_chat.email_invite.instructor_invitations import (
 )
 from synapse_pangea_chat.email_invite.provision_course import CourseProvisioner
 from synapse_pangea_chat.email_invite.student_invitation_api import StudentInvitationAPI
+from synapse_pangea_chat.email_invite.teacher_invitations import (
+    PATH as TEACHER_INVITATIONS_PATH,
+)
+from synapse_pangea_chat.email_invite.teacher_invitations import (
+    RATE_LIMIT_ROUTE as TEACHER_INVITATIONS_RATE_LIMIT,
+)
+from synapse_pangea_chat.email_invite.teacher_invitations import (
+    TeacherInvitations,
+    TeacherInvitationsResource,
+)
 from synapse_pangea_chat.email_policy import EmailPolicy
 from synapse_pangea_chat.export_user_data import ExportUserData
 from synapse_pangea_chat.find_user_by_email import FindUserByEmail
@@ -111,6 +121,7 @@ from synapse_pangea_chat.notice_delivery import (
     ReconcileNotices,
     RefusalStore,
 )
+from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.preview_with_code import (
     DEFAULT_PREVIEW_WITH_CODE_STATE_EVENT_TYPES,
     PreviewWithCode,
@@ -135,7 +146,14 @@ from synapse_pangea_chat.safety_incidents import register_safety_incidents
 from synapse_pangea_chat.set_course_plan import SetCoursePlan
 from synapse_pangea_chat.stale_progress_guard import register_stale_progress_guard
 from synapse_pangea_chat.student_invitations import register_student_invitations
-from synapse_pangea_chat.student_invitations.rate_limits import parse_rate_limits
+from synapse_pangea_chat.student_invitations.rate_limits import (
+    limit_for,
+    parse_rate_limits,
+)
+from synapse_pangea_chat.student_invitations.rooms import (
+    ModuleCourseAdmins,
+    ModuleCourseRooms,
+)
 from synapse_pangea_chat.user_activity import (
     CourseActivities,
     UserActivity,
@@ -548,6 +566,37 @@ class PangeaChat:
                 api, config, course_claim_store, course_claim_store.invitations
             ),
         )
+        # A course admin's own teacher invitations (the dashboard's Add teachers):
+        # the same invitation, emailed by this module now or at the teacher's time.
+        teacher_invitations = TeacherInvitations(
+            api,
+            course_claim_store.invitations,
+            course_claim_store,
+            CourseInvitationAPI(
+                api,
+                config,
+                course_claim_store,
+                course_claim_store.invitations,
+                course_claim_mailer,
+                "reminder",
+            ),
+            ModuleCourseAdmins(api),
+            ModuleCourseRooms(api),
+        )
+        burst, seconds = limit_for(
+            config.student_invitation_rate_limits, TEACHER_INVITATIONS_RATE_LIMIT
+        )
+        api.register_web_resource(
+            path=TEACHER_INVITATIONS_PATH,
+            resource=TeacherInvitationsResource(
+                api,
+                teacher_invitations,
+                SlidingWindowRateLimiter(
+                    requests_per_burst=burst, burst_duration_seconds=seconds
+                ),
+            ),
+        )
+        teacher_invitations.start()
 
         # --- Room Code ---
 

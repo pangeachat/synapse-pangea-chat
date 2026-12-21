@@ -8,6 +8,9 @@ from urllib.parse import quote
 import psycopg2
 import requests
 
+from synapse_pangea_chat.email_invite.course_space_defaults import (
+    COURSE_OWNER_POWER_LEVEL,
+)
 from tests.base_e2e import BaseSynapseE2ETest
 from tests.mock_cms_server import MockCmsServer
 from tests.smtp_sink import SmtpSink, body_text
@@ -202,7 +205,7 @@ class TestDeferredCourseClaimE2E(BaseSynapseE2ETest):
         self.assertEqual(set(members), {users["teacher"]})
         self.assertEqual(
             self.state(teacher, room, "m.room.power_levels")["users"][users["teacher"]],
-            100,
+            COURSE_OWNER_POWER_LEVEL,
         )
         self.assertEqual(
             self.state(teacher, room, "pangea.course_plan"),

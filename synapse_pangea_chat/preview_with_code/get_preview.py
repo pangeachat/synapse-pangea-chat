@@ -51,7 +51,7 @@ async def get_room_preview_for_code(
     Build a single-room preview from current room state. Read-only.
 
     Returns a dict with top-level Matrix room metadata, the joined-admin list
-    (members with power level == 100), and a bag of pangea.* state events
+    (members with power level >= 100: admins and owners), and a bag of pangea.* state events
     keyed by event type → state_key → full event JSON.
 
     Returns None if room state cannot be read.
@@ -81,7 +81,8 @@ async def get_room_preview_for_code(
             for user_id, level in users_pl.items():
                 if not isinstance(user_id, str):
                     continue
-                if _coerce_int(level) == ADMIN_POWER_LEVEL:
+                power = _coerce_int(level)
+                if power is not None and power >= ADMIN_POWER_LEVEL:
                     admin_user_ids.append(user_id)
 
     admins: List[Dict[str, Any]] = []

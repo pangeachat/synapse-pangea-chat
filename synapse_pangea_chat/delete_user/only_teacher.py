@@ -12,11 +12,17 @@ another worker the cached answer can trail a delete that just finished.
 
 from __future__ import annotations
 
-from typing import Any, Collection, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Collection, List, Mapping, Optional, Set, Tuple
 
 from synapse.storage.database import make_in_list_sql_clause
 
-from synapse_pangea_chat.moderation.courses import COURSE_PLAN_EVENT_TYPE, is_course
+from synapse_pangea_chat.moderation.courses import (
+    COURSE_PLAN_EVENT_TYPE,
+    CREATE_EVENT_TYPE,
+    POWER_LEVELS_EVENT_TYPE,
+    is_course,
+    power_level,
+)
 from synapse_pangea_chat.room_code.instructor_access import (
     course_admins,
     course_admins_in,
@@ -68,12 +74,25 @@ async def courses_only_taught_by(api: Any, user_id: str) -> List[str]:
         return []
     sole: List[str] = []
     for room_id in sorted(await store.get_rooms_for_user(user_id)):
-        plan = await api.get_room_state(
-            room_id, event_filter=[(COURSE_PLAN_EVENT_TYPE, "")]
+        state = await api.get_room_state(
+            room_id,
+            event_filter=[
+                (COURSE_PLAN_EVENT_TYPE, ""),
+                (CREATE_EVENT_TYPE, ""),
+                (POWER_LEVELS_EVENT_TYPE, ""),
+            ],
         )
-        if not is_course(plan):
+        if not is_course(state):
             continue
-        if await sole_teacher(api, room_id, user_id):
+        # Only teachers at her level count: an owner's level stays listed on
+        # the erased account, so the admins left could not delete the course.
+        level = power_level(state, user_id)
+        if await sole_teacher(
+            api,
+            room_id,
+            user_id,
+            counts=lambda other: power_level(state, other) >= level,
+        ):
             sole.append(room_id)
     return sole
 
@@ -83,12 +102,14 @@ async def sole_teacher(
     course_id: str,
     user_id: str,
     after: Optional[Mapping[Tuple[str, str], Any]] = None,
+    counts: Optional[Callable[[str], bool]] = None,
 ) -> bool:
     """Whether ``user_id`` teaches the course ``course_id`` with no other
     active teacher. The caller has checked the room is a course. ``after``
     is the state a change would make, to count the teachers it would leave
     (a teacher handing over in one power-levels change), rather than those
-    the room has now; ``user_id`` is then judged a teacher by the caller."""
+    the room has now; ``user_id`` is then judged a teacher by the caller.
+    ``counts``, when given, narrows which other teachers count."""
     if after is not None:
         others = course_admins_in(api, after) - {user_id}
     else:
@@ -96,5 +117,7 @@ async def sole_teacher(
         if user_id not in teachers:
             return False
         others = teachers - {user_id}
+    if counts is not None:
+        others = frozenset(other for other in others if counts(other))
     store = api._hs.get_datastores().main
     return not others or others <= await deactivated(store, others)

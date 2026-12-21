@@ -13,7 +13,9 @@ with no eligible joined local instructor (409,
 ``ORG.PANGEA.NO_ELIGIBLE_INSTRUCTOR``): the sender has to exist before the
 invitation does. Unchanged input under a key returns the same invitation;
 changed input conflicts. Status reads report it as ``kind`` ``instructor``.
-``GET ?status=`` lists by status (default prepared), newest first. Revocation
+``GET ?status=`` lists by status (default prepared), newest first. The
+engagement runner emails every row it lists, so a course admin's dashboard
+invitation (Synapse emails it) is listed only with ``?source=all``. Revocation
 uses the invitation status resource like any other invitation.
 """
 
@@ -57,6 +59,9 @@ LIST_FIELDS = (
     "created_at_ms",
     "completed_at_ms",
     "delivery_outcome",
+    # Who emails it: ``operator`` (the engagement runner) or ``dashboard`` (this
+    # module), listed only with ``source=all`` so the runner never sees one.
+    "source",
 )
 
 
@@ -161,7 +166,13 @@ class InstructorInvitationAPI(Resource):
         status = values[0].decode("utf-8", errors="replace")
         if len(values) != 1 or status not in LIST_STATUSES:
             raise SynapseError(400, "status must be one of " + ", ".join(LIST_STATUSES))
+        sources = args.get(b"source") or [b"operator"]
+        source = sources[0].decode("utf-8", errors="replace")
+        if len(sources) != 1 or source not in ("operator", "all"):
+            raise SynapseError(400, "source must be operator or all")
         rows = await self.invitations.list_instructor(status)
+        if source == "operator":
+            rows = [row for row in rows if row["source"] != "dashboard"]
         return {
             "invitations": [
                 {

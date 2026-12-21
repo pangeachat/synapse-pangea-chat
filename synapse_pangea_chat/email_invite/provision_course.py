@@ -43,6 +43,7 @@ from synapse_pangea_chat.email_invite.course_missions_rebuild import (
     CourseMissionsRebuild,
 )
 from synapse_pangea_chat.email_invite.course_space_defaults import (
+    COURSE_OWNER_POWER_LEVEL,
     DEFAULT_SPACE_POWER_LEVELS,
     PANGEA_COURSE_PLAN_STATE_EVENT_TYPE,
     build_course_plan_content,
@@ -162,7 +163,7 @@ class CourseProvisioner:
         if create:
             spec = invitation["specification"]
             power = deepcopy(DEFAULT_SPACE_POWER_LEVELS)
-            power["users"] = {user: 100}
+            power["users"] = {user: COURSE_OWNER_POWER_LEVEL}
             initial = [
                 {
                     "type": "m.room.join_rules",
