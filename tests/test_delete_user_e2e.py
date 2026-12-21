@@ -516,6 +516,18 @@ class TestDeleteUserOnlyTeacherE2E(
         self.assertTrue(self._can_log_in("soleteacher", "pw1"))
         self.assertEqual(self._count_schedules(teacher_id), 0)
 
+    async def test_the_only_owner_is_refused_while_only_admins_stay(self):
+        await self.homeserver(module_config=self._MODULE_CONFIG)
+        owner_id, owner_token = await self.new_user("soleowner", password="pw1")
+        admin_id, admin_token = await self.new_user("coadmin", password="pw2")
+        course = self._create_course(owner_token, self._PLAN, {owner_id: 150})
+        self._join(course, admin_token)
+        self._make_teacher(course, admin_id, owner_token)
+
+        self.assertEqual(self._post_delete(owner_token, "schedule").status_code, 200)
+        self._assert_only_teacher(self._post_delete(owner_token, "force"))
+        self.assertTrue(self._can_log_in("soleowner", "pw1"))
+
     async def test_co_teacher_deletes_then_the_last_is_refused(self):
         await self.homeserver(module_config=self._MODULE_CONFIG)
         first_id, first_token = await self.new_user("first", password="pw1")

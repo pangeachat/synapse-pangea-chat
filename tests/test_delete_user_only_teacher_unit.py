@@ -1,7 +1,7 @@
 """Which courses a user is the only teacher of (#464)."""
 
 from types import SimpleNamespace
-from typing import AbstractSet, Collection, Dict, FrozenSet, Set
+from typing import AbstractSet, Any, Collection, Dict, FrozenSet, Optional, Set, Tuple
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
@@ -28,15 +28,34 @@ class _Store:
 
 
 class _Api:
-    def __init__(self, store: _Store, plans: Dict[str, dict]) -> None:
+    def __init__(
+        self,
+        store: _Store,
+        plans: Dict[str, dict],
+        levels: Optional[Dict[str, int]] = None,
+    ) -> None:
         self._hs = SimpleNamespace(get_datastores=lambda: SimpleNamespace(main=store))
         self._plans = plans
+        self._levels = levels
 
     async def get_room_state(self, room_id: str, event_filter: object) -> dict:
         plan = self._plans.get(room_id)
         if plan is None:
             return {}
-        return {("pangea.course_plan", ""): SimpleNamespace(content=plan)}
+        state: Dict[Tuple[str, str], Any] = {
+            ("pangea.course_plan", ""): SimpleNamespace(content=plan)
+        }
+        if self._levels is not None:
+            version = SimpleNamespace(
+                msc4289_creator_power_enabled=False, implicit_room_creator=True
+            )
+            state[("m.room.create", "")] = SimpleNamespace(
+                content={"creator": OTHER}, sender=OTHER, room_version=version
+            )
+            state[("m.room.power_levels", "")] = SimpleNamespace(
+                content={"users": self._levels}, sender=OTHER, room_version=version
+            )
+        return state
 
 
 class TestCoursesOnlyTaughtBy(IsolatedAsyncioTestCase):
@@ -44,9 +63,10 @@ class TestCoursesOnlyTaughtBy(IsolatedAsyncioTestCase):
         self,
         teachers: Dict[str, FrozenSet[str]],
         deactivated: AbstractSet[str] = frozenset(),
+        levels: Optional[Dict[str, int]] = None,
     ) -> list:
         store = _Store(set(teachers), set(deactivated))
-        api = _Api(store, {COURSE: {"uuid": "p"}})
+        api = _Api(store, {COURSE: {"uuid": "p"}}, levels)
 
         async def admins(_api: object, room_id: str) -> FrozenSet[str]:
             return teachers[room_id]
@@ -61,6 +81,14 @@ class TestCoursesOnlyTaughtBy(IsolatedAsyncioTestCase):
 
     async def test_another_active_teacher_lets_her_go(self) -> None:
         self.assertEqual(await self._sole({COURSE: frozenset({ME, OTHER})}), [])
+
+    async def test_the_only_owner_is_refused_while_only_admins_stay(self) -> None:
+        # Her owner level stays listed on the erased account, so the admins
+        # left could not delete the course.
+        both = {COURSE: frozenset({ME, OTHER})}
+        self.assertEqual(await self._sole(both, levels={ME: 150, OTHER: 100}), [COURSE])
+        self.assertEqual(await self._sole(both, levels={ME: 150, OTHER: 150}), [])
+        self.assertEqual(await self._sole(both, levels={ME: 100, OTHER: 150}), [])
 
     async def test_a_deactivated_co_teacher_does_not_count(self) -> None:
         self.assertEqual(
