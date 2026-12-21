@@ -89,7 +89,9 @@ class TestClaimByEmailE2E(ClaimByEmailHelpers, BaseSynapseE2ETest):
         first = self.prepare(op, "first", requested)
         ready = self.sink.wait_for(requested, "Your course is ready")
         self.assertIsNotNone(ready)
-        self.assertIn("where you create your account", " ".join(body_text(ready).split()))
+        self.assertIn(
+            "where you create your account", " ".join(body_text(ready).split())
+        )
         code = re.search(re.escape(APP) + r"/([a-zA-Z0-9]{7})", body_text(ready)).group(
             1
         )
