@@ -37,13 +37,10 @@ from synapse_pangea_chat.public_courses.select_state_sender import (
 )
 from synapse_pangea_chat.student_invitations.protected import (
     how_joined,
-    prior_member,
+    invite_behind,
 )
 from synapse_pangea_chat.student_invitations.report import report_failure
 from synapse_pangea_chat.student_invitations.store import GRADUATED, MANAGED
-
-# How many profile changes back a member event is followed to its invite.
-_MAX_PRIOR = 20
 
 
 def _int(value: Any, default: int = 0) -> int:
@@ -257,7 +254,7 @@ class Graduation:
                 continue
             if event.content.get("membership") not in ("join", "invite"):
                 continue
-            invite = await self._invite_behind(event)
+            invite = await invite_behind(self._main, event)
             marks = (
                 invite.content
                 if invite is not None and invite.sender == user_id
@@ -280,16 +277,3 @@ class Graduation:
             if await self._admins.is_course_admin(other, user_id):
                 return True
         return False
-
-    async def _invite_behind(self, event: Any) -> Optional[Any]:
-        """The invite this member's current membership follows: the event
-        itself for an invite, the one before their join otherwise (past any
-        profile changes). None when there is none."""
-        current = event
-        for _ in range(_MAX_PRIOR):
-            if current.content.get("membership") != "join":
-                break
-            current = await prior_member(self._main, current)
-            if current is None:
-                return None
-        return current if current.content.get("membership") == "invite" else None

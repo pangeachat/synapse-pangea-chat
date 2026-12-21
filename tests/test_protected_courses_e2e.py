@@ -107,13 +107,22 @@ class ProtectedE2E(BaseSynapseE2ETest):
             f"/_matrix/client/v3/rooms/{quote(room, safe='')}/state/{event_type}/{key}"
         )
 
-    def course(self, token: str, plan: Optional[Dict[str, Any]] = None) -> str:
-        """A course space anyone can join, with a course plan."""
+    def course(
+        self,
+        token: str,
+        plan: Optional[Dict[str, Any]] = None,
+        owner: Optional[str] = None,
+    ) -> str:
+        """A course space anyone can join, with a course plan; ``owner``, its
+        creator, above its admins as the app makes a course, so they can
+        remove one."""
+        levels = {"power_level_content_override": {"users": {owner: 150}}}
         return self.ok(
             "POST",
             "/_matrix/client/v3/createRoom",
             token,
             body={
+                **(levels if owner else {}),
                 "preset": "public_chat",
                 "creation_content": {"type": "m.space"},
                 "initial_state": [
@@ -1344,6 +1353,149 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         # The early member's own share stays theirs.
         for user in (teacher, coteacher):
             self.stays(early_analytics, user, e_token, "join")
+
+    def set_level(self, course: str, token: str, user: str, level: int) -> None:
+        levels = self.ok("GET", self.state(course, "m.room.power_levels"), token)
+        levels["users"][user] = level
+        self.ok("PUT", self.state(course, "m.room.power_levels"), token, body=levels)
+
+    def leave(self, room: str, token: str) -> None:
+        self.ok("POST", f"/_matrix/client/v3/rooms/{quote(room)}/leave", token, body={})
+
+    def remove(self, room: str, token: str, user: str, how: str = "kick") -> None:
+        self.ok(
+            "POST",
+            f"/_matrix/client/v3/rooms/{quote(room)}/{how}",
+            token,
+            body={"user_id": user},
+        )
+
+    def invite_content(self, room: str, user: str, token: str) -> Dict[str, Any]:
+        """The content of the last invite ``user`` got to ``room``."""
+        chunk = self.ok(
+            "GET",
+            f"/_matrix/client/v3/rooms/{quote(room)}/messages",
+            token,
+            params={"dir": "b", "limit": "50"},
+        )["chunk"]
+        for event in chunk:
+            if (
+                event["type"] == "m.room.member"
+                and event.get("state_key") == user
+                and event["content"].get("membership") == "invite"
+            ):
+                return event["content"]
+        self.fail(f"no invite for {user} in {room}")
+
+    async def test_a_departed_admin_leaves_the_managed_share(self) -> None:
+        """A course admin removed, banned, demoted or leaving leaves the
+        analytics rooms of the students the course manages (#482). One who
+        still runs another course the student is in stays, until they leave
+        that one too; the course's remaining admin keeps their access."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        student, s_token = await self.new_user("student")
+        names = ("removed", "banned", "demoted", "leaver", "kept")
+        admins = {name: await self.new_user(name) for name in names}
+        kept, k_token = admins["kept"]
+        # Already in another course, which "kept" also runs.
+        owner, o_token = await self.new_user("owner")
+        second = self.course(o_token, {"uuid": "o", "l2": "es"}, owner=owner)
+        self.invite_and_join(second, o_token, kept, k_token)
+        self.make_admin(second, o_token, kept)
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(second)}", s_token, body={})
+        analytics = self.analytics_room(student, s_token)
+
+        course = self.course(t_token, {"uuid": "p", "l2": "es"}, owner=teacher)
+        self.set_controls(course, t_token, protected=True)
+        self.invite_and_join(course, t_token, student, s_token)
+        self.membership_becomes(analytics, teacher, s_token, "join")
+        for user, token in admins.values():
+            self.invite_and_join(course, t_token, user, token)
+            self.make_admin(course, t_token, user)
+            self.membership_becomes(analytics, user, s_token, "join")
+
+        self.remove(course, t_token, admins["removed"][0])
+        self.remove(course, t_token, admins["banned"][0], "ban")
+        self.set_level(course, t_token, admins["demoted"][0], 0)
+        self.leave(course, admins["leaver"][1])
+        for name in ("removed", "banned", "demoted", "leaver"):
+            self.membership_becomes(analytics, admins[name][0], s_token, "leave")
+        # Still an admin of a course the student is in.
+        self.leave(course, k_token)
+        self.stays(analytics, kept, s_token, "join")
+        self.stays(analytics, teacher, s_token, "join")
+        # Removed from that course too, it ends.
+        self.remove(second, o_token, kept)
+        self.membership_becomes(analytics, kept, s_token, "leave")
+        self.stays(analytics, teacher, s_token, "join")
+        self.stays(analytics, student, s_token, "join")
+
+    async def test_a_departed_admin_leaves_the_toggle_share(self) -> None:
+        """The same for a course that is not Protected and requires analytics
+        access: the share the student's app made on joining is the course's,
+        marked so. A share the student gave by allowing a request stays."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.new_user("teacher")
+        coteacher, c_token = await self.new_user("coteacher")
+        asker, a_token = await self.new_user("asker")
+        student, s_token = await self.new_user("student")
+        course = self.course(t_token, {"uuid": "t", "l2": "es"}, owner=teacher)
+        self.ok(
+            "PUT",
+            self.state(course, "pangea.course_settings"),
+            t_token,
+            body={"require_analytics_access": True},
+        )
+        for user, token in ((coteacher, c_token), (asker, a_token)):
+            self.invite_and_join(course, t_token, user, token)
+        self.make_admin(course, t_token, coteacher)
+        self.set_level(course, t_token, asker, 50)
+        self.ok("POST", f"/_matrix/client/v3/join/{quote(course)}", s_token, body={})
+        analytics = self.analytics_room(student, s_token)
+
+        # The student's app shares with the course's admins on joining.
+        joined = self.ok(
+            "POST",
+            P + "grant_instructor_analytics_access",
+            s_token,
+            body={"mx_course_id": course, "mx_analytics_room_id": analytics},
+        )
+        self.assertEqual(joined["errors"], [])
+        for user in (teacher, coteacher):
+            self.membership_becomes(analytics, user, s_token, "join")
+        self.assertEqual(
+            self.invite_content(analytics, coteacher, s_token).get(
+                "org.pangea.analytics_required_by"
+            ),
+            course,
+        )
+        # A teaching assistant asks, and the student allows it.
+        self.ok(
+            "POST", f"/_matrix/client/v3/knock/{quote(analytics)}", a_token, body={}
+        )
+        self.ok(
+            "POST",
+            P + "grant_instructor_analytics_access",
+            s_token,
+            body={
+                "mx_course_id": course,
+                "mx_analytics_room_id": analytics,
+                "mx_instructor_id": asker,
+            },
+        )
+        self.membership_becomes(analytics, asker, s_token, "join")
+        self.make_admin(course, t_token, asker)
+
+        self.set_level(course, t_token, coteacher, 0)
+        self.membership_becomes(analytics, coteacher, s_token, "leave")
+        self.set_level(course, t_token, asker, 0)
+        for user in (asker, teacher):
+            self.stays(analytics, user, s_token, "join")
 
     async def test_an_analytics_room_linked_to_another_course(self) -> None:
         """The app links a student's analytics room into every course they

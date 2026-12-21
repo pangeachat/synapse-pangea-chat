@@ -14,6 +14,7 @@ from twisted.web.resource import Resource
 from synapse_pangea_chat.assign_room_membership import AssignRoomMembership
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.student_invitations.accounts import Accounts
+from synapse_pangea_chat.student_invitations.admin_departure import AdminDeparture
 from synapse_pangea_chat.student_invitations.api import (
     PREFIX,
     InvitationOpenRoute,
@@ -375,5 +376,10 @@ def register_student_invitations(
             member_joined=share.member_joined,
         )
         api.register_third_party_rules_callbacks(on_new_event=joins.on_new_event)
+        # A course admin who leaves, is removed or is demoted leaves the
+        # students' analytics rooms a course's share put them in (#482).
+        api.register_third_party_rules_callbacks(
+            on_new_event=AdminDeparture(api, store, admins).on_new_event
+        )
     ScheduledInvites(api, store, rooms, mailer).start()
     return StudentInvitations(store, claims, mailer, handlers, controls)

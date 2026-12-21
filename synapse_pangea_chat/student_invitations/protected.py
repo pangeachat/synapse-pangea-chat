@@ -212,6 +212,20 @@ async def prior_member(main: Any, event: Any) -> Optional[Any]:
     return await main.get_event(prior_id, allow_none=True, get_prev_content=True)
 
 
+async def invite_behind(main: Any, member: Any) -> Optional[Any]:
+    """The invite this member event's membership follows: the event itself
+    for an invite, the one before the join otherwise (past any profile
+    changes). None when there is none."""
+    current = member
+    for _ in range(_MAX_PRIOR):
+        if current.content.get("membership") != "join":
+            break
+        current = await prior_member(main, current)
+        if current is None:
+            return None
+    return current if current.content.get("membership") == "invite" else None
+
+
 async def how_joined(main: Any, member: Any) -> Tuple[str, int]:
     """How, and when, the member of this join event joined: the module path
     named in the join or in the invitation it follows, else an approved

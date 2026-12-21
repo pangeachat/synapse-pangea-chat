@@ -55,6 +55,10 @@ MEMBERSHIP_KNOCK = "knock"
 ALLOWED_BY_STUDENT = "org.pangea.analytics_allowed"
 #: Shared because the student is managed by this course (``managed_analytics``).
 SHARED_WHILE_MANAGED_BY = "org.pangea.analytics_managed_by"
+#: Shared because this course requires analytics access (the course toggle).
+#: With the mark above, a course's share, which ends for an admin who stops
+#: being one (``student_invitations/admin_departure.py``).
+REQUIRED_BY_COURSE = "org.pangea.analytics_required_by"
 
 COURSE_SETTINGS_STATE_EVENT_TYPE = "pangea.course_settings"
 REQUIRE_ANALYTICS_ACCESS_KEY = "require_analytics_access"
@@ -222,7 +226,9 @@ class GrantInstructorAnalyticsAccess(Resource):
                 student_id=requester_id,
                 asker_id=mx_instructor_id,
                 marks=(
-                    {ALLOWED_BY_STUDENT: True} if mx_instructor_id is not None else {}
+                    {ALLOWED_BY_STUDENT: True}
+                    if mx_instructor_id is not None
+                    else {REQUIRED_BY_COURSE: mx_course_id}
                 ),
             )
 

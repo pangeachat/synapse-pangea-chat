@@ -20,7 +20,8 @@ join (synapse#447); any admin's join of the course grants it again, which is
 how a share that failed is retried.
 
 Each invite it sends is marked with the course, so graduation takes this share
-back whenever it was made (``graduation.py``)."""
+back whenever it was made (``graduation.py``), and an admin who stops being
+one leaves it (``admin_departure.py``)."""
 
 from __future__ import annotations
 
