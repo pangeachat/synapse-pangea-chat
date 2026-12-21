@@ -131,12 +131,16 @@ def _invite_by_email(send_email: AsyncMock) -> InviteByEmail:
     api.read_templates.return_value = [template, template]
     config = MagicMock(app_base_url="https://app.example")
     resource = InviteByEmail(api, config)
-    resource._get_user_power_level = AsyncMock(return_value=100)
-    resource._get_room_name = AsyncMock(return_value="Spanish 1")
-    resource._get_room_topic = AsyncMock(return_value="")
-    resource._get_room_avatar = AsyncMock(return_value=None)
-    resource._get_access_code = AsyncMock(return_value="cl4sscd")
-    resource._get_inviter_names = AsyncMock(return_value=["Teacher"])
+    room_reads = {
+        "_get_user_power_level": 100,
+        "_get_room_name": "Spanish 1",
+        "_get_room_topic": "",
+        "_get_room_avatar": None,
+        "_get_access_code": "cl4sscd",
+        "_get_inviter_names": ["Teacher"],
+    }
+    for name, value in room_reads.items():
+        setattr(resource, name, AsyncMock(return_value=value))
     return resource
 
 
