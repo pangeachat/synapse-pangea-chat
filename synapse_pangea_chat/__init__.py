@@ -130,6 +130,7 @@ from synapse_pangea_chat.public_courses import PublicCourses
 from synapse_pangea_chat.public_courses.backfill_l2 import PublicCoursesL2Backfill
 from synapse_pangea_chat.quest_courses import register_quest_courses
 from synapse_pangea_chat.register_email import RegisterEmailRequestToken
+from synapse_pangea_chat.rejoin_as_member import RejoinAsMember
 from synapse_pangea_chat.remove_email_pusher import RemoveEmailPusher
 from synapse_pangea_chat.room_code import KnockWithCode, RequestRoomCode
 from synapse_pangea_chat.room_preview import (
@@ -656,6 +657,12 @@ class PangeaChat:
         # The only teacher of a course may not leave it, as she may not delete
         # her account (#466).
         self.only_teacher_leave = OnlyTeacherLeave(api)
+        # A role does not survive leaving a course: whoever comes back is
+        # lowered to what the join grants (rejoin_as_member). Once, on the
+        # main process, which sees every event: those it persists, and the
+        # rest through replication.
+        if api.worker_name is None:
+            self.rejoin_as_member = RejoinAsMember(api)
 
         # --- Export User Data ---
         self.export_user_data_resource = ExportUserData(api, config)
