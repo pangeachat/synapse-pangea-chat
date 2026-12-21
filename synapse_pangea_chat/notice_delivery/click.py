@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
+from synapse.api.errors import SynapseError
 from synapse.http import server
 from synapse.http.server import respond_with_redirect
 from synapse.http.site import SynapseRequest
@@ -31,6 +32,7 @@ from synapse_pangea_chat.notice_delivery.common import (
 )
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.notice_delivery.tokens import verify_token
+from synapse_pangea_chat.sentry_capture import capture_throttled
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -38,6 +40,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.notice_delivery.click")
 
 BOT_NOTICE_OPENED_EVENT_TYPE = "p.room.notice.opened"
+
+# The room refusing the write: the person left their bot DM, or it is gone.
+# Expected for a link that lives 90 days, so it is not reported.
+_ROOM_REFUSAL_CODES = (403, 404)
 
 
 def _first_arg(request: SynapseRequest, key: bytes) -> Optional[str]:
@@ -161,5 +167,15 @@ class NoticeClick(Resource):
             )
         except Exception as e:  # noqa: BLE001
             logger.warning("notice open not recorded: %s", type(e).__name__)
+            if not (isinstance(e, SynapseError) and e.code in _ROOM_REFUSAL_CODES):
+                # Reported at most once in 15 minutes: a class clicking during
+                # one outage is one failure.
+                capture_throttled(
+                    "notice_open_not_recorded",
+                    "notice open could not be recorded",
+                    level="error",
+                    every_seconds=900.0,
+                    tags={"error_type": type(e).__name__},
+                )
             return False
         return True

@@ -69,7 +69,7 @@ from synapse_pangea_chat.notice_delivery.transport_claim import (
     PHASE_PENDING,
     TransportClaims,
 )
-from synapse_pangea_chat.sentry_capture import capture_exception
+from synapse_pangea_chat.sentry_capture import capture_exception, capture_throttled
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -92,6 +92,11 @@ CHANNEL_IN_APP = "in_app"
 CHANNEL_PUSH = "push"
 CHANNEL_EMAIL = "email"
 CHANNEL_NONE = "none"
+
+# A failure that can repeat at every send of a batch while it lasts reaches
+# Sentry at most once in this window per process, carrying its reason code and
+# error type only; each send still logs its own warning.
+FAILURE_REPORT_EVERY_SECONDS = 900.0
 
 
 def _optional_str(value: Any) -> Optional[str]:
@@ -639,6 +644,13 @@ class DeliverNotice(Resource):
             logger.warning(
                 "presence lookup failed for notice delivery: %s", type(e).__name__
             )
+            capture_throttled(
+                "notice_presence_read_failed",
+                "notice delivery could not read presence",
+                level="error",
+                every_seconds=FAILURE_REPORT_EVERY_SECONDS,
+                tags={"error_type": type(e).__name__},
+            )
             return False
         # `currently_active` can survive an offline transition, so the state
         # itself must be online too; otherwise an offline person would read
@@ -817,6 +829,13 @@ class DeliverNotice(Resource):
                 "notice email send failed for category=%s: %s",
                 category,
                 type(e).__name__,
+            )
+            capture_throttled(
+                "notice_email_send_failed",
+                "notice email send failed",
+                level="error",
+                every_seconds=FAILURE_REPORT_EVERY_SECONDS,
+                tags={"error_type": type(e).__name__},
             )
             return {"sent": False, "reason": "send_failed"}
         return {"sent": True, "reason": None}
