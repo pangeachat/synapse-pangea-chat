@@ -15,7 +15,12 @@ Nothing else is touched: the student, the course's other admins, and anyone
 the student let in themselves (an allowed request, or an invite with no
 course's mark, which is every toggle share made before toggle invites were
 marked). The departing admin leaves as themselves, so the student's own
-standing in the room never matters."""
+standing in the room never matters.
+
+The rooms are read once. A share still running then, for an admin made one
+by mistake and demoted seconds later, reads its pick again before each invite
+and after each join, and leaves a room it joined too late
+(``InstructorGrant.force_join_instructor``)."""
 
 from __future__ import annotations
 
@@ -26,16 +31,14 @@ from synapse.api.constants import EventTypes
 from synapse.util.async_helpers import Linearizer
 
 from synapse_pangea_chat.analytics_push_suppression import ANALYTICS_ROOM_TYPE
-from synapse_pangea_chat.blocked_join_gate import set_membership
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
 from synapse_pangea_chat.course_member_emails.members import (
     COURSE_ADMIN_POWER_LEVEL,
     effective_power_levels,
 )
 from synapse_pangea_chat.grant_instructor_analytics_access.grant_instructor_analytics_access import (
-    ALLOWED_BY_STUDENT,
-    REQUIRED_BY_COURSE,
-    SHARED_WHILE_MANAGED_BY,
+    leave_share,
+    sharing_course,
 )
 from synapse_pangea_chat.moderation.courses import power_level
 from synapse_pangea_chat.student_invitations.protected import (
@@ -49,9 +52,6 @@ logger = logging.getLogger(
 )
 
 SPACE_ROOM_TYPE = "m.space"
-# The marks a course's share writes on the student's invite, each naming the
-# course.
-COURSE_SHARE_MARKS = (SHARED_WHILE_MANAGED_BY, REQUIRED_BY_COURSE)
 StateMap = Mapping[Tuple[str, str], Any]
 
 
@@ -83,18 +83,12 @@ def no_longer_admin(
 
 
 def course_share(invite: Any, student: str) -> Optional[str]:
-    """The course whose share this invite is: one the student sent, marked
-    by a course and not an allowed request. None for any other invite."""
+    """The course whose share this invite is: one the student sent, and a
+    course's share as the grant decides it (``sharing_course``). None for any
+    other invite."""
     if invite is None or invite.sender != student:
         return None
-    content = invite.content
-    if content.get(ALLOWED_BY_STUDENT) is True:
-        return None
-    for mark in COURSE_SHARE_MARKS:
-        course = content.get(mark)
-        if isinstance(course, str) and course:
-            return course
-    return None
+    return sharing_course(invite.content)
 
 
 def _is_space(state: StateMap) -> bool:
@@ -230,9 +224,7 @@ class AdminDeparture:
         student, shared_by = share
         if await self._still_shared(course, user_id, student, shared_by):
             return
-        await set_membership(
-            self._api, user_id, user_id, room_id, "leave", ratelimit=False
-        )
+        await leave_share(self._api, user_id, room_id)
         logger.info(
             "Analytics unshare: a departed admin of %s left %s", course, room_id
         )

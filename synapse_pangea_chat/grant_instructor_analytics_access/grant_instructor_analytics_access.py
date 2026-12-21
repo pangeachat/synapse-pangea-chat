@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Mapping
 
 from synapse.api.constants import EventTypes
 from synapse.api.errors import (
     AuthError,
+    Codes,
     InvalidClientCredentialsError,
     InvalidClientTokenError,
     MissingClientTokenError,
@@ -23,7 +24,10 @@ from synapse_pangea_chat.analytics_push_suppression import (
     ANALYTICS_ROOM_TYPE,
     ensure_analytics_invite_push_rule,
 )
-from synapse_pangea_chat.blocked_join_gate import server_initiated_join
+from synapse_pangea_chat.blocked_join_gate import (
+    server_initiated_join,
+    set_membership,
+)
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
 from synapse_pangea_chat.course_member_emails.members import (
     COURSE_ADMIN_POWER_LEVEL,
@@ -46,6 +50,7 @@ logger = logging.getLogger(
 MEMBERSHIP_INVITE = "invite"
 MEMBERSHIP_JOIN = "join"
 MEMBERSHIP_KNOCK = "knock"
+MEMBERSHIP_LEAVE = "leave"
 
 # Marks on the invite a grant sends, read by graduation (pangeachat/.github#799)
 # to tell the share being managed gave from one the student gave themselves.
@@ -59,6 +64,35 @@ SHARED_WHILE_MANAGED_BY = "org.pangea.analytics_managed_by"
 #: With the mark above, a course's share, which ends for an admin who stops
 #: being one (``student_invitations/admin_departure.py``).
 REQUIRED_BY_COURSE = "org.pangea.analytics_required_by"
+COURSE_SHARE_MARKS = (SHARED_WHILE_MANAGED_BY, REQUIRED_BY_COURSE)
+
+
+def sharing_course(content: Mapping[str, Any]) -> str | None:
+    """The course whose share an invite with this content is: marked by a
+    course and not a request the student allowed. None for any other."""
+    if content.get(ALLOWED_BY_STUDENT) is True:
+        return None
+    for mark in COURSE_SHARE_MARKS:
+        course = content.get(mark)
+        if isinstance(course, str) and course:
+            return course
+    return None
+
+
+async def leave_share(api: ModuleApi, user_id: str, room_id: str) -> None:
+    """``user_id`` leaves ``room_id``, a student's analytics room a course's
+    share let them into, as themselves. The departure and a share that read
+    its pick again too late both leave this way and can both reach one room,
+    so already gone is done."""
+    try:
+        await set_membership(
+            api, user_id, user_id, room_id, MEMBERSHIP_LEAVE, ratelimit=False
+        )
+    # silent-ok: refused as not in the room, the other side's leave got there first
+    except AuthError as error:
+        if error.errcode != Codes.NOT_JOINED:
+            raise
+
 
 COURSE_SETTINGS_STATE_EVENT_TYPE = "pangea.course_settings"
 REQUIRE_ANALYTICS_ACCESS_KEY = "require_analytics_access"
@@ -310,7 +344,7 @@ class InstructorGrant:
     ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         """The course's instructor cohort, plus ``asker_id`` when given, each
         force-joined; one's failure does not stop the rest. ``marks`` go on
-        each invite sent (``ALLOWED_BY_STUDENT``, ``SHARED_WHILE_MANAGED_BY``).
+        each invite sent (``ALLOWED_BY_STUDENT``, or a course's share).
         Returns (instructors_joined, errors) as the endpoint answers them."""
         instructor_ids = await self.course_instructor_ids(
             mx_course_id=mx_course_id, caller_id=student_id
@@ -437,6 +471,18 @@ class InstructorGrant:
         inviter_id: str,
         marks: dict[str, Any] | None = None,
     ) -> str:
+        """Invite ``instructor_id`` from ``inviter_id``, the student, with
+        ``marks``, and join them; one already invited is only joined. A
+        course's share (``sharing_course``) admits only someone the course's
+        cohort still holds, read again right before the invite and once more
+        after the join: an admin demoted or gone while a share is still
+        running gets no invite, or leaves the room joined on the invite this
+        share wrote. The departure (``student_invitations/admin_departure.py``)
+        reads their rooms after the change that ended their place, and this
+        reads their place after the join, so whichever reads second sees the
+        other's write and the admin is left in no room. A join on an invite
+        already there is the departure's to judge, by that invite's marks: it
+        was in the rooms the departure read."""
         (
             current_membership,
             _,
@@ -446,6 +492,12 @@ class InstructorGrant:
 
         if current_membership == MEMBERSHIP_JOIN:
             return "already_joined"
+
+        course = sharing_course(marks or {})
+        if course is not None and not await self._holds(
+            course, inviter_id, instructor_id
+        ):
+            return "not_instructor"
 
         if current_membership != MEMBERSHIP_INVITE:
             await ensure_analytics_invite_push_rule(self._api, instructor_id)
@@ -458,7 +510,26 @@ class InstructorGrant:
             )
 
         await server_initiated_join(self._api, mx_analytics_room_id, instructor_id)
+        if (
+            course is not None
+            and current_membership != MEMBERSHIP_INVITE
+            and not await self._holds(course, inviter_id, instructor_id)
+        ):
+            await leave_share(self._api, instructor_id, mx_analytics_room_id)
+            logger.info(
+                "Analytics share: no longer an instructor of %s, left %s",
+                course,
+                mx_analytics_room_id,
+            )
+            return "left"
         return "joined"
+
+    async def _holds(self, course: str, student: str, instructor: str) -> bool:
+        """Whether ``course``'s cohort for ``student`` holds ``instructor``
+        now: for a course with an admin, exactly its admins."""
+        return instructor in await self.course_instructor_ids(
+            mx_course_id=course, caller_id=student
+        )
 
     def _coerce_int(self, value: Any, default: int) -> int:
         if value is None:

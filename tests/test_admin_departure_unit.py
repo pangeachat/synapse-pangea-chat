@@ -9,19 +9,37 @@ import asyncio
 import contextlib
 import unittest
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Tuple,
+)
 from unittest.mock import MagicMock, patch
+
+from synapse.api.errors import AuthError, Codes
 
 from synapse_pangea_chat.grant_instructor_analytics_access.grant_instructor_analytics_access import (
     ALLOWED_BY_STUDENT,
     REQUIRED_BY_COURSE,
     SHARED_WHILE_MANAGED_BY,
+    InstructorGrant,
+    leave_share,
 )
 from synapse_pangea_chat.student_invitations import report
 from synapse_pangea_chat.student_invitations.admin_departure import (
     AdminDeparture,
     no_longer_admin,
 )
+from synapse_pangea_chat.student_invitations.managed_analytics import (
+    ManagedAnalyticsShare,
+)
+from synapse_pangea_chat.student_invitations.store import MANAGED
 
 COURSE = "!course:hs"  # the course the admin departs
 OTHER = "!other:hs"  # another course
@@ -32,9 +50,9 @@ ANALYTICS = "!analytics:hs"  # STUDENT's
 MATE_ANALYTICS = "!mate-analytics:hs"
 OWN_ANALYTICS = "!own-analytics:hs"  # ADMIN's own
 CHAT = "!chat:hs"
-SET_MEMBERSHIP = (
-    "synapse_pangea_chat.student_invitations.admin_departure.set_membership"
-)
+GRANT = "synapse_pangea_chat.grant_instructor_analytics_access.grant_instructor_analytics_access"
+# The one leave both the departure and a share's late check make.
+SET_MEMBERSHIP = f"{GRANT}.set_membership"
 VERSION = SimpleNamespace(
     msc4289_creator_power_enabled=False, implicit_room_creator=True
 )
@@ -150,13 +168,13 @@ class World:
 
     # --- the reads ---
 
-    async def get_room_state(self, room: str, event_filter: Any) -> Dict:
-        if room in self.fail_rooms:
+    async def get_room_state(self, room_id: str, event_filter: Any) -> Dict:
+        if room_id in self.fail_rooms:
             raise RuntimeError("read failed")
         wanted = set(event_filter)
         return {
             k: v
-            for k, v in self.state[room].items()
+            for k, v in self.state[room_id].items()
             if k in wanted or (k[0], None) in wanted
         }
 
@@ -186,8 +204,38 @@ class World:
     async def set_membership(
         self, api: Any, sender: str, target: str, room: str, membership: str, **kw: Any
     ) -> None:
+        current = self.state[room].get(("m.room.member", target))
+        if membership == "leave" and (
+            current is None or current.content["membership"] not in ("join", "invite")
+        ):
+            # Synapse's event auth: only a member can leave.
+            raise AuthError(403, "not in room", errcode=Codes.NOT_JOINED)
         self.left.append((sender, target, room))
         self.member(target, room, membership)
+
+    async def membership(self, user: str, room: str) -> Tuple[Any, Any]:
+        m = self.state[room].get(("m.room.member", user))
+        return (m.content["membership"], m.event_id) if m else (None, None)
+
+    async def managed_record(self, user: str, room: str) -> None:
+        return None
+
+    # --- a grant's writes ---
+
+    async def invite(
+        self,
+        *,
+        sender: str,
+        target: str,
+        room_id: str,
+        new_membership: str,
+        content: Dict[str, Any],
+    ) -> None:
+        self.member(target, room_id, new_membership, sender=sender, content=content)
+
+    async def server_join(self, api: Any, room: str, user: str, **kw: Any) -> None:
+        prior = self.state[room].get(("m.room.member", user))
+        self.member(user, room, "join", replaces=prior.event_id if prior else None)
 
 
 class _Case(unittest.IsolatedAsyncioTestCase):
@@ -204,6 +252,7 @@ class _Case(unittest.IsolatedAsyncioTestCase):
         api.is_mine = lambda user: user.endswith(":hs")
         api.get_room_state = self.w.get_room_state
         api.run_as_background_process = lambda _d, f, *a: self.w.jobs.append(f(*a))
+        self.main, self.api = main, api
         self.hook = AdminDeparture(api, self.w, self.w)
         # Synapse's Linearizer waits on Twisted deferreds, which an asyncio
         # test loop cannot drive.
@@ -571,6 +620,246 @@ class UnshareTest(_Case):
         with patch(SET_MEMBERSHIP, promoted_meanwhile):
             await self.hook.unshare(COURSE, ADMIN)
         self.assertEqual(self.w.left, [(ADMIN, ADMIN, ANALYTICS)])
+
+
+OWNER = "@owner:hs"  # COURSE's owner, an admin who stays
+MOD = "@mod:hs"  # a COURSE member below admin
+
+
+class _Rooms(ManagedAnalyticsShare):
+    async def _student_room(self, room_id: str, user_id: str) -> Optional[str]:
+        return f"!{user_id[1:].split(':')[0]}-analytics:hs"
+
+
+class GrantInFlightTest(_Case):
+    """A course's share still running when its admin departs: made an admin
+    by mistake and demoted seconds later, while the share is still inviting
+    them into the students' rooms. The departure reads the admin's rooms
+    once, so a room the share joins them to after that read is the share's
+    to leave."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.w.join(OWNER, COURSE)
+        self.w.join(ADMIN, COURSE)
+        self.w.join(MOD, COURSE)
+        self.levels(100)
+        self.w.admins.add((COURSE, ADMIN))
+        self.main.get_local_current_membership_for_user_in_room = self.w.membership
+        self.api.update_room_membership = self.w.invite
+        self.grant = InstructorGrant(self.api)
+        # Run at the step between a grant's choice of instructor and its
+        # invite, one per invite.
+        self.before_invite: List[Optional[Callable[[], Awaitable[None]]]] = []
+        self.at_departure: Dict[str, Any] = {}
+        self.after_join: List[Optional[Callable[[], Awaitable[None]]]] = []
+        for name, fake in (
+            ("ensure_analytics_invite_push_rule", self.push_rule),
+            ("server_initiated_join", self.server_join),
+        ):
+            patcher = patch(f"{GRANT}.{name}", fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def levels(self, admin: int) -> None:
+        self.w.state[COURSE][("m.room.power_levels", "")] = ev(
+            "m.room.power_levels",
+            {"users": {OWNER: 150, ADMIN: admin, MOD: 50}},
+        )
+
+    def analytics(self, student: str, room: str) -> None:
+        self.student_in(COURSE, student=student)
+        self.w.room(room, "p.analytics", student)
+        self.w.join(student, room)
+
+    def membership(self, user: str, room: str) -> Optional[str]:
+        member = self.w.state[room].get(("m.room.member", user))
+        return member.content["membership"] if member is not None else None
+
+    async def push_rule(self, api: Any, user: str) -> None:
+        step = self.before_invite.pop(0) if self.before_invite else None
+        if step is not None:
+            await step()
+
+    async def server_join(self, api: Any, room: str, user: str, **kw: Any) -> None:
+        await self.w.server_join(api, room, user)
+        step = self.after_join.pop(0) if self.after_join else None
+        if step is not None:
+            await step()
+
+    async def demoted(self) -> None:
+        """The teacher's demotion, and the departure it starts, to the end."""
+        self.levels(50)
+        self.w.admins.discard((COURSE, ADMIN))
+        await self.hook.unshare(COURSE, ADMIN)
+        self.at_departure = {
+            room: self.membership(ADMIN, room)
+            for room in self.w.state
+            if room.endswith("-analytics:hs") or room == ANALYTICS
+        }
+
+    async def in_flight(self, mark: str) -> None:
+        self.analytics(STUDENT, ANALYTICS)
+        self.before_invite = [self.demoted]
+        action = await self.grant.force_join_instructor(
+            mx_analytics_room_id=ANALYTICS,
+            instructor_id=ADMIN,
+            inviter_id=STUDENT,
+            marks={mark: COURSE},
+        )
+        # The departure read the admin's rooms before this one was joined.
+        self.assertEqual(self.at_departure[ANALYTICS], None)
+        self.assertEqual(self.membership(ADMIN, ANALYTICS), "leave")
+        self.assertEqual(self.w.left, [(ADMIN, ADMIN, ANALYTICS)])
+        self.assertEqual(action, "left")
+
+    async def test_the_managed_share_in_flight_leaves(self) -> None:
+        await self.in_flight(SHARED_WHILE_MANAGED_BY)
+
+    async def test_the_toggle_share_in_flight_leaves(self) -> None:
+        await self.in_flight(REQUIRED_BY_COURSE)
+
+    async def test_an_admin_departed_before_the_invite_gets_none(self) -> None:
+        self.analytics(STUDENT, ANALYTICS)
+        await self.demoted()
+        action = await self.grant.force_join_instructor(
+            mx_analytics_room_id=ANALYTICS,
+            instructor_id=ADMIN,
+            inviter_id=STUDENT,
+            marks={SHARED_WHILE_MANAGED_BY: COURSE},
+        )
+        self.assertIsNone(self.membership(ADMIN, ANALYTICS))
+        self.assertEqual(action, "not_instructor")
+
+    async def test_the_cohort_grant_keeps_the_admins_who_stay(self) -> None:
+        self.analytics(STUDENT, ANALYTICS)
+        self.before_invite = [self.demoted]  # ADMIN's invite, the first
+        joined, errors = await self.grant.grant(
+            COURSE, ANALYTICS, STUDENT, marks={REQUIRED_BY_COURSE: COURSE}
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            joined,
+            [
+                {"user_id": ADMIN, "action": "left"},
+                {"user_id": OWNER, "action": "joined"},
+            ],
+        )
+        self.assertEqual(self.membership(ADMIN, ANALYTICS), "leave")
+        self.assertEqual(self.membership(OWNER, ANALYTICS), "join")
+
+    async def test_a_request_the_student_allowed_is_not_a_course_share(
+        self,
+    ) -> None:
+        """The asker sits below the cohort, and stays: the departure never
+        takes an allowed request back, so a grant never re-reads it."""
+        self.analytics(STUDENT, ANALYTICS)
+        joined, _ = await self.grant.grant(
+            COURSE,
+            ANALYTICS,
+            STUDENT,
+            asker_id=MOD,
+            marks={ALLOWED_BY_STUDENT: True},
+        )
+        self.assertIn({"user_id": MOD, "action": "joined"}, joined)
+        self.assertEqual(self.membership(MOD, ANALYTICS), "join")
+
+    async def test_a_join_on_an_invite_already_there_is_not_taken_back(
+        self,
+    ) -> None:
+        """Already invited, by the student's allowed request, an invite with
+        no mark, or another course's share: the grant only joins, and a
+        demotion before its late check leaves that join to the departure,
+        which keeps each of these."""
+        self.student_in(OTHER)
+        self.w.admins.add((OTHER, ADMIN))
+        invites: List[Dict[str, Any]] = [
+            {ALLOWED_BY_STUDENT: True},
+            {},
+            {SHARED_WHILE_MANAGED_BY: OTHER},
+        ]
+        for i, marks in enumerate(invites):
+            with self.subTest(marks=marks):
+                room = f"!pending{i}:hs"
+                self.analytics(STUDENT, room)
+                self.w.member(ADMIN, room, "invite", sender=STUDENT, content=marks)
+                self.levels(100)
+                self.w.admins.add((COURSE, ADMIN))
+                self.after_join = [self.demoted]
+                action = await self.grant.force_join_instructor(
+                    mx_analytics_room_id=room,
+                    instructor_id=ADMIN,
+                    inviter_id=STUDENT,
+                    marks={SHARED_WHILE_MANAGED_BY: COURSE},
+                )
+                self.assertEqual(self.membership(ADMIN, room), "join")
+                self.assertEqual(action, "joined")
+        self.assertEqual(self.w.left, [])
+
+    async def test_both_leaving_one_room_is_no_failure(self) -> None:
+        """Demoted once the join is in: the departure reads the room and
+        leaves it, and the share's own check, after, finds it gone."""
+        self.analytics(STUDENT, ANALYTICS)
+        self.after_join = [self.demoted]
+        with patch.object(report, "sentry_sdk") as sentry:
+            action = await self.grant.force_join_instructor(
+                mx_analytics_room_id=ANALYTICS,
+                instructor_id=ADMIN,
+                inviter_id=STUDENT,
+                marks={SHARED_WHILE_MANAGED_BY: COURSE},
+            )
+        self.assertEqual(self.at_departure[ANALYTICS], "leave")
+        self.assertEqual(self.membership(ADMIN, ANALYTICS), "leave")
+        self.assertEqual(action, "left")
+        sentry.capture_message.assert_not_called()
+
+    async def test_a_departure_after_the_share_left_is_no_failure(self) -> None:
+        """The share's own leave lands between the departure's read of the
+        room and its leave."""
+        self.analytics(STUDENT, ANALYTICS)
+        self.w.shared(ANALYTICS, STUDENT, {SHARED_WHILE_MANAGED_BY: COURSE})
+        self.levels(50)
+        self.w.admins.discard((COURSE, ADMIN))
+        real = self.hook._still_shared
+
+        async def share_left_meanwhile(*args: Any) -> bool:
+            await leave_share(self.api, ADMIN, ANALYTICS)
+            return await real(*args)
+
+        with (
+            patch.object(self.hook, "_still_shared", share_left_meanwhile),
+            patch.object(report, "sentry_sdk") as sentry,
+        ):
+            await self.hook.unshare(COURSE, ADMIN)
+        self.assertEqual(self.membership(ADMIN, ANALYTICS), "leave")
+        sentry.capture_message.assert_not_called()
+
+    async def test_a_leave_refused_for_another_reason_is_raised(self) -> None:
+        async def refused(*args: Any, **kw: Any) -> None:
+            raise AuthError(403, "refused", errcode=Codes.FORBIDDEN)
+
+        with patch(SET_MEMBERSHIP, refused), self.assertRaises(AuthError):
+            await leave_share(self.api, ADMIN, ANALYTICS)
+
+    async def test_a_share_for_many_students_leaves_none_behind(self) -> None:
+        """The managed share for a new admin, demoted during the second
+        student's invite: the first room is the departure's to leave, the
+        second the grant's, and the third is never offered."""
+        students = [STUDENT, MATE, "@third:hs"]
+        share = _Rooms(self.api, self.w, self.w, lambda *a: None)
+        rooms = [await share._student_room(COURSE, s) or "" for s in students]
+        for student, room in zip(students, rooms):
+            self.analytics(student, room)
+        self.before_invite = [None, self.demoted]
+        await share._grant_admins(
+            COURSE, [{"user_id": s, "status": MANAGED} for s in students], [ADMIN]
+        )
+        self.assertEqual(
+            [self.at_departure[room] for room in rooms], ["leave", None, None]
+        )
+        self.assertEqual(
+            [self.membership(ADMIN, room) for room in rooms], ["leave", "leave", None]
+        )
 
 
 if __name__ == "__main__":
