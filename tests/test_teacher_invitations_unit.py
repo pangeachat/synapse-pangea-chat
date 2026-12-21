@@ -105,12 +105,16 @@ class _TeacherBase(_Base):
 
 class TestInvite(_TeacherBase):
     async def test_send_now_emails_the_claim_link_once(self):
+        # The send is timed by the homeserver's clock, as every delivery is.
+        self.api._hs.get_clock.return_value.time_msec.return_value = 4242
         status, view = await self._invite()
         self.assertEqual(status, 200, view)
         self.assertEqual(view["state"], "sent")
         self.assertEqual(view["email"], EMAIL)
         self.assertEqual(view["invited_by"], OWNER)
         self.assertIsNone(view["send_at_ms"])
+        # When it went, for the dashboard's "Sent …".
+        self.assertEqual(view["sent_at_ms"], 4242)
         [mail] = self._sent()
         self.assertEqual(mail["email_address"], EMAIL)
         self.assertIn("Spanish 101", mail["subject"])
@@ -234,6 +238,28 @@ class TestInvite(_TeacherBase):
         self.assertEqual(self._sent(), [])
 
 
+class TestSentTime(_TeacherBase):
+    async def test_the_latest_accepted_send_is_the_sent_time(self):
+        _, view = await self._invite()
+        real = self.invitations.status
+
+        async def with_deliveries(invitation_id):
+            answer = dict(await real(invitation_id))
+            answer["deliveries"] = [
+                {"created_at_ms": 50, "finished_at_ms": 900, "outcome": "accepted"},
+                {"created_at_ms": 60, "finished_at_ms": 70, "outcome": "accepted"},
+                {"created_at_ms": 80, "finished_at_ms": 2000, "outcome": "failed"},
+                {"created_at_ms": 95, "finished_at_ms": None, "outcome": "accepted"},
+            ]
+            return answer
+
+        with patch.object(self.invitations, "status", side_effect=with_deliveries):
+            [row] = (await self.logic.list(OWNER, {"room_id": ROOM}))[1]["invitations"]
+        # The latest accepted send, by when it finished (or began, if unrecorded);
+        # a later failed attempt is not a send.
+        self.assertEqual(row["sent_at_ms"], 900)
+
+
 class TestSchedule(_TeacherBase):
     async def test_a_scheduled_invitation_is_emailed_once_when_due(self):
         send_at = NOW + DAY_MS
@@ -241,12 +267,14 @@ class TestSchedule(_TeacherBase):
         self.assertEqual(status, 200, view)
         self.assertEqual(view["state"], "scheduled")
         self.assertEqual(view["send_at_ms"], send_at)
+        self.assertIsNone(view["sent_at_ms"])
         self.assertEqual(self._sent(), [])
 
         await self.logic.run_due()
         self.assertEqual(self._sent(), [])
 
         self.now = send_at
+        self.api._hs.get_clock.return_value.time_msec.return_value = 5151
         await self.logic.run_due()
         await self.logic.run_due()
         [mail] = self._sent()
@@ -255,6 +283,8 @@ class TestSchedule(_TeacherBase):
         [row] = (await self.logic.list(OWNER, {"room_id": ROOM}))[1]["invitations"]
         self.assertEqual(row["state"], "sent")
         self.assertIsNone(row["send_at_ms"])
+        # When the due send went, not when it was scheduled.
+        self.assertEqual(row["sent_at_ms"], 5151)
 
     async def test_a_withdrawn_scheduled_invitation_is_never_emailed(self):
         _, view = await self._invite(send_at_ms=NOW + DAY_MS)
@@ -276,6 +306,7 @@ class TestSchedule(_TeacherBase):
         report.assert_not_called()
         [row] = (await self.logic.list(OWNER, {"room_id": ROOM}))[1]["invitations"]
         self.assertEqual(row["state"], "not_sent")
+        self.assertIsNone(row["sent_at_ms"])
         await self.logic.run_due()
         self.assertEqual(self.mailer.send_course_reminder.await_count, 1)
 

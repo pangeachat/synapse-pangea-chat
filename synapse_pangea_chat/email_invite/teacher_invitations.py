@@ -257,12 +257,23 @@ class TeacherInvitations:
         else:
             # Refused by the address's preferences, failed, or not known.
             state = "not_sent"
+        # When the email last went out (the mail server took it), as the
+        # dashboard shows a student invitation's "Sent …"; None until then.
+        sent_at = max(
+            (
+                d["finished_at_ms"] or d["created_at_ms"]
+                for d in status["deliveries"]
+                if d["outcome"] == "accepted"
+            ),
+            default=None,
+        )
         return {
             "invitation_id": row["invitation_id"],
             "email": row["email"],
             "invited_by": row["invited_by"],
             "created_at_ms": row["created_at_ms"],
             "send_at_ms": row["send_at_ms"],
+            "sent_at_ms": sent_at,
             "state": state,
             "delivery_outcome": outcome,
         }
