@@ -20,7 +20,7 @@ standing in the room never matters."""
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Iterable, List, Mapping, Optional, Tuple
 
 from synapse.api.constants import EventTypes
 from synapse.util.async_helpers import Linearizer
@@ -55,23 +55,28 @@ COURSE_SHARE_MARKS = (SHARED_WHILE_MANAGED_BY, REQUIRED_BY_COURSE)
 StateMap = Mapping[Tuple[str, str], Any]
 
 
-def no_longer_admin(
-    old: Optional[Mapping[str, Any]], new: Mapping[str, Any]
-) -> List[str]:
-    """The users the old power levels name at course admin level who are
-    below it in the new ones: lowered, or taken off the list. A creator's
-    power never changes with the event (``managed_analytics.newly_admin``)."""
-    users = old.get("users") if old is not None else None
-    named = (
-        sorted(u for u in users if isinstance(u, str))
-        if isinstance(users, Mapping)
-        else []
+def _named(levels: Optional[Mapping[str, Any]]) -> List[str]:
+    users = levels.get("users") if levels is not None else None
+    return (
+        [u for u in users if isinstance(u, str)] if isinstance(users, Mapping) else []
     )
-    before = effective_power_levels(named, old, set())
-    now = effective_power_levels(named, new, set())
+
+
+def no_longer_admin(
+    old: Optional[Mapping[str, Any]],
+    new: Mapping[str, Any],
+    members: Iterable[str] = (),
+) -> List[str]:
+    """The users at course admin level in the old power levels and below it
+    in the new: among those either names, and ``members``, whose level a
+    changed ``users_default`` sets when neither names them. A creator's power
+    never changes with the event (``managed_analytics.newly_admin``)."""
+    users = sorted({*_named(old), *_named(new), *members})
+    before = effective_power_levels(users, old, set())
+    now = effective_power_levels(users, new, set())
     return [
         u
-        for u in named
+        for u in users
         if before[u] >= COURSE_ADMIN_POWER_LEVEL > now[u]
         and not is_probable_bot_user_id(u)
     ]
@@ -168,9 +173,19 @@ class AdminDeparture:
             )
             if prior is None:
                 return
+            members: List[str] = []
+            if prior.content.get("users_default") != event.content.get("users_default"):
+                state = await self._api.get_room_state(
+                    event.room_id, [(EventTypes.Member, None)]
+                )
+                members = [
+                    key
+                    for (_, key), member in state.items()
+                    if member.content.get("membership") == "join"
+                ]
             lowered = [
                 u
-                for u in no_longer_admin(prior.content, event.content)
+                for u in no_longer_admin(prior.content, event.content, members)
                 if self._api.is_mine(u)
             ]
         except Exception as error:
@@ -194,100 +209,73 @@ class AdminDeparture:
                 # itself, and leaving alongside it only collides.
                 if await self._main.get_user_deactivated_status(user_id):
                     return
-                shares, spaces = await self._shares_and_spaces(user_id)
+                rooms = await self._main.get_rooms_for_local_user_where_membership_is(
+                    user_id, ["join", "invite"]
+                )
             except Exception as error:
                 report_failure("analytics unshare", error, room=course, user=user_id)
                 return
-            for room_id, student, shared_by in shares:
+            for room_id in sorted(room.room_id for room in rooms):
                 try:
-                    if await self._still_shared(
-                        course, user_id, student, shared_by, spaces
-                    ):
-                        continue
-                    await set_membership(
-                        self._api, user_id, user_id, room_id, "leave", ratelimit=False
-                    )
-                    logger.info(
-                        "Analytics unshare: a departed admin of %s left %s",
-                        course,
-                        room_id,
-                    )
+                    await self._unshare_room(course, user_id, room_id)
                 except Exception as error:
                     report_failure(
                         "analytics unshare", error, room=room_id, user=user_id
                     )
 
-    async def _shares_and_spaces(
-        self, user_id: str
-    ) -> Tuple[List[Tuple[str, str, str]], List[str]]:
-        """Of the rooms ``user_id`` is joined or invited to: the students'
-        analytics rooms a course's share let them into, as (room, student,
-        course), and the spaces they are joined to."""
-        rooms = await self._main.get_rooms_for_local_user_where_membership_is(
-            user_id, ["join", "invite"]
+    async def _unshare_room(self, course: str, user_id: str, room_id: str) -> None:
+        share = await self._course_share_in(room_id, user_id)
+        if share is None:
+            return
+        student, shared_by = share
+        if await self._still_shared(course, user_id, student, shared_by):
+            return
+        await set_membership(
+            self._api, user_id, user_id, room_id, "leave", ratelimit=False
         )
-        shares: List[Tuple[str, str, str]] = []
-        spaces: List[str] = []
-        for room in sorted(rooms, key=lambda r: r.room_id):
-            state = await self._api.get_room_state(
-                room.room_id,
-                [(EventTypes.Create, ""), (EventTypes.Member, user_id)],
-            )
-            create = state.get((EventTypes.Create, ""))
-            if create is None:
-                continue
-            kind = create.content.get("type")
-            if kind == SPACE_ROOM_TYPE and room.membership == "join":
-                spaces.append(room.room_id)
-            # Their own analytics room: nobody invites themselves.
-            if kind != ANALYTICS_ROOM_TYPE or create.sender == user_id:
-                continue
-            member = state.get((EventTypes.Member, user_id))
-            if member is None or member.content.get("membership") not in (
-                "join",
-                "invite",
-            ):
-                continue
-            shared_by = course_share(
-                await invite_behind(self._main, member), create.sender
-            )
-            if shared_by is not None:
-                shares.append((room.room_id, create.sender, shared_by))
-        return shares, spaces
+        logger.info(
+            "Analytics unshare: a departed admin of %s left %s", course, room_id
+        )
+
+    async def _course_share_in(
+        self, room_id: str, user_id: str
+    ) -> Optional[Tuple[str, str]]:
+        """(student, course) when ``room_id`` is another user's analytics
+        room that a course's share let ``user_id`` into; None otherwise."""
+        state = await self._api.get_room_state(
+            room_id, [(EventTypes.Create, ""), (EventTypes.Member, user_id)]
+        )
+        create = state.get((EventTypes.Create, ""))
+        # Their own analytics room: nobody invites themselves.
+        if (
+            create is None
+            or create.content.get("type") != ANALYTICS_ROOM_TYPE
+            or create.sender == user_id
+        ):
+            return None
+        member = state.get((EventTypes.Member, user_id))
+        if member is None or member.content.get("membership") not in (
+            "join",
+            "invite",
+        ):
+            return None
+        shared_by = course_share(await invite_behind(self._main, member), create.sender)
+        return (create.sender, shared_by) if shared_by is not None else None
 
     async def _still_shared(
-        self,
-        course: str,
-        user_id: str,
-        student: str,
-        shared_by: str,
-        spaces: List[str],
+        self, course: str, user_id: str, student: str, shared_by: str
     ) -> bool:
         """Whether ``user_id`` keeps their place in ``student``'s analytics
-        room: the departure is not about this student (``course`` neither
-        made this share nor shares the student), or they still administer a
-        course the student is in or managed by."""
+        room, read now: the departure is not about this student (``course``
+        neither made this share nor shares the student), or they still
+        administer a course the student is in or managed by."""
         managing = (await self._store.managing_courses([student])).get(student, [])
-        sharing: Dict[str, bool] = {}
-
-        async def shares(room_id: str) -> bool:
-            if room_id not in sharing:
-                sharing[room_id] = room_id in managing or (
-                    await self._membership(student, room_id) == "join"
-                )
-            return sharing[room_id]
-
-        if shared_by != course and not await shares(course):
+        courses = {*managing, *await self._main.get_rooms_for_user(student)}
+        if shared_by != course and course not in courses:
             return True
-        for space in spaces:
-            if await shares(space) and await self._admins.is_course_admin(
-                space, user_id
-            ):
+        # Only a joined member is a course admin.
+        theirs = courses & set(await self._main.get_rooms_for_user(user_id))
+        for room_id in sorted(theirs):
+            if await self._admins.is_course_admin(room_id, user_id):
                 return True
         return False
-
-    async def _membership(self, user_id: str, room_id: str) -> Optional[str]:
-        membership, _ = await self._main.get_local_current_membership_for_user_in_room(
-            user_id, room_id
-        )
-        return membership

@@ -154,7 +154,11 @@ class World:
         if room in self.fail_rooms:
             raise RuntimeError("read failed")
         wanted = set(event_filter)
-        return {k: v for k, v in self.state[room].items() if k in wanted}
+        return {
+            k: v
+            for k, v in self.state[room].items()
+            if k in wanted or (k[0], None) in wanted
+        }
 
     async def rooms_for(self, user: str, memberships: List[str]) -> List[Any]:
         return [
@@ -167,9 +171,8 @@ class World:
     async def get_event(self, event_id: str, **_: Any) -> Optional[Any]:
         return self.events.get(event_id)
 
-    async def membership(self, user: str, room: str) -> Tuple[Optional[str], str]:
-        m = self.state.get(room, {}).get(("m.room.member", user))
-        return (m.content["membership"] if m else None), ""
+    async def joined_rooms(self, user: str) -> frozenset:
+        return frozenset(r.room_id for r in await self.rooms_for(user, ["join"]))
 
     async def deactivated(self, user: str) -> bool:
         return user in self.gone
@@ -194,7 +197,7 @@ class _Case(unittest.IsolatedAsyncioTestCase):
             get_user_deactivated_status=self.w.deactivated,
             get_rooms_for_local_user_where_membership_is=self.w.rooms_for,
             get_event=self.w.get_event,
-            get_local_current_membership_for_user_in_room=self.w.membership,
+            get_rooms_for_user=self.w.joined_rooms,
         )
         api = MagicMock()
         api._hs.get_datastores.return_value.main = main
@@ -225,6 +228,19 @@ class NoLongerAdminTest(unittest.TestCase):
         old = {"users": {"@a:hs": 100, "@b:hs": 100, "@c:hs": 100, "@d:hs": 50}}
         new = {"users": {"@a:hs": 50, "@c:hs": 100, "@d:hs": 100}}
         self.assertEqual(no_longer_admin(old, new), ["@a:hs", "@b:hs"])
+
+    def test_a_default_lowered_lowers_the_members_it_set(self) -> None:
+        old = {"users_default": 100, "users": {"@low:hs": 0}}
+        new = {"users_default": 0, "users": {"@kept:hs": 100}}
+        members = ["@a:hs", "@kept:hs", "@low:hs"]
+        self.assertEqual(no_longer_admin(old, new, members), ["@a:hs"])
+        # Raised by the default, then named below it.
+        self.assertEqual(
+            no_longer_admin(
+                {"users_default": 100}, {"users_default": 100, "users": {"@b:hs": 0}}
+            ),
+            ["@b:hs"],
+        )
 
     def test_a_level_above_admin_lowered_to_admin_is_still_admin(self) -> None:
         old = {"users": {"@owner:hs": 150}}
@@ -358,6 +374,19 @@ class DemotedTest(_Case):
         with patch.object(self.hook, "unshare", unshare):
             await self.hook.demoted(lowered)
         self.assertEqual(unshared, [ADMIN])
+        self.assertEqual(self.w.left, [(ADMIN, ADMIN, ANALYTICS)])
+
+    async def test_a_default_lowered_reads_the_courses_members(self) -> None:
+        self.student_in(COURSE)
+        self.w.join(ADMIN, COURSE)
+        self.w.shared(ANALYTICS, STUDENT, {REQUIRED_BY_COURSE: COURSE})
+        self.w.events["$old"] = ev(
+            "m.room.power_levels",
+            {"users_default": 100, "users": {STUDENT: 0}},
+            event_id="$old",
+        )
+        lowered = ev("m.room.power_levels", {"users_default": 0}, replaces="$old")
+        await self.hook.demoted(lowered)
         self.assertEqual(self.w.left, [(ADMIN, ADMIN, ANALYTICS)])
 
 
@@ -510,17 +539,38 @@ class UnshareTest(_Case):
             ("analytics unshare failed (RuntimeError)",),
         )
 
-    async def test_a_failed_read_is_reported(self) -> None:
+    async def test_a_failed_read_is_reported_and_the_rest_go_on(self) -> None:
         self.student_in(COURSE)
+        self.student_in(COURSE, student=MATE)
         self.w.shared(ANALYTICS, STUDENT, {REQUIRED_BY_COURSE: COURSE})
+        self.w.shared(MATE_ANALYTICS, MATE, {REQUIRED_BY_COURSE: COURSE})
         self.w.fail_rooms.add(ANALYTICS)
         with (
             patch.object(report, "sentry_sdk") as sentry,
             self.assertLogs(report.logger, "WARNING"),
         ):
             await self.hook.unshare(COURSE, ADMIN)
-        self.assertEqual(self.w.left, [])
+        self.assertEqual(self.w.left, [(ADMIN, ADMIN, MATE_ANALYTICS)])
         sentry.capture_message.assert_called_once()
+
+    async def test_the_reason_to_stay_is_read_for_each_room(self) -> None:
+        """Made an admin of a course both students are in while the rooms
+        are being left: the rooms not yet left stay."""
+        self.student_in(COURSE, OTHER)
+        self.student_in(COURSE, OTHER, student=MATE)
+        self.w.member(ADMIN, OTHER, "leave")
+        self.w.shared(ANALYTICS, STUDENT, {REQUIRED_BY_COURSE: COURSE})
+        self.w.shared(MATE_ANALYTICS, MATE, {REQUIRED_BY_COURSE: COURSE})
+        real = self.w.set_membership
+
+        async def promoted_meanwhile(api: Any, *args: Any, **kw: Any) -> None:
+            await real(api, *args, **kw)
+            self.w.join(ADMIN, OTHER)
+            self.w.admins.add((OTHER, ADMIN))
+
+        with patch(SET_MEMBERSHIP, promoted_meanwhile):
+            await self.hook.unshare(COURSE, ADMIN)
+        self.assertEqual(self.w.left, [(ADMIN, ADMIN, ANALYTICS)])
 
 
 if __name__ == "__main__":
