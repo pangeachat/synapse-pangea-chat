@@ -201,8 +201,13 @@ class CourseSessionAdmins:
         self._store = api._hs.get_datastores().main
         self._clock = api._hs.get_clock()
         self._push_rules = api._hs.get_push_rules_handler()
-        # The account-data list is a read-modify-write with no compare-and-set,
-        # so two sessions linked together must not each drop the other's id.
+        # One admin's listing and mute, one session at a time. The account-data
+        # list is a read-modify-write with no compare-and-set, so two sessions
+        # linked together must not each drop the other's id; and Synapse's
+        # push-rule insert locks and reads all of her override rules, so two
+        # at once conflict and one is lost (SYNAPSE-F7). Every such write of
+        # this module runs on the push rules writer, so one per-process lock
+        # covers them all.
         self._user_locks = Linearizer("course_session_admins", clock=self._clock)
         # The power levels are a whole-event read-modify-write too: two admins
         # raised in one room (a link and a backfill together, or two courses
@@ -381,9 +386,10 @@ class CourseSessionAdmins:
 
     async def _join_admin(self, space_id: str, room_id: str, user_id: str) -> bool:
         """List, mute, then join. Whether the admin may still be joined is read
-        again right before every attempt, since an attempt can wait out a rate
-        limit: she is not already in the room, has not left it or been banned,
-        is still a course admin, and the course still links the room. A room
+        again in every attempt, once her lock is held and right before the
+        writes, since an attempt can wait out a rate limit or queue behind her
+        other sessions: she is not already in the room, has not left it or been
+        banned, is still a course admin, and the course still links the room. A room
         that could not be listed or muted is not joined, so it never lands in
         her chats or notifies her. The mute comes first because Synapse decides
         who to notify as each message is created: a message sent between the
@@ -392,10 +398,13 @@ class CourseSessionAdmins:
 
         async def attempt() -> None:
             nonlocal joined
-            if not await self._still_eligible(space_id, room_id, user_id):
-                return
-            await self._list(user_id, room_id)
-            await self._mute(user_id, room_id)
+            # Not re-entrant: neither write takes this lock itself. Eligibility
+            # is read under it: a wait in the queue must not hide a change.
+            async with self._user_locks.queue(user_id):
+                if not await self._still_eligible(space_id, room_id, user_id):
+                    return
+                await self._list(user_id, room_id)
+                await self._mute(user_id, room_id)
             await server_initiated_join(self._api, room_id, user_id)
             joined = True
 
@@ -524,19 +533,18 @@ class CourseSessionAdmins:
         )
 
     async def _list(self, user_id: str, room_id: str) -> None:
-        async with self._user_locks.queue(user_id):
-            manager = self._api.account_data_manager
-            current = await manager.get_global(user_id, ADMIN_REVIEW_ACCOUNT_DATA_TYPE)
-            content = with_room_listed(current, room_id)
-            if content is not None:
-                await manager.put_global(
-                    user_id, ADMIN_REVIEW_ACCOUNT_DATA_TYPE, content
-                )
+        """Called under ``_user_locks`` for ``user_id``."""
+        manager = self._api.account_data_manager
+        current = await manager.get_global(user_id, ADMIN_REVIEW_ACCOUNT_DATA_TYPE)
+        content = with_room_listed(current, room_id)
+        if content is not None:
+            await manager.put_global(user_id, ADMIN_REVIEW_ACCOUNT_DATA_TYPE, content)
 
     async def _mute(self, user_id: str, room_id: str) -> None:
         """The app's own mute: an override rule matching the room, with no
         actions. The app also drops a mentions-only rule for the room first;
-        a room created moments ago cannot have one yet."""
+        a room created moments ago cannot have one yet. Called under
+        ``_user_locks`` for ``user_id``."""
         await self._store.add_push_rule(
             user_id=user_id,
             rule_id=f"global/override/{room_id}",

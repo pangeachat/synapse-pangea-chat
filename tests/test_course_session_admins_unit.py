@@ -1,10 +1,16 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 from synapse.api.errors import LimitExceededError
+from synapse.types import ISynapseThreadlessReactor
+from synapse.util.clock import Clock
+from synapse.util.duration import Duration
+from twisted.internet import defer
+from twisted.internet.testing import MemoryReactorClock
+from twisted.python.failure import Failure
 
 from synapse_pangea_chat.course_session_admins import course_session_admins
 from synapse_pangea_chat.course_session_admins.course_session_admins import (
@@ -462,6 +468,7 @@ class TestEligibilityIsReadBeforeEveryAttempt(unittest.TestCase):
             )
         )
         module._api = Mock(get_room_state=AsyncMock(side_effect=space_state))
+        module._user_locks = course_session_admins.Linearizer("test", clock=Mock())
         module._list = AsyncMock()
         module._mute = AsyncMock()
         self.module = module
@@ -511,6 +518,7 @@ class TestTheMuteComesBeforeTheJoin(unittest.TestCase):
         module._clock = SimpleNamespace(sleep=AsyncMock())
         module._api = Mock()
         module._still_eligible = AsyncMock(return_value=True)
+        module._user_locks = course_session_admins.Linearizer("test", clock=Mock())
         module._list = AsyncMock(side_effect=lambda *_: self.writes.append("list"))
         module._mute = AsyncMock(side_effect=lambda *_: self.writes.append("mute"))
         self.module = module
@@ -531,6 +539,171 @@ class TestTheMuteComesBeforeTheJoin(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self._join_admin()
         self.assertEqual(self.writes, ["list"])
+
+
+class TestOneTeachersWritesRunOneAtATime(unittest.TestCase):
+    """Sessions launched together join the same teacher from concurrent
+    background tasks. Synapse's push-rule insert locks and reads all of her
+    override rules, so two at once conflict (SerializationFailure, SYNAPSE-F7)
+    and the join is lost. Her listing and mute run one session at a time; a
+    second teacher's never wait on hers. Driven on a Twisted reactor with
+    Synapse's own ``Linearizer``, so the lock is the one production runs."""
+
+    def setUp(self) -> None:
+        self.reactor = MemoryReactorClock()
+        # A test reactor: it has the time and call-later methods Clock uses,
+        # without declaring Synapse's reactor interface.
+        self.clock = Clock(
+            cast(ISynapseThreadlessReactor, self.reactor), server_name="test"
+        )
+        self.writes: List[Tuple[str, str, str]] = []
+        self.in_flight: Dict[str, int] = {}
+        self.most_in_flight: Dict[str, int] = {}
+        self.account_data: Dict[str, Any] = {}
+        self.joined: List[Tuple[str, str]] = []
+        #: A mute held open until the test fires it, by (user, room).
+        self.held: Dict[Tuple[str, str], "defer.Deferred[None]"] = {}
+        self.failing_mutes: List[Tuple[str, str]] = []
+        #: (user, room) pairs no longer eligible: she left, lost admin, or the
+        #: course unlinked the room.
+        self.ineligible: List[Tuple[str, str]] = []
+
+        async def get_global(user_id: str, data_type: str) -> Any:
+            await self._write(user_id, "read", "")
+            return self.account_data.get(user_id)
+
+        async def put_global(user_id: str, data_type: str, content: Any) -> None:
+            await self._write(user_id, "list", content["room_ids"][-1])
+            self.account_data[user_id] = content
+
+        async def add_push_rule(*, user_id: str, rule_id: str, **_: Any) -> None:
+            room_id = rule_id.split("/", 2)[2]
+            await self._write(user_id, "mute", room_id)
+            if (user_id, room_id) in self.failing_mutes:
+                raise RuntimeError("could not serialize access")
+
+        module: Any = object.__new__(CourseSessionAdmins)
+        module._clock = self.clock
+        module._user_locks = course_session_admins.Linearizer(
+            "course_session_admins", clock=self.clock
+        )
+
+        async def still_eligible(space_id: str, room_id: str, user_id: str) -> bool:
+            return (user_id, room_id) not in self.ineligible
+
+        module._still_eligible = still_eligible
+        module._api = Mock(
+            account_data_manager=SimpleNamespace(
+                get_global=get_global, put_global=put_global
+            )
+        )
+        module._store = Mock(add_push_rule=add_push_rule)
+        module._push_rules = Mock()
+        self.module = module
+
+        async def join(api: Any, room_id: str, user_id: str) -> None:
+            await self.clock.sleep(Duration(seconds=0))
+            self.joined.append((user_id, room_id))
+
+        # Patched for the whole test: the joins run interleaved.
+        joins = patch.object(course_session_admins, "server_initiated_join", join)
+        joins.start()
+        self.addCleanup(joins.stop)
+
+    async def _write(self, user_id: str, kind: str, room_id: str) -> None:
+        """One database write of ``user_id``'s, in flight across a reactor
+        turn so that another task's write could start meanwhile."""
+        self.in_flight[user_id] = self.in_flight.get(user_id, 0) + 1
+        self.most_in_flight[user_id] = max(
+            self.most_in_flight.get(user_id, 0), self.in_flight[user_id]
+        )
+        try:
+            await self.clock.sleep(Duration(seconds=0))
+            hold = self.held.get((user_id, room_id)) if kind == "mute" else None
+            if hold is not None:
+                await hold
+        finally:
+            self.in_flight[user_id] -= 1
+        self.writes.append((user_id, kind, room_id))
+
+    def _start(self, user_id: str, room_id: str) -> List[Any]:
+        out: List[Any] = []
+        defer.ensureDeferred(self.module._join_admin(SPACE, room_id, user_id)).addBoth(
+            out.append
+        )
+        return out
+
+    def _pump(self) -> None:
+        for _ in range(200):
+            self.reactor.advance(0)
+
+    def test_one_teachers_sessions_list_and_mute_one_after_another(self):
+        rooms = [f"!session{i}:example.com" for i in range(6)]
+        results = [self._start(TEACHER, room) for room in rooms]
+        self._pump()
+
+        self.assertEqual(results, [[True]] * len(rooms))
+        self.assertEqual(self.most_in_flight[TEACHER], 1)
+        # Each session's read, listing and mute ran together, none interleaved.
+        for i in range(0, len(self.writes), 3):
+            _, room = self.writes[i + 1][1:]
+            self.assertEqual(
+                self.writes[i : i + 3],
+                [
+                    (TEACHER, "read", ""),
+                    (TEACHER, "list", room),
+                    (TEACHER, "mute", room),
+                ],
+            )
+        self.assertEqual(sorted(r for _, k, r in self.writes if k == "mute"), rooms)
+        self.assertEqual(self.account_data[TEACHER]["room_ids"], sorted(rooms))
+        self.assertEqual(sorted(self.joined), sorted((TEACHER, r) for r in rooms))
+
+    def test_another_teacher_never_waits_on_hers(self):
+        other_teacher = "@other_teacher:example.com"
+        self.held[(TEACHER, ROOM)] = defer.Deferred()
+        held = self._start(TEACHER, ROOM)
+        other = self._start(other_teacher, OTHER)
+        self._pump()
+
+        self.assertEqual(held, [])
+        self.assertEqual(other, [True])
+        self.assertEqual(self.joined, [(other_teacher, OTHER)])
+
+        self.held[(TEACHER, ROOM)].callback(None)
+        self._pump()
+        self.assertEqual(held, [True])
+
+    def test_eligibility_is_read_after_her_lock_is_taken(self):
+        """A session queued behind her earlier ones can wait a long time; what
+        changed meanwhile is seen before it lists, mutes or joins."""
+        self.held[(TEACHER, ROOM)] = defer.Deferred()
+        first = self._start(TEACHER, ROOM)
+        second = self._start(TEACHER, OTHER)
+        self._pump()
+        self.assertEqual((first, second), ([], []))
+        self.assertTrue(self.module._user_locks.is_queued(TEACHER))
+
+        self.ineligible.append((TEACHER, OTHER))
+        self.held[(TEACHER, ROOM)].callback(None)
+        self._pump()
+
+        self.assertEqual((first, second), ([True], [False]))
+        self.assertEqual(self.account_data[TEACHER]["room_ids"], [ROOM])
+        self.assertEqual([r for _, k, r in self.writes if k == "mute"], [ROOM])
+        self.assertEqual(self.joined, [(TEACHER, ROOM)])
+
+    def test_a_failed_mute_does_not_hold_up_her_next_session(self):
+        self.failing_mutes.append((TEACHER, ROOM))
+        failed = self._start(TEACHER, ROOM)
+        after = self._start(TEACHER, OTHER)
+        self._pump()
+
+        self.assertEqual(len(failed), 1)
+        self.assertIsInstance(failed[0], Failure)
+        self.assertIsInstance(failed[0].value, RuntimeError)
+        self.assertEqual(after, [True])
+        self.assertEqual(self.joined, [(TEACHER, OTHER)])
 
 
 class TestBackfillCourse(unittest.TestCase):
