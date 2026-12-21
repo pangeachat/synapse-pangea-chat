@@ -67,12 +67,13 @@ class TestClaimEmailTemplates(unittest.TestCase):
                     self.assertNotIn("apps.apple.com", out)
                     self.assertNotIn("play.google.com", out)
 
-    def test_course_ready_is_the_canonical_quest_card(self) -> None:
-        """Parity with the course_invite/teacher_invite copy in the production
-        CMS's engagement copy collection: the cover when the request carried
-        one, the title and the "Start my quest" button inside the card, one
-        medium per email, and the re-tap line for a teacher who installed the
-        app first."""
+    def test_course_ready_matches_the_live_teacher_invite(self) -> None:
+        """Parity with the course_invite/teacher_invite.delivery copy in the
+        production CMS's engagement copy collection (client#10105): "Your
+        course is ready", the cover when the request carried one, the title and
+        the "Start my course" button inside the card, one medium per email, no
+        quote of the request, and the re-tap line for a teacher who installed
+        the app first."""
         env = self._env()
         for image in ("https://cdn.example/cover.jpg", ""):
             with self.subTest(image=bool(image)):
@@ -85,7 +86,7 @@ class TestClaimEmailTemplates(unittest.TestCase):
                     course_image_url=image,
                 )
                 flat = " ".join(html.split())
-                self.assertIn("Your quest is ready", flat)
+                self.assertIn("Your course is ready", flat)
                 self.assertEqual(
                     ('<img src="https://cdn.example/cover.jpg"' in html), bool(image)
                 )
@@ -93,9 +94,10 @@ class TestClaimEmailTemplates(unittest.TestCase):
                 self.assertNotIn("youtube", html.lower())
                 card = html[html.index("<table") : html.index("</table>")]
                 self.assertIn("Spanish 1", card)
-                self.assertIn(">Start my quest</a>", card)
+                self.assertIn(">Start my course</a>", card)
                 self.assertIn("Tap the button again after you sign in", flat)
                 self.assertNotIn("Open your course", flat)
+                self.assertNotIn("quest", flat.lower())
                 text = env.get_template("course_ready.txt").render(
                     app_name="Pangea Chat",
                     course_title="Spanish 1",
@@ -104,7 +106,7 @@ class TestClaimEmailTemplates(unittest.TestCase):
                     claim_url="https://app.pangea.chat/adm1nab",
                     course_image_url=image,
                 )
-                self.assertIn("Start my quest:", text)
+                self.assertIn("Start my course:", text)
                 self.assertIn("Tap the link again after you sign in", text)
 
     def test_course_claimed_sends_the_teacher_to_the_dashboard(self) -> None:
@@ -191,7 +193,7 @@ class TestClaimEmailsCarryOnlyTheLink(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(send.await_count, 3)
         self.assertEqual(
-            send.await_args_list[0].kwargs["subject"], "Your quest is ready: Spanish 1"
+            send.await_args_list[0].kwargs["subject"], "Your course is ready: Spanish 1"
         )
         self.assertIn("cdn.example/cover.jpg", send.await_args_list[1].kwargs["html"])
         self.assertNotIn("cdn.example", send.await_args_list[0].kwargs["html"])

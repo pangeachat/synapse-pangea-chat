@@ -1,23 +1,28 @@
 {% extends "_brand_email_base.html" %}
 {% from "_brand_cta_button.html" import cta_button %}
-{% set title = "Your quest is ready" %}
+{% set title = "Your course is ready" %}
 {% set show_unsubscribe = false %}
 {% block content %}
             <tr>
               <td class="body-content" style="padding:36px 40px 24px;">
                 <p style="font-size: 20px; font-weight: 700; margin-bottom: 12px">
-                  Your quest is ready
+                  Your course is ready
                 </p>
-                {% if request_summary %}
-                <p style="margin-bottom: 4px; font-size: 14px; color: #666">Your request:</p>
-                <p style="font-style: italic">&ldquo;{{ request_summary }}&rdquo;</p>
-                {% endif %}
+                {#- Words follow the live teacher_invite.delivery copy in the CMS
+                    engagement-copy collection, which real teachers get, so a test
+                    send reads like theirs (client#10105). That copy greets the
+                    teacher by first name, which this module does not have. The
+                    sign-in line stays: the tap leads to sign-up or log-in. -#}
                 <p>
-                  Open it and try an activity to see how your students can use the
-                  language together. You'll be taken to {{ app_name }} to sign up or
-                  log in, and the quest is yours as soon as you do.
+                  Your course, {{ course_title }}, is ready: conversation activities
+                  built for your class, for your students to do together as homework.
+                  Open it and try one to see what they will do.
                 </p>
-                {#- The quest card: the canonical course_invite/teacher_invite copy in the
+                <p>
+                  You'll be taken to {{ app_name }} to sign up or log in, and the
+                  course is yours as soon as you do.
+                </p>
+                {#- The course card: the canonical course_invite/teacher_invite copy in the
                     engagement repo. One medium per email: the current CMS cover when the
                     request carried one, otherwise the title alone. The button lives
                     inside the card. -#}
@@ -33,7 +38,7 @@
                       {% if course_description %}
                       <p style="margin: 0 0 16px; color: #333; font-size: 15px; line-height: 1.5">{{ course_description }}</p>
                       {% endif %}
-                      {{ cta_button(claim_url, "Start my quest", block_padding="0", outlook=false) }}
+                      {{ cta_button(claim_url, "Start my course", block_padding="0", outlook=false) }}
                     </td>
                   </tr>
                 </table>

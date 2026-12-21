@@ -213,9 +213,11 @@ class CourseClaimMailer:
         claims_by_address: bool = False,
         course_image_url: str = "",
     ) -> None:
-        """The canonical course_invite/teacher_invite email (engagement repo):
-        the quest card with the current cover when the request carried one,
-        and "Start my quest" inside it. ``claims_by_address`` is accepted for
+        """The module's own course-ready email, worded like the live
+        course_invite/teacher_invite.delivery copy (CMS engagement-copy): the
+        course card with the current cover when the request carried one, and
+        "Start my course" inside it. ``request_summary`` is accepted for the
+        callers' sake and not shown, because the live copy does not quote it. ``claims_by_address`` is accepted for
         the callers' sake; the email no longer varies by it, because the link
         is the only claim path in mail and the re-tap line covers every
         sign-in address."""
@@ -230,7 +232,7 @@ class CourseClaimMailer:
         }
         await self._send(
             email_address=email_address,
-            subject=f"Your quest is ready: {_subject_title(course_title)}",
+            subject=f"Your course is ready: {_subject_title(course_title)}",
             app_name=self._app_name,
             html=self._ready_html.render(**template_vars),
             text=self._ready_text.render(**template_vars),
