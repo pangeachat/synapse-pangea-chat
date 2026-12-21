@@ -564,6 +564,9 @@ class TestOneTeachersWritesRunOneAtATime(unittest.TestCase):
         #: A mute held open until the test fires it, by (user, room).
         self.held: Dict[Tuple[str, str], "defer.Deferred[None]"] = {}
         self.failing_mutes: List[Tuple[str, str]] = []
+        #: (user, room) pairs no longer eligible: she left, lost admin, or the
+        #: course unlinked the room.
+        self.ineligible: List[Tuple[str, str]] = []
 
         async def get_global(user_id: str, data_type: str) -> Any:
             await self._write(user_id, "read", "")
@@ -584,7 +587,11 @@ class TestOneTeachersWritesRunOneAtATime(unittest.TestCase):
         module._user_locks = course_session_admins.Linearizer(
             "course_session_admins", clock=self.clock
         )
-        module._still_eligible = AsyncMock(return_value=True)
+
+        async def still_eligible(space_id: str, room_id: str, user_id: str) -> bool:
+            return (user_id, room_id) not in self.ineligible
+
+        module._still_eligible = still_eligible
         module._api = Mock(
             account_data_manager=SimpleNamespace(
                 get_global=get_global, put_global=put_global
@@ -666,6 +673,25 @@ class TestOneTeachersWritesRunOneAtATime(unittest.TestCase):
         self.held[(TEACHER, ROOM)].callback(None)
         self._pump()
         self.assertEqual(held, [True])
+
+    def test_eligibility_is_read_after_her_lock_is_taken(self):
+        """A session queued behind her earlier ones can wait a long time; what
+        changed meanwhile is seen before it lists, mutes or joins."""
+        self.held[(TEACHER, ROOM)] = defer.Deferred()
+        first = self._start(TEACHER, ROOM)
+        second = self._start(TEACHER, OTHER)
+        self._pump()
+        self.assertEqual((first, second), ([], []))
+        self.assertTrue(self.module._user_locks.is_queued(TEACHER))
+
+        self.ineligible.append((TEACHER, OTHER))
+        self.held[(TEACHER, ROOM)].callback(None)
+        self._pump()
+
+        self.assertEqual((first, second), ([True], [False]))
+        self.assertEqual(self.account_data[TEACHER]["room_ids"], [ROOM])
+        self.assertEqual([r for _, k, r in self.writes if k == "mute"], [ROOM])
+        self.assertEqual(self.joined, [(TEACHER, ROOM)])
 
     def test_a_failed_mute_does_not_hold_up_her_next_session(self):
         self.failing_mutes.append((TEACHER, ROOM))
