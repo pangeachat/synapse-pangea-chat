@@ -1,13 +1,15 @@
 Your course is ready
 
-Your course, {{ course_title }}, is ready: conversation activities built for your class, for your students to do together as homework. Open it and try one to see what they will do.
-
+This email is your invitation to claim the course we built for your class: conversation activities for your students to do together as homework.
+{% if teacher_email %}
+Sign up with {{ teacher_email }}
+This address is linked to your course. You can also sign up with Apple, Google or another address. Click below to get started as the admin of your course.
+{% endif %}
 {{ course_title }}
 {% if course_description %}{{ course_description }}
 {% endif %}
-You'll be taken to {{ app_name }} to sign up or log in, and the course is yours as soon as you do.
-
-Start my course:
+Claim my course:
 {{ claim_url }}
+Opens {{ app_name }}, where you create your account.
 
 Installed the app first? Tap the link again after you sign in.

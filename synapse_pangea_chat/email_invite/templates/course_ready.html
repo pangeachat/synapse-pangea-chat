@@ -8,20 +8,28 @@
                 <p style="font-size: 20px; font-weight: 700; margin-bottom: 12px">
                   Your course is ready
                 </p>
-                {#- Words follow the live teacher_invite.delivery copy in the CMS
-                    engagement-copy collection, which real teachers get, so a test
-                    send reads like theirs (client#10105). That copy greets the
-                    teacher by first name, which this module does not have. The
-                    sign-in line stays: the tap leads to sign-up or log-in. -#}
+                {#- Words follow the proposed teacher email in client#10105's course
+                    claim prototype, so a QA send shows the wording under review. That
+                    copy greets the teacher by first name, which this module does not
+                    have. The re-tap line below stays (joining-courses § Deep linking
+                    on a phone). -#}
                 <p>
-                  Your course, {{ course_title }}, is ready: conversation activities
-                  built for your class, for your students to do together as homework.
-                  Open it and try one to see what they will do.
+                  This email is your invitation to claim the course we built for your
+                  class: conversation activities for your students to do together as
+                  homework.
                 </p>
-                <p>
-                  You'll be taken to {{ app_name }} to sign up or log in, and the
-                  course is yours as soon as you do.
-                </p>
+                {% if teacher_email %}
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin: 0 0 16px">
+                  <tr>
+                    <td style="background: #fff6d6; border: 1px solid #f0d77a; border-radius: 12px; padding: 14px 16px; font-size: 15px; line-height: 1.5">
+                      <strong>Sign up with {{ teacher_email }}</strong><br />
+                      This address is linked to your course. You can also sign up with
+                      Apple, Google or another address. Click below to get started as the
+                      admin of your course.
+                    </td>
+                  </tr>
+                </table>
+                {% endif %}
                 {#- The course card: the canonical course_invite/teacher_invite copy in the
                     engagement repo. One medium per email: the current CMS cover when the
                     request carried one, otherwise the title alone. The button lives
@@ -38,7 +46,8 @@
                       {% if course_description %}
                       <p style="margin: 0 0 16px; color: #333; font-size: 15px; line-height: 1.5">{{ course_description }}</p>
                       {% endif %}
-                      {{ cta_button(claim_url, "Start my course", block_padding="0", outlook=false) }}
+                      {{ cta_button(claim_url, "Claim my course", block_padding="0", outlook=false) }}
+                      <p style="margin: 10px 0 0; font-size: 13px; color: #555">Opens {{ app_name }}, where you create your account.</p>
                     </td>
                   </tr>
                 </table>

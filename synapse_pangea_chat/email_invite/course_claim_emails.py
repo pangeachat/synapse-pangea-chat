@@ -213,10 +213,11 @@ class CourseClaimMailer:
         claims_by_address: bool = False,
         course_image_url: str = "",
     ) -> None:
-        """The module's own course-ready email, worded like the live
-        course_invite/teacher_invite.delivery copy (CMS engagement-copy): the
-        course card with the current cover when the request carried one, and
-        "Start my course" inside it. ``request_summary`` is accepted for the
+        """The module's own course-ready email, worded like the teacher email
+        proposed in client#10105 (its course claim prototype): the invitation
+        line, a note naming the address it was sent to, and the course card
+        with the current cover when the request carried one and "Claim my
+        course" inside it. ``request_summary`` is accepted for the
         callers' sake and not shown, because the live copy does not quote it. ``claims_by_address`` is accepted for
         the callers' sake; the email no longer varies by it, because the link
         is the only claim path in mail and the re-tap line covers every
@@ -227,6 +228,7 @@ class CourseClaimMailer:
             "course_title": course_title,
             "course_description": course_description,
             "request_summary": request_summary,
+            "teacher_email": email_address,
             "course_image_url": course_image_url,
             **_claim_template_vars(claim_url, claim_code),
         }

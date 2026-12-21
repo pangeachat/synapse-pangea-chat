@@ -44,8 +44,8 @@ class TestClaimEmailTemplates(unittest.TestCase):
         self,
     ) -> None:
         """No printed code and no store badges (decided 2026-10-09): the link is
-        the only claim path in mail, and the email says the tap leads to
-        sign-up or log-in so an app-less teacher is not surprised."""
+        the only claim path in mail, and the email says the tap opens the app to
+        create an account, so an app-less teacher is not surprised."""
         env = self._env()
         for name in ("course_ready.html", "course_ready.txt"):
             for claims_by_address in (True, False):
@@ -60,7 +60,7 @@ class TestClaimEmailTemplates(unittest.TestCase):
                         claims_by_address=claims_by_address,
                     )
                     words = " ".join(out.split())
-                    self.assertIn("sign up or log in", words)
+                    self.assertIn("where you create your account", words)
                     without_link = out.replace("https://app.pangea.chat/adm1nab", "")
                     self.assertNotIn("adm1nab", without_link)
                     self.assertNotIn("course code", words.lower())
@@ -68,12 +68,11 @@ class TestClaimEmailTemplates(unittest.TestCase):
                     self.assertNotIn("play.google.com", out)
 
     def test_course_ready_matches_the_live_teacher_invite(self) -> None:
-        """Parity with the course_invite/teacher_invite.delivery copy in the
-        production CMS's engagement copy collection (client#10105): "Your
-        course is ready", the cover when the request carried one, the title and
-        the "Start my course" button inside the card, one medium per email, no
-        quote of the request, and the re-tap line for a teacher who installed
-        the app first."""
+        """The teacher email proposed in client#10105: "Your course is ready",
+        the invitation line, the cover when the request carried one, the title
+        and the "Claim my course" button inside the card, one medium per email,
+        no quote of the request, and the re-tap line for a teacher who
+        installed the app first."""
         env = self._env()
         for image in ("https://cdn.example/cover.jpg", ""):
             with self.subTest(image=bool(image)):
@@ -94,7 +93,7 @@ class TestClaimEmailTemplates(unittest.TestCase):
                 self.assertNotIn("youtube", html.lower())
                 card = html[html.index("<table") : html.index("</table>")]
                 self.assertIn("Spanish 1", card)
-                self.assertIn(">Start my course</a>", card)
+                self.assertIn(">Claim my course</a>", card)
                 self.assertIn("Tap the button again after you sign in", flat)
                 self.assertNotIn("Open your course", flat)
                 self.assertNotIn("quest", flat.lower())
@@ -106,8 +105,33 @@ class TestClaimEmailTemplates(unittest.TestCase):
                     claim_url="https://app.pangea.chat/adm1nab",
                     course_image_url=image,
                 )
-                self.assertIn("Start my course:", text)
+                self.assertIn("Claim my course:", text)
                 self.assertIn("Tap the link again after you sign in", text)
+
+    def test_course_ready_names_the_address_it_was_sent_to(self) -> None:
+        """client#10105: a note names the address the course is linked to and
+        says other sign-in options work; without an address there is no note."""
+        env = self._env()
+        for name in ("course_ready.html", "course_ready.txt"):
+            for address in ("teacher@school.example", ""):
+                with self.subTest(template=name, address=bool(address)):
+                    out = env.get_template(name).render(
+                        app_name="Pangea Chat",
+                        course_title="Spanish 1",
+                        course_description="",
+                        claim_url="https://app.pangea.chat/adm1nab",
+                        teacher_email=address,
+                    )
+                    words = " ".join(out.split())
+                    self.assertIn("your invitation to claim the course", words)
+                    self.assertEqual(
+                        "Sign up with teacher@school.example" in words, bool(address)
+                    )
+                    self.assertEqual(
+                        "You can also sign up with Apple, Google or another address"
+                        in words,
+                        bool(address),
+                    )
 
     def test_course_claimed_sends_the_teacher_to_the_dashboard(self) -> None:
         """The module's own share kit (#936): the course on the dashboard and the
