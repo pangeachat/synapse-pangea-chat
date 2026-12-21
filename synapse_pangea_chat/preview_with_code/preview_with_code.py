@@ -40,6 +40,7 @@ from synapse_pangea_chat.preview_with_code.is_rate_limited import is_rate_limite
 from synapse_pangea_chat.room_code.code_lookup import rooms_for_code
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 from synapse_pangea_chat.room_code.instructor_access import is_joined_instructor
+from synapse_pangea_chat.sentry_capture import capture_throttled
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -47,6 +48,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.preview_with_code.preview_with_code"
 )
+
+# A store outage that fails every preview reaches Sentry at most once in this
+# window per process, by its reason code and error type only.
+FAILURE_REPORT_EVERY_SECONDS = 900.0
 
 
 class PreviewWithCode(Resource):
@@ -225,6 +230,17 @@ class PreviewWithCode(Resource):
                 send_cors=True,
             )
         except SynapseError as e:
+            if e.code >= 500:
+                # A server fault (a store error is a SynapseError) answered
+                # with its own status; the refusals above are 4xx and expected.
+                logger.warning("preview with code failed: %s", type(e).__name__)
+                capture_throttled(
+                    "preview_with_code_failed",
+                    "preview with code failed",
+                    level="error",
+                    every_seconds=FAILURE_REPORT_EVERY_SECONDS,
+                    tags={"error_type": type(e).__name__},
+                )
             respond_with_json(request, e.code, e.error_dict(None), send_cors=True)
         except Exception as e:
             logger.error("Error processing request: %s", e)
