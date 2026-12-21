@@ -340,10 +340,11 @@ class TestList(_Base):
         self.assertEqual(row["source"], "operator")
         self.assertNotIn(EMAIL, str(body))
 
-    async def test_tells_a_dashboard_invitation_from_an_operator_one(self):
-        """The engagement runner reads this list and must leave a course admin's
-        dashboard invitation alone (Synapse emails it): each row says its source,
-        and a row written before sources existed reads as the operator's."""
+    async def test_lists_a_dashboard_invitation_only_when_asked(self):
+        """The engagement runner reads this list and emails every row in it, so a
+        course admin's dashboard invitation (Synapse emails it) is left out unless
+        ``source=all`` asks for it; then each row says its source, and a row
+        written before sources existed reads as the operator's."""
         operator = await self._prepare()
         dashboard, _ = await self.invitations.prepare(
             "@teacher:x",
@@ -356,11 +357,19 @@ class TestList(_Base):
         )
         status, body = await self._call("GET")
         self.assertEqual(status, 200)
+        self.assertEqual(
+            [r["invitation_id"] for r in body["invitations"]],
+            [operator["invitation_id"]],
+        )
+        status, body = await self._call("GET", args={b"source": [b"all"]})
+        self.assertEqual(status, 200)
         sources = {r["invitation_id"]: r["source"] for r in body["invitations"]}
         self.assertEqual(
             sources,
             {operator["invitation_id"]: "operator", dashboard: "dashboard"},
         )
+        status, _ = await self._call("GET", args={b"source": [b"dashboard"]})
+        self.assertEqual(status, 400)
 
     async def test_returns_only_a_request_key_in_the_runners_hashed_shape(self):
         """The runner finds a person's invitations by comparing its own hashed key

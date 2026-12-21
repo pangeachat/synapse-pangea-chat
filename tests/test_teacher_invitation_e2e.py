@@ -169,10 +169,18 @@ class TestTeacherInvitationE2E(TeacherInvitationCase):
         assert found is not None
         code = found.group(1)
 
-        # The operator list marks it as the dashboard's, so the runner skips it.
+        # The runner's list leaves it out, so the runner never emails it; asked
+        # for every source, the list shows it as the dashboard's.
         listed = self._get(INSTRUCTOR_INVITATIONS_PATH + "?status=prepared", bot)
+        self.assertEqual(
+            [r for r in listed.json()["invitations"] if r["room_id"] == room_id], []
+        )
+        listed = self._get(
+            INSTRUCTOR_INVITATIONS_PATH + "?status=prepared&source=all", bot
+        )
         [row] = [r for r in listed.json()["invitations"] if r["room_id"] == room_id]
         self.assertEqual(row["invitation_id"], view["invitation_id"])
+        self.assertEqual(row["source"], "dashboard")
         status = self._get(
             f"/_synapse/client/pangea/v2/course_invitations/{view['invitation_id']}",
             bot,
