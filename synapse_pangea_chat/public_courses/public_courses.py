@@ -19,7 +19,6 @@ from synapse_pangea_chat.config import PangeaChatConfig
 from synapse_pangea_chat.protected_refusal import CONTROL_BY_FIELD, CONTROL_FIELD, YOU
 from synapse_pangea_chat.public_courses.get_public_courses import (
     InvalidCatalogParamError,
-    central_course_admins,
     get_public_courses,
 )
 from synapse_pangea_chat.public_courses.is_rate_limited import (
@@ -44,9 +43,6 @@ class PublicCourses(Resource):
         self._config = config
         self._auth = self._api._hs.get_auth()
         self._datastores = self._api._hs.get_datastores()
-        self._central_course_admins = central_course_admins(
-            config.central_course_admin_user_ids, api.server_name
-        )
         # The Protected course control refusing the caller, if any
         # (student_invitations.controls); set by PangeaChat.
         self.browse_refusal: Callable[[str], Awaitable[Optional[str]]] = _none
@@ -138,7 +134,6 @@ class PublicCourses(Resource):
                 limit,
                 since_value,
                 filters=filters if filters else None,
-                central_course_admins=self._central_course_admins,
             )
 
             respond_with_json(
