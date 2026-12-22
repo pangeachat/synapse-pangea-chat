@@ -85,6 +85,10 @@ class _CourseShare(ProtectedE2E):
             body={"user_id": user},
         )
 
+    def level(self, course: str, token: str, user: str) -> int:
+        levels = self.ok("GET", self.state(course, "m.room.power_levels"), token)
+        return levels["users"].get(user, 0)
+
     def set_level(self, course: str, token: str, user: str, level: int) -> None:
         levels = self.ok("GET", self.state(course, "m.room.power_levels"), token)
         levels["users"][user] = level
@@ -152,6 +156,10 @@ class TestCourseShareE2E(_CourseShare):
         self.leave(course, t_token)
         self.membership_becomes(room, teacher, s_token, "leave")
         self.enter(course, t_token)
+        # Their old role is live until rejoin_as_member lowers it, which is
+        # the follower's next change: whatever it let them into, they leave.
+        self.becomes(lambda: self.level(course, o_token, teacher), 0, "their level")
+        self.membership_becomes(room, teacher, s_token, "leave")
         self.stays(room, teacher, s_token, "leave")
         self.make_admin(course, o_token, teacher)
         self.membership_becomes(room, teacher, s_token, "join")
