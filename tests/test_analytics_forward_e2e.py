@@ -560,6 +560,9 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
         course = self._course(t_token, teacher, coteacher, "es")
         self._join(s_token, course)
         self._join(c_token, course)
+        # A colleague teaching the student Spanish in a course of their own.
+        colleague, l_token = await self.new_user("colleague")
+        self._join(s_token, self._course(l_token, colleague, colleague, "es"))
         analytics = self._analytics_room(s_token)
         self._point_profile(student, s_token, analytics)
 
@@ -625,23 +628,30 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
             )
         self.assertGreater(join_pos, self._pos(invite_event))
 
+        # One course proves it, so the student shares with that course: its
+        # other admin is let in too, by the course share (synapse#482).
+        await self._until(
+            lambda: self._membership(analytics, coteacher) == "join",
+            "the course's other admin",
+        )
+
         # Fact 3: a teacher the student approved inviting a colleague is not
         # the student's consent.
-        self._room_action(t_token, analytics, "invite", user_id=coteacher)
+        self._room_action(t_token, analytics, "invite", user_id=colleague)
         invite_pos = self._pos(
             self._sql(
                 "SELECT event_id FROM local_current_membership "
                 "WHERE room_id = %s AND user_id = %s",
-                (analytics, coteacher),
+                (analytics, colleague),
             )[0][0]
         )
         await self._until(
             lambda: self._cursor() >= invite_pos, "delivery of the invite"
         )
         await self._until(
-            lambda: self._answered(analytics, coteacher), "the consent answer"
+            lambda: self._answered(analytics, colleague), "the consent answer"
         )
-        self.assertEqual(self._membership(analytics, coteacher), "invite")
+        self.assertEqual(self._membership(analytics, colleague), "invite")
         self._assert_no_forwarder_errors()
 
     async def test_only_the_course_language_room_is_accepted(self) -> None:
