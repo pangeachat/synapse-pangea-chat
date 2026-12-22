@@ -168,6 +168,74 @@ class ProtectedE2E(BaseSynapseE2ETest):
         )
         self.ok("POST", f"/_matrix/client/v3/join/{quote(room)}", u_token, body={})
 
+    def join(self, room: str, token: str) -> requests.Response:
+        return self.call(
+            "POST", f"/_matrix/client/v3/join/{quote(room)}", token, body={}
+        )
+
+    def becomes(self, read: Callable[[], Any], want: Any, what: str) -> None:
+        """Wait for a record the join hook writes after the join returns:
+        Synapse runs ``on_new_event`` in the background. The same 10 s as
+        ``membership_becomes``, read every half second to stay inside the
+        module routes' rate limits."""
+        got = None
+        for _ in range(20):
+            got = read()
+            if got == want:
+                return
+            time.sleep(0.5)
+        self.fail(f"{what}: last seen {got!r}, wanted {want!r}")
+
+    def membership_becomes(self, room: str, user: str, token: str, want: str) -> None:
+        for _ in range(100):
+            got = self.call("GET", self.state(room, "m.room.member", user), token)
+            if got.status_code == 200 and got.json().get("membership") == want:
+                return
+            time.sleep(0.1)
+        self.fail(f"{user} never became {want} in {room}")
+
+    def analytics_room(self, user: str, token: str) -> str:
+        """The student's analytics room for Spanish, knock-joinable as in
+        production, named in their profile as the app records it."""
+        room = self.ok(
+            "POST",
+            "/_matrix/client/v3/createRoom",
+            token,
+            body={
+                "preset": "private_chat",
+                "creation_content": {"type": "p.analytics", "lang_code": "es"},
+                "initial_state": [
+                    {
+                        "type": "m.room.join_rules",
+                        "state_key": "",
+                        "content": {"join_rule": "knock"},
+                    }
+                ],
+            },
+        )["room_id"]
+        self.ok(
+            "PUT",
+            f"/_matrix/client/v3/profile/{quote(user)}/pangea.analytics_profile",
+            token,
+            body={
+                "pangea.analytics_profile": {
+                    "analytics": {"es": {"analytics_room_id": room}}
+                }
+            },
+        )
+        return room
+
+    def make_admin(self, course: str, token: str, user: str) -> None:
+        levels = self.ok("GET", self.state(course, "m.room.power_levels"), token)
+        levels["users"][user] = 100
+        self.ok("PUT", self.state(course, "m.room.power_levels"), token, body=levels)
+
+    def stays(self, room: str, user: str, token: str, want: str) -> None:
+        for _ in range(20):
+            got = self.ok("GET", self.state(room, "m.room.member", user), token)
+            self.assertEqual(got["membership"], want)
+            time.sleep(0.1)
+
 
 class TestProtectedCoursesE2E(ProtectedE2E):
     def share_analytics(
@@ -404,11 +472,6 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "the managed student out of the deleted course",
         )
 
-    def join(self, room: str, token: str) -> requests.Response:
-        return self.call(
-            "POST", f"/_matrix/client/v3/join/{quote(room)}", token, body={}
-        )
-
     def refused(self, resp: requests.Response, control: str, by: str = "you") -> None:
         """Refused by ``control``, which belongs to the requester's own
         managing course (``by`` "you") or the other party's ("them")."""
@@ -437,27 +500,6 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             token,
             body=body if body is not None else {"msgtype": "m.text", "body": "hi"},
         )
-
-    def becomes(self, read: Callable[[], Any], want: Any, what: str) -> None:
-        """Wait for a record the join hook writes after the join returns:
-        Synapse runs ``on_new_event`` in the background. The same 10 s as
-        ``membership_becomes``, read every half second to stay inside the
-        module routes' rate limits."""
-        got = None
-        for _ in range(20):
-            got = read()
-            if got == want:
-                return
-            time.sleep(0.5)
-        self.fail(f"{what}: last seen {got!r}, wanted {want!r}")
-
-    def membership_becomes(self, room: str, user: str, token: str, want: str) -> None:
-        for _ in range(100):
-            got = self.call("GET", self.state(room, "m.room.member", user), token)
-            if got.status_code == 200 and got.json().get("membership") == want:
-                return
-            time.sleep(0.1)
-        self.fail(f"{user} never became {want} in {room}")
 
     async def test_the_controls_end_to_end(self) -> None:
         await self.homeserver(
@@ -1213,48 +1255,6 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         )
         self.refused(self.dm(s_token, outsider), "outside.dms")
 
-    def analytics_room(self, user: str, token: str) -> str:
-        """The student's analytics room for Spanish, knock-joinable as in
-        production, named in their profile as the app records it."""
-        room = self.ok(
-            "POST",
-            "/_matrix/client/v3/createRoom",
-            token,
-            body={
-                "preset": "private_chat",
-                "creation_content": {"type": "p.analytics", "lang_code": "es"},
-                "initial_state": [
-                    {
-                        "type": "m.room.join_rules",
-                        "state_key": "",
-                        "content": {"join_rule": "knock"},
-                    }
-                ],
-            },
-        )["room_id"]
-        self.ok(
-            "PUT",
-            f"/_matrix/client/v3/profile/{quote(user)}/pangea.analytics_profile",
-            token,
-            body={
-                "pangea.analytics_profile": {
-                    "analytics": {"es": {"analytics_room_id": room}}
-                }
-            },
-        )
-        return room
-
-    def make_admin(self, course: str, token: str, user: str) -> None:
-        levels = self.ok("GET", self.state(course, "m.room.power_levels"), token)
-        levels["users"][user] = 100
-        self.ok("PUT", self.state(course, "m.room.power_levels"), token, body=levels)
-
-    def stays(self, room: str, user: str, token: str, want: str) -> None:
-        for _ in range(20):
-            got = self.ok("GET", self.state(room, "m.room.member", user), token)
-            self.assertEqual(got["membership"], want)
-            time.sleep(0.1)
-
     async def test_a_managed_student_shares_analytics_unasked(self) -> None:
         """Being managed shares the student's analytics with the course's
         admins, with no step in the student's app, and with an admin added
@@ -1340,9 +1340,9 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         # Graduation takes back what being managed shared, whenever.
         for user in (teacher, coteacher, late, invited):
             self.membership_becomes(analytics, user, s_token, "leave")
-        self.membership_becomes(early_analytics, late, e_token, "leave")
-        # The early member's own share stays theirs.
-        for user in (teacher, coteacher):
+        # The early member shared with the course themselves: every admin
+        # stays, one added since included (synapse#482).
+        for user in (teacher, coteacher, late, invited):
             self.stays(early_analytics, user, e_token, "join")
 
     async def test_an_analytics_room_linked_to_another_course(self) -> None:

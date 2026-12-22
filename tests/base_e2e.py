@@ -350,6 +350,55 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
         """
         type(self)._stop_shared_homeserver()
 
+    async def crash_and_restart(self) -> None:
+        """SIGKILL the class's homeserver and start it again on the same
+        database."""
+        shared = type(self).__dict__["_shared_homeserver"]
+        shared.server_process.kill()
+        shared.server_process.wait(timeout=10)
+        shared.stdout_thread.join(timeout=5)
+        shared.stderr_thread.join(timeout=5)
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "synapse.app.homeserver",
+                "--config-path",
+                shared.config_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=shared.synapse_dir,
+            text=True,
+        )
+
+        def pump(pipe: Union[IO[str], None], sink: list[str]) -> None:
+            if pipe is None:
+                return
+            for line in iter(pipe.readline, ""):
+                sink.append(line.rstrip("\n"))
+            pipe.close()
+
+        shared.stdout_thread = threading.Thread(
+            target=pump, args=(process.stdout, shared.stdout_lines), daemon=True
+        )
+        shared.stderr_thread = threading.Thread(
+            target=pump, args=(process.stderr, shared.stderr_lines), daemon=True
+        )
+        shared.stdout_thread.start()
+        shared.stderr_thread.start()
+        shared.server_process = process
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                if requests.get(f"{self.server_url}/health", timeout=2).ok:
+                    return
+            except requests.exceptions.ConnectionError:
+                pass
+            await asyncio.sleep(0.2)
+        self.fail("the restarted homeserver never became healthy")
+
     def _attach_homeserver(self, homeserver: Homeserver) -> None:
         self._attached = homeserver
         self.server_url = homeserver.url

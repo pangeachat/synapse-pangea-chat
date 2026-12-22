@@ -51,6 +51,9 @@ STATE_TYPES = frozenset(
         # A student's progress in a course (state_key = the course room id),
         # written by the app into their analytics room.
         "pangea.course_progress",
+        # What the student shares with a course (state_key = the course room
+        # id), written there by the module as the student (course_share).
+        "pangea.course_share",
     }
 )
 

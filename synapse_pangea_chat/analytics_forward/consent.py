@@ -38,6 +38,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import attr
 
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
+from synapse_pangea_chat.joined_via import JOINED_VIA, VIA_SHARE
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat.analytics_forward")
 
@@ -80,6 +81,9 @@ class InviteFacts:
     #: The ``m.room.create`` sender and ``content.type``.
     creator: Optional[str]
     room_type: Optional[str]
+    #: Sent by the module for a course share (``course_share``), whose
+    #: follower completes the join itself.
+    by_module: bool = False
 
 
 @attr.s(auto_attribs=True, frozen=True)
@@ -126,12 +130,24 @@ def consent_verdict(invite: InviteFacts, courses: Iterable[CourseFacts]) -> str:
     return ACCEPT
 
 
+def proving_courses(invite: InviteFacts, courses: Iterable[CourseFacts]) -> List[str]:
+    """The courses that prove the invite (fact 2): the teacher runs them, and
+    the inviter alone claims the room in them."""
+    return [
+        course.course_id
+        for course in courses
+        if course.invitee_is_admin
+        and [s for s, rooms in course.student_rooms.items() if invite.room_id in rooms]
+        == [invite.inviter]
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Profile and power-level reading, ported from admin-dash-api ``reader.py``.
 # ---------------------------------------------------------------------------
 
 
-def _primary_subtag(lang: str) -> str:
+def primary_subtag(lang: str) -> str:
     return lang.split("-", 1)[0].strip().lower()
 
 
@@ -156,11 +172,11 @@ def profile_analytics_rooms(profile: Any, language: str) -> List[str]:
     if not isinstance(analytics, Mapping):
         return []
     if language:
-        want = _primary_subtag(language)
+        want = primary_subtag(language)
         variants = sorted(
             (key, entry)
             for key, entry in analytics.items()
-            if isinstance(key, str) and _primary_subtag(key) == want
+            if isinstance(key, str) and primary_subtag(key) == want
         )
         chosen: Optional[str] = None
         for key, entry in variants:
@@ -226,10 +242,12 @@ def course_language(course_plan_content: Any) -> str:
 class ConsentAcceptor:
     """Reads the five facts from this homeserver and joins on ``ACCEPT``."""
 
-    def __init__(self, api: Any) -> None:
+    def __init__(self, api: Any, course_share: Any) -> None:
         from synapse.types.state import StateFilter
 
         self._api = api
+        # Records what the student allowed (``CourseShare``).
+        self._course_share = course_share
         self._store = api._hs.get_datastores().main
         self._state = api._hs.get_storage_controllers().state
         self._course_filter = StateFilter.from_types(
@@ -248,9 +266,12 @@ class ConsentAcceptor:
             invitee, room_id
         )
         inviter: Optional[str] = None
+        by_module = False
         if event_id is not None:
             event = await self._store.get_event(event_id, allow_none=True)
-            inviter = event.sender if event is not None else None
+            if event is not None:
+                inviter = event.sender
+                by_module = event.content.get(JOINED_VIA) == VIA_SHARE
         create = await self._state.get_current_state_event(room_id, "m.room.create", "")
         creator = create.sender if create is not None else None
         room_type = create.content.get("type") if create is not None else None
@@ -261,6 +282,7 @@ class ConsentAcceptor:
             inviter=inviter,
             creator=creator,
             room_type=room_type if isinstance(room_type, str) else None,
+            by_module=by_module,
         )
 
     async def course_facts(self, invitee: str, inviter: str) -> List[CourseFacts]:
@@ -331,7 +353,7 @@ class ConsentAcceptor:
             return REFUSED_ROOM_TYPE, 0
         if facts.membership == "join":
             return REFUSED_NOT_INVITED, await self._join_position(room_id, invitee)
-        if facts.inviter is None:
+        if facts.inviter is None or facts.by_module:
             return REFUSED_NOT_INVITED, 0
         courses = await self.course_facts(invitee, facts.inviter)
         verdict = consent_verdict(facts, courses)
@@ -349,6 +371,15 @@ class ConsentAcceptor:
                 # still needs its fence.
                 return REFUSED_NOT_INVITED, await self._join_position(room_id, invitee)
             return REFUSED_NOT_INVITED, 0
+        # An older app's Allow names no course. When one course proves it,
+        # the student shares with that course, all its admins included; with
+        # more than one, only this teacher is let in.
+        proven = proving_courses(facts, courses)
+        if len(proven) == 1 and not await self._course_share.allowed(
+            proven[0], room_id, facts.inviter
+        ):
+            logger.info("consented-invite refused: the student left the course")
+            return REFUSED_NO_CLAIM, 0
         return ACCEPT, await self._join(room_id, invitee)
 
     async def _join(self, room_id: str, invitee: str) -> int:
