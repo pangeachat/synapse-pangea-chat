@@ -41,6 +41,9 @@ Rules (``merge_progress``):
   mark, and the Can-Do is completed if any entry it stands for ever was. A
   completion with no date anywhere gets the replay mark and no date, so the
   app dates it from history; a made-up date could never be corrected.
+- An entry with ``best_xp`` keeps its own completion, which the app dates for
+  the course's current number; only the highest ``best_xp`` is taken from the
+  others.
 - Sent as the learner, about ten a second, notifying nobody. A learner on
   another server, or a room that refuses, is skipped and reported. A
   deactivated learner's record keeps its old ids and is counted apart, never
@@ -102,6 +105,9 @@ COMPLETED_KEY = "completed"
 DATE_KEY = "first_completed_at"
 THRESHOLD_KEY = "xp_to_complete_at_first_completion"
 REPLAYED_KEY = "completed_before_tracking"
+# The learner's highest XP ever on the Can-Do, on every entry the app writes
+# since pangeachat/client#10086; an older app's entry has none.
+BEST_XP_KEY = "best_xp"
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
@@ -175,6 +181,12 @@ def _xp(entry: Mapping[str, Any]) -> int:
     return xp if isinstance(xp, int) and not isinstance(xp, bool) else 0
 
 
+def _best_xp(entry: Any) -> Optional[int]:
+    """The entry's ``best_xp``; None on an older app's entry."""
+    best = entry.get(BEST_XP_KEY) if isinstance(entry, Mapping) else None
+    return best if isinstance(best, int) and not isinstance(best, bool) else None
+
+
 def empty_report() -> Dict[str, Any]:
     return {
         "keys_moved": 0,
@@ -203,8 +215,9 @@ def merge_progress(
     and replay mark stored beside it. It is completed whenever any entry it
     stands for, now or earlier, was; complete with no date found anywhere, it
     gets the replay mark, so the app dates it from the learner's history
-    rather than the migration making one up. Everything else in the record is
-    left as it is.
+    rather than the migration making one up. An entry with ``best_xp`` keeps
+    its own completion and takes only the highest ``best_xp``. Everything else
+    in the record is left as it is.
     """
     report = empty_report()
     record: Dict[str, Any] = unfreeze(content)
@@ -262,6 +275,11 @@ def merge_progress(
             entries[merged] = None  # nothing readable to move; left as it is
             continue
         entry = dict(base)
+        if _best_xp(entry) is not None:
+            bests = [_best_xp(e) for e in [current, *olds, *past]]
+            entry[BEST_XP_KEY] = max(b for b in bests if b is not None)
+            entries[merged] = entry
+            continue
         best: Optional[Tuple[datetime, Dict[str, Any]]] = None
         best_from_current = False
         # The current merged entry first, so a tie keeps it.
