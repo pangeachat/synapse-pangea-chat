@@ -37,6 +37,8 @@ MEASURED_SECONDS = {
     "tests.test_scheduled_invitations_e2e.TestScheduledInvitationsE2E": 300,
     # Waits three real ticks; measured locally, refresh from CI.
     "tests.test_teacher_invitation_e2e.TestScheduledTeacherInvitationE2E": 250,
+    # Waits two real looks; measured locally, refresh from CI.
+    "tests.test_scheduled_announcements_e2e.TestScheduledAnnouncementsE2E": 170,
     "tests.test_activity_session_previews_e2e.TestActivitySessionPreviewsE2E": 35,
     # Measured locally (25 s); refresh from CI.
     "tests.test_discussion_room_e2e.TestDiscussionRoomE2E": 25,
