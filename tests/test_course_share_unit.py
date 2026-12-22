@@ -197,6 +197,17 @@ class TestFollower(unittest.IsolatedAsyncioTestCase):
         waits = [call.args[0] for call in follower._api.sleep.await_args_list]
         self.assertEqual(waits[:2], [1.0, 2.0])
 
+    async def test_it_wakes_when_the_stream_moves(self) -> None:
+        """Not on the event itself: one saved while an earlier one is still
+        being saved is not readable yet, and nothing would wake it again."""
+        follower, saved, _ = self.follower([])
+        notifier = follower._api._hs.get_notifier.return_value
+        (moved,) = notifier.add_replication_callback.call_args.args
+        moved()
+        drain = follower._api.run_as_background_process.call_args.args[1]
+        await drain()
+        self.assertEqual(saved, [5])
+
     async def test_a_refusal_for_good_is_reported_and_passed_over(self) -> None:
         """SYNAPSE-F3: the report keeps the error's type, status and errcode,
         with no ids in its title."""

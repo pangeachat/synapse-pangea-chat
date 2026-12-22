@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 from itertools import groupby
-from typing import Any, Dict, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, Mapping, Optional, Set
 
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
 from synapse_pangea_chat.course_member_emails.members import (
@@ -71,7 +71,9 @@ class CourseShareFollower:
         self._failures = 0
         self._running = False
         self._woken = False
-        api.register_third_party_rules_callbacks(on_new_event=self.on_new_event)
+        # As the user directory: told when the stream moves, not of an event
+        # that an earlier one, still being saved, keeps from being read.
+        api._hs.get_notifier().add_replication_callback(self.wake)
         api.delayed_background_call(0, self.poll, desc="pangea_course_share_start")
         api.looping_background_call(
             self.poll,
@@ -80,13 +82,6 @@ class CourseShareFollower:
             # This process, whichever one runs Synapse's background tasks.
             run_on_all_instances=True,
         )
-
-    async def on_new_event(
-        self, event: Any, _state: Mapping[Tuple[str, str], Any]
-    ) -> None:
-        """A wake-up only: the change is read from the stream."""
-        if event.type in FOLLOWED:
-            self.wake()
 
     async def poll(self) -> None:
         self.wake()

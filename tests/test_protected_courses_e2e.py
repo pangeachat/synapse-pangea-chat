@@ -251,6 +251,8 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             (joined["instructors_joined"], joined["errors"]),
             ([{"user_id": teacher, "action": "joined"}], []),
         )
+        # The join follows the answer.
+        self.membership_becomes(analytics, teacher, token, "join")
 
     def ledger(self, room: str, token: str) -> list:
         events = self.ok(
