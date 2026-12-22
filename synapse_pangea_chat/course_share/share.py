@@ -16,7 +16,8 @@ sends, a teacher's or the student's own.
 
 ``CourseShare._update`` is the one place a record is written or ended, for
 every process. ``CourseShare.settle`` is the one place an admin is let in or
-put out; the follower (``follower.py``) calls it.
+put out. Only the follower (``follower.py``) calls it, one change at a time: a
+record that changes while it runs is the next change it handles.
 
 A room from before the record has none. The first change that touches it
 writes the missing ones (``_unrecorded``), so no course's admins lose a room
@@ -236,12 +237,14 @@ class CourseShare:
             )
 
     async def member_left(self, course: str, student: str, left_ms: int) -> None:
-        """The student left the course themselves: their share with it ends.
-        One written since is from their coming back."""
+        """The student left the course themselves: their share with it ends,
+        unless they are back and have shared again since."""
 
         async def decide(current: Optional[Share]) -> Optional[Share]:
-            since = current is not None and current.written_ms > left_ms
-            return current if since else ENDED
+            if current is not None and current.written_ms > left_ms:
+                if await self._membership(course, student) == JOIN:
+                    return current
+            return ENDED
 
         await self._end(course, student, decide)
 
@@ -401,7 +404,6 @@ class CourseShare:
                 )
             )
         }
-        managing = await self._managed.managing_courses([room.student])
         found: Dict[str, Share] = {}
         for course in await self._of_type(
             await self._main.get_rooms_for_user(room.student), SPACE
@@ -420,8 +422,7 @@ class CourseShare:
                 if await self._let_in_by_allow(room, members[user])
             ]
             managed = course == managed_until_now or (
-                course in managing.get(room.student, [])
-                and await self._admins.is_protected(course)
+                await self._manages(course, room.student)
             )
             if admins or managed:
                 by = MANAGED if managed and not allowed else ALLOWED
@@ -639,7 +640,9 @@ class CourseShare:
 
     async def _manages(self, course: str, student: str) -> bool:
         managing = await self._managed.managing_courses([student])
-        return course in managing.get(student, [])
+        return course in managing.get(student, []) and bool(
+            await self._admins.is_protected(course)
+        )
 
     async def _room_for(self, course: str, student: str) -> Optional[str]:
         """The student's own analytics room for the course's language, as

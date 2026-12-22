@@ -24,18 +24,20 @@ _START_SQL = """
 _LOAD_SQL = "SELECT stream_id FROM pangea_course_share_position WHERE name = ?"
 _SAVE_SQL = "UPDATE pangea_course_share_position SET stream_id = ? WHERE name = ?"
 
-# From the course's members, past and present, through the rooms they are in:
-# Synapse indexes state by room, so asking for the record's type and key alone
-# would read every room on the server.
+# From the course's members, past and present, through the rooms they are in.
+# Synapse indexes state by room, so the record is looked up in each of those
+# rooms: as a join, PostgreSQL would rather read the state of every room on the
+# server.
 _ROOMS_SQL = """
-    SELECT DISTINCT record.room_id
+    SELECT DISTINCT own.room_id
     FROM local_current_membership AS known
     INNER JOIN local_current_membership AS own
         ON own.user_id = known.user_id AND own.membership = 'join'
-    INNER JOIN current_state_events AS record
-        ON record.room_id = own.room_id
+    WHERE (
+        SELECT record.event_id FROM current_state_events AS record
+        WHERE record.room_id = own.room_id
         AND record.type = ? AND record.state_key = known.room_id
-    WHERE known.room_id = ?
+    ) IS NOT NULL AND known.room_id = ?
 """
 
 

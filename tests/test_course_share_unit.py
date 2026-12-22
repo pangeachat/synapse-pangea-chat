@@ -116,9 +116,15 @@ class TestWritingARecord(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_leave_caught_up_with_late_ends_no_newer_share(self) -> None:
         self.records[COURSE] = Share(ALLOWED, written_ms=20)
+        # They came back, and shared again.
         await self.share.member_left(COURSE, STUDENT, left_ms=10)
         self.assertEqual(self.records[COURSE].by, ALLOWED)
         await self.share.member_left(COURSE, STUDENT, left_ms=30)
+        self.assertEqual(self.records[COURSE], ENDED)
+        # An Allow written just as they left: they are not in the course.
+        self.records[COURSE] = Share(ALLOWED, written_ms=20)
+        self.in_course = False
+        await self.share.member_left(COURSE, STUDENT, left_ms=10)
         self.assertEqual(self.records[COURSE], ENDED)
 
     async def test_graduation_ends_only_what_being_managed_shared(self) -> None:
