@@ -1,6 +1,7 @@
 """How a member joined, as the module's own membership writes name it
 (pangeachat/.github#799): ``org.pangea.joined_via`` is ``code``, ``claim``,
-or ``instructor``. The Protected course rules refuse the key, and the
+``instructor`` or, on the invitation into a student's analytics room,
+``share`` (``course_share``). The Protected course rules refuse the key, and the
 ``pangea.course_management`` event, on any event not written under
 ``module_write``. A leaf module, so membership paths import it freely."""
 
@@ -14,6 +15,7 @@ JOINED_VIA = "org.pangea.joined_via"
 VIA_CODE = "code"
 VIA_CLAIM = "claim"
 VIA_INSTRUCTOR = "instructor"
+VIA_SHARE = "share"
 
 # Follows the await chain into Synapse's event creation, as
 # blocked_join_gate.server_initiated_entry does.
