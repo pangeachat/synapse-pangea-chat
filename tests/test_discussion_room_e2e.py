@@ -419,6 +419,7 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
                 "version_id": VERSION,
                 "source_course_id": course_id,
                 "mode": "discussion",
+                "goal_xp": 50,
             },
         )
         self.assertEqual(state[(ROLES, "")]["sender"], BOT)

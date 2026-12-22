@@ -152,6 +152,9 @@ ERRCODE_UNKNOWN_VERSION = "PANGEA_DISCUSSION_UNKNOWN_VERSION"
 # The room version every discussion room is created in: version 12 forbids
 # listing the creator in power levels, which these rooms do for the bot.
 DISCUSSION_ROOM_VERSION = "11"
+# What one goal (a question answered) pays. A discussion plays at Easy, so it
+# saves what the app saves on an Easy session (pangeachat/client#10231).
+DISCUSSION_GOAL_XP = 50
 
 # Choreo's content signature (canonicalize.compute_activity_signature): 32 hex.
 VERSION_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
@@ -838,6 +841,7 @@ class DiscussionRoom(Resource):
                     **({"version_id": version_id} if version_id else {}),
                     "source_course_id": course_id,
                     "mode": DISCUSSION_MODE,
+                    "goal_xp": DISCUSSION_GOAL_XP,
                 },
             },
             {
