@@ -43,6 +43,15 @@ COURSE_OWNER_POWER_LEVEL = 150
 
 PANGEA_COURSE_PLAN_STATE_EVENT_TYPE = "pangea.course_plan"
 
+# The XP a new course asks for on each Can-Do, as a course created in the
+# client (kNewCourseXpToCompleteObjective). A course with no number asks for
+# 1,000, so it is saved on the course rather than changing that default.
+TEACHER_MODE_STATE_EVENT_TYPE = "pangea.teacher_mode"
+NEW_COURSE_TEACHER_MODE: Dict[str, Any] = {
+    "enabled": False,
+    "xp_to_complete_objective": 2000,
+}
+
 
 def build_course_plan_content(
     course_plan_id: Any, target_language: Any

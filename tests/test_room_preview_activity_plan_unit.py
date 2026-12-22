@@ -29,6 +29,14 @@ class TestActivityPlanProjection(unittest.TestCase):
             )
             self.assertEqual(out["content"], {**REFERENCE, "play_level": level})
 
+    def test_goal_xp_and_can_do_are_projected(self) -> None:
+        for can_do in ("6a1f", None):
+            session = {"play_level": "hard", "goal_xp": 150, "can_do_id": can_do}
+            out = _filter_activity_plan_content(
+                _event({**REFERENCE, **session, **BODY})
+            )
+            self.assertEqual(out["content"], {**REFERENCE, **session})
+
     def test_plan_without_play_level_projects_as_before(self) -> None:
         out = _filter_activity_plan_content(_event({**REFERENCE, **BODY}))
         self.assertEqual(out["content"], REFERENCE)
