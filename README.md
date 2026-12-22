@@ -18,6 +18,7 @@ Unified [Synapse](https://github.com/element-hq/synapse) module that bundles all
 | [Course Member Emails](#course-member-emails) | `synapse_pangea_chat/course_member_emails/` | `POST /_synapse/client/pangea/v1/course_member_emails`    | A course admin reads their joined students' sign-in emails (off by default) |
 | [Direct Message](#direct-message)             | `synapse_pangea_chat/direct_message/`       | `POST /_synapse/client/pangea/v1/ensure_direct_message`   | Create or repair a 1:1 DM for two local users     |
 | [Analytics Forward](#analytics-forward)       | `synapse_pangea_chat/analytics_forward/`    | `GET /_synapse/client/pangea/v1/analytics_forward/head`, `POST /_synapse/client/pangea/v1/analytics_state` | Pushes the dashboard's Matrix inputs from course and analytics rooms to admin-dash-api (runs when configured) |
+| [Unread Counts](#unread-counts)               | `synapse_pangea_chat/unread_counts/`        | `POST /_synapse/client/pangea/v1/unread_counts`           | The caller's own unread count for each room they ask about |
 | [Delayed Push](#delayed-push)                 | `synapse_pangea_chat/delayed_push/`         | _(HttpPusher monkey patch)_                               | Delay HTTP pushes while users are active          |
 | [Limit User Directory](#limit-user-directory) | `synapse_pangea_chat/limit_user_directory/` | _(spam checker)_                                          | Filter user directory by public profile attribute |
 
@@ -324,6 +325,21 @@ Requester must be a Synapse server admin. The endpoint accepts exactly two disti
   "action": "created_room"
 }
 ```
+
+---
+
+## Unread Counts
+
+The caller's own unread count for each room they ask about. It is the `notification_count` plain `/sync` gives them for that room, threads included, read from the same Synapse function.
+
+**Route:** `POST /_synapse/client/pangea/v1/unread_counts`
+
+**Body:** `{"rooms": ["!room:example.com"]}`, at most 1,000 room IDs. Anything else is a 400.
+
+**Response:** `{"counts": {"!room:example.com": 3}}`
+
+- Only rooms the caller is joined to now are answered. Any other ID is left out, with no reason given.
+- It is read-only, has no config, and has no rate limit of its own.
 
 ---
 

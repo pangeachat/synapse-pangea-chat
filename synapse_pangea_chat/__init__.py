@@ -155,6 +155,7 @@ from synapse_pangea_chat.student_invitations.rooms import (
     ModuleCourseAdmins,
     ModuleCourseRooms,
 )
+from synapse_pangea_chat.unread_counts import UnreadCounts
 from synapse_pangea_chat.user_activity import (
     CourseActivities,
     UserActivity,
@@ -750,6 +751,13 @@ class PangeaChat:
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/member_analytics_profiles",
             resource=self.member_analytics_profiles_resource,
+        )
+
+        # --- Unread Counts ---
+        self.unread_counts_resource = UnreadCounts(api)
+        self._api.register_web_resource(
+            path="/_synapse/client/pangea/v1/unread_counts",
+            resource=self.unread_counts_resource,
         )
 
         # --- Safety page: reports and the incident read ---
