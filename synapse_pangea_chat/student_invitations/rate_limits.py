@@ -1,5 +1,5 @@
-"""Per-route request limits for the student invitation, claim link, Canvas and
-discussion room routes.
+"""Per-route request limits for the student invitation, claim link, Canvas,
+discussion room and scheduled announcement routes.
 
 Each route reads ``<route>_requests_per_burst`` and
 ``<route>_burst_duration_seconds`` from the module config. Authenticated
@@ -69,6 +69,10 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     "discussion_room_place": (10, 60),
     "discussion_room_preview": (30, 60),
     "discussion_room_seat": (20, 60),
+    # Scheduled announcements (scheduled_announcements), per course admin: the
+    # list, and one allowance shared by add, change, send and delete.
+    "scheduled_announcements_read": (60, 60),
+    "scheduled_announcements_write": (30, 60),
 }
 
 
