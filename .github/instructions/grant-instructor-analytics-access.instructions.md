@@ -50,7 +50,7 @@ Always called by the student, for their own analytics room, and always gated on 
 - **Checked per gate**: the course's `pangea.course_settings` has `require_analytics_access: true`, or the instructor asked for this course, on its record or with a knock that names it (403). Denying clears both, so a denied request cannot be granted.
 - **Answer**: the share is saved before the answer goes out, and the admins join within seconds after it. `instructors_joined` lists who the share lets in, each `joined` or `already_joined`; `errors` lists a named instructor who is not in the course.
 
-A course admin's own practice is shared with their course only if they tap Allow on a request.
+An admin is not asked to share their own practice: joining as an admin starts no share, and a request about an admin of the course is refused.
 
 ## What it leaves out
 
