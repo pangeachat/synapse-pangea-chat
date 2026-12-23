@@ -32,6 +32,10 @@ from zope.interface import implementer
 
 from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.export_user_data.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.scheduled_announcements.store import (
+    ScheduledAnnouncementStore,
+    announcement_view,
+)
 from synapse_pangea_chat.schema_lock import lock_schema
 
 if TYPE_CHECKING:
@@ -147,10 +151,16 @@ class JsonExfiltrationWriter(ExfiltrationWriter):
 class ExportUserData(Resource):
     isLeaf = True
 
-    def __init__(self, api: ModuleApi, config: PangeaChatConfig):
+    def __init__(
+        self,
+        api: ModuleApi,
+        config: PangeaChatConfig,
+        scheduled_announcements: ScheduledAnnouncementStore,
+    ):
         super().__init__()
         self._api = api
         self._config = config
+        self._scheduled_announcements = scheduled_announcements
         self._auth = self._api._hs.get_auth()
         self._clock = self._api._hs.get_clock()
         self._datastores = self._api._hs.get_datastores()
@@ -381,6 +391,11 @@ class ExportUserData(Resource):
         writer = JsonExfiltrationWriter()
         await self._admin_handler.export_user_data(user_id, writer)
         export_data = writer.finished()
+        # Written but not yet in any chat, so Synapse's own export has none.
+        export_data["scheduled_announcements"] = [
+            announcement_view(row)
+            for row in await self._scheduled_announcements.written_by(user_id)
+        ]
 
         # Step 2: Build ZIP
         zip_bytes = await self._build_export_zip(user_id, export_data)

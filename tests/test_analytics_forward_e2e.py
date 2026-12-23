@@ -17,12 +17,9 @@ What these prove end to end, on Synapse's own tables:
 """
 
 import asyncio
-import subprocess
-import sys
-import threading
 import time
 import uuid
-from typing import IO, Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import psycopg2
@@ -212,52 +209,6 @@ class _ForwardHelpers(BaseSynapseE2ETest):
             (user_id,),
         )
         return (int(rows[0][0]), bool(rows[0][1])) if rows else None
-
-    async def _crash_and_restart(self) -> None:
-        """SIGKILL the homeserver and start it again on the same database."""
-        shared = type(self).__dict__["_shared_homeserver"]
-        shared.server_process.kill()
-        shared.server_process.wait(timeout=10)
-        shared.stdout_thread.join(timeout=5)
-        shared.stderr_thread.join(timeout=5)
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "synapse.app.homeserver",
-                "--config-path",
-                shared.config_path,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=shared.synapse_dir,
-            text=True,
-        )
-
-        def pump(pipe: Union[IO[str], None], sink: List[str]) -> None:
-            if pipe is None:
-                return
-            for line in iter(pipe.readline, ""):
-                sink.append(line.rstrip("\n"))
-            pipe.close()
-
-        shared.stdout_thread = threading.Thread(
-            target=pump, args=(process.stdout, shared.stdout_lines), daemon=True
-        )
-        shared.stderr_thread = threading.Thread(
-            target=pump, args=(process.stderr, shared.stderr_lines), daemon=True
-        )
-        shared.stdout_thread.start()
-        shared.stderr_thread.start()
-        shared.server_process = process
-
-        def healthy() -> bool:
-            try:
-                return requests.get(f"{self.server_url}/health", timeout=2).ok
-            except requests.exceptions.ConnectionError:
-                return False
-
-        await self._until(healthy, "the restarted homeserver")
 
     def _course(
         self, teacher_token: str, teacher: str, co_admin: str, language: str
@@ -926,7 +877,7 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
         before_crash = len(self.ingest.requests())
         rev_before = max(b["pending_accepts_rev"] for _, b in self.ingest.requests())
 
-        await self._crash_and_restart()
+        await self.crash_and_restart()
 
         def resend_marked() -> bool:
             rows = self._sql(
@@ -1008,7 +959,7 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
             "an attempt carrying the join",
         )
         before_crash = len(self.ingest.requests())
-        await self._crash_and_restart()
+        await self.crash_and_restart()
         self.ingest.set_status(200)
         await self._until(
             lambda: [s for s, _ in self.ingest.requests()[before_crash:] if s == 200],
@@ -1229,7 +1180,7 @@ class TestSafetyPushE2E(_ForwardHelpers):
             (dm, f'["{course}"]', now_ms + 1, now_ms + 1),
         )
         self.ingest.reject_safety(set())
-        await self._crash_and_restart()
+        await self.crash_and_restart()
         await self._until(
             lambda: self._pushed("report:unmarked"), "the unmarked incident pushed"
         )

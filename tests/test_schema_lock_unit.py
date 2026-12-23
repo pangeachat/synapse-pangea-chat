@@ -22,6 +22,9 @@ from synapse_pangea_chat.email_invite.student_invitations import (
 )
 from synapse_pangea_chat.lti.link_store import LtiLinkStore
 from synapse_pangea_chat.lti.store import LtiStore
+from synapse_pangea_chat.scheduled_announcements.store import (
+    ScheduledAnnouncementStore,
+)
 from synapse_pangea_chat.schema_lock import SCHEMA_LOCK_KEY, lock_schema
 from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
 from synapse_pangea_chat.user_activity.activity_cache import UserActivityCache
@@ -61,6 +64,7 @@ def _stores(pool: Any) -> List[Any]:
         LtiLinkStore(pool),
         LtiStore(pool),
         UserActivityCache(pool),
+        ScheduledAnnouncementStore(hs),
     ]
 
 
@@ -98,7 +102,7 @@ class TestEveryStoreLocksFirst(unittest.IsolatedAsyncioTestCase):
         self_test = self
         for store in _stores(Pool()):
             await store.ensure()
-        self.assertEqual(len(seen), 6)
+        self.assertEqual(len(seen), 7)
 
 
 class TestNoUnlockedSchema(unittest.TestCase):
