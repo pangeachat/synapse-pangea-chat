@@ -13,18 +13,15 @@ from __future__ import annotations
 
 import logging
 from itertools import groupby
-from typing import Any, Dict, Mapping, Optional, Set
+from typing import Any, Dict, Optional, Set
 
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
-from synapse_pangea_chat.course_member_emails.members import (
-    COURSE_ADMIN_POWER_LEVEL,
-    effective_power_levels,
-)
 from synapse_pangea_chat.course_share.share import JOIN, CourseShare, Share
 from synapse_pangea_chat.course_share.store import COURSE_SHARE
 from synapse_pangea_chat.delete_user.only_teacher import sole_teacher
 from synapse_pangea_chat.joined_via import HistoryUnreadable, rejoin_via
 from synapse_pangea_chat.moderation.log_safety import error_site, report_failure
+from synapse_pangea_chat.student_invitations.rooms import named_admins
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.course_share")
 
@@ -41,24 +38,11 @@ POLL_SECONDS = 30
 MAX_BACKOFF_SECONDS = 60.0
 
 
-def standing_changes(
-    before: Mapping[str, Any], after: Mapping[str, Any]
-) -> Dict[str, bool]:
-    """Everyone whom new power levels put on the other side of course admin,
-    and whether they were admin before."""
-    people: Set[str] = set()
-    for content in (before, after):
-        users = content.get("users")
-        if isinstance(users, Mapping):
-            people.update(user for user in users if isinstance(user, str))
-    was = effective_power_levels(sorted(people), before, set())
-    now = effective_power_levels(sorted(people), after, set())
-    return {
-        user: was[user] >= COURSE_ADMIN_POWER_LEVEL
-        for user in was
-        if (was[user] >= COURSE_ADMIN_POWER_LEVEL)
-        != (now[user] >= COURSE_ADMIN_POWER_LEVEL)
-    }
+def standing_changes(before: Any, after: Any) -> Dict[str, bool]:
+    """Everyone whom new power levels made an admin of the course or stopped
+    being one, and whether they were admin before."""
+    was, now = named_admins(before), named_admins(after)
+    return {user: user in was for user in was ^ now}
 
 
 class CourseShareFollower:

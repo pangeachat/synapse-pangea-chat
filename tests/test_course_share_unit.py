@@ -27,6 +27,7 @@ from synapse_pangea_chat.course_share.share import (
 )
 from synapse_pangea_chat.joined_via import JOINED_VIA, VIA_INSTRUCTOR
 from synapse_pangea_chat.student_invitations import report
+from synapse_pangea_chat.student_invitations.rooms import named_admins
 
 COURSE = "!course:hs"
 OTHER_COURSE = "!other:hs"
@@ -71,6 +72,10 @@ class TestStandingChanges(unittest.TestCase):
         self.assertEqual(
             standing_changes({}, after), {"@same:hs": False, "@up:hs": False}
         )
+        # A default level of admin is every student's too, and names nobody.
+        everyone = {"users": {"@odd:hs": "x", "@low:hs": 0}, "users_default": 100}
+        self.assertEqual(standing_changes({}, everyone), {})
+        self.assertEqual(named_admins(everyone, {"@creator:hs"}), {"@creator:hs"})
 
 
 class _Locks:

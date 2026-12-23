@@ -179,6 +179,31 @@ class TestCourseShareE2E(_CourseShare):
         self.stays(room, owner, s_token, "join")
         self.assertEqual(self.record(course, room, s_token), {"by": "allowed"})
 
+    async def test_a_level_everyone_has_lets_no_one_in(self) -> None:
+        """With admin as the course's default level, a student who joins is at
+        it too. Only those named at admin are let in, and out once unnamed."""
+        await self.start()
+        owner, o_token = await self.new_user("owner")
+        course = self.owned_course(owner, o_token)
+        named, _ = await self.admin("named", (course, o_token))
+        _, s_token, room = await self.student("student", course)
+        self.allow(course, room, s_token, owner, o_token)
+        self.all_become(room, s_token, [owner, named], "join")
+
+        levels = self.ok("GET", self.state(course, "m.room.power_levels"), o_token)
+        levels["users_default"] = 100
+        self.ok("PUT", self.state(course, "m.room.power_levels"), o_token, body=levels)
+        other, _, _ = await self.student("other", course)
+        # Followed after the join above.
+        late, _ = await self.admin("late", (course, o_token))
+        self.membership_becomes(room, late, s_token, "join")
+        self.never_in(room, other, s_token)
+
+        del levels["users"][named]
+        self.ok("PUT", self.state(course, "m.room.power_levels"), o_token, body=levels)
+        self.all_become(room, s_token, [named, late], "leave")
+        self.stays(room, owner, s_token, "join")
+
     async def test_an_assistant_is_let_in_by_name(self) -> None:
         """Below admin, the one who asked is named on the record. The name
         comes off once they are an admin, or have left the course."""

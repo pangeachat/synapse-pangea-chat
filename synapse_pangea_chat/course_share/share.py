@@ -576,22 +576,30 @@ class CourseShare:
     # -- reads ---------------------------------------------------------------
 
     async def is_admin(self, course: str, person: str) -> bool:
-        """A course's admin: joined, at admin level, local and not a bot."""
-        return (
-            self._api.is_mine(person)
-            and not is_probable_bot_user_id(person)
-            and await self._admins.is_course_admin(course, person)
+        return await self.has_admin_level(course, person) and (
+            await self._is_member(course, person)
         )
 
     async def admins(self, course: str) -> FrozenSet[str]:
+        """The course's admins: joined, local, not a bot, and named at admin
+        (``named_admins``)."""
         return frozenset(
-            person
-            for person in await self._admins.course_admins(course)
-            if self._api.is_mine(person) and not is_probable_bot_user_id(person)
+            [
+                person
+                for person in await self._admins.named(course)
+                if await self._is_member(course, person)
+            ]
         )
 
     async def has_admin_level(self, course: str, person: str) -> bool:
-        return bool(await self._admins.has_admin_level(course, person))
+        return person in await self._admins.named(course)
+
+    async def _is_member(self, course: str, person: str) -> bool:
+        return (
+            self._api.is_mine(person)
+            and not is_probable_bot_user_id(person)
+            and await self._membership(course, person) == JOIN
+        )
 
     async def is_course(self, room_id: str) -> bool:
         return bool(await self._of_type([room_id], SPACE)) and (
