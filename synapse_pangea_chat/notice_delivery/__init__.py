@@ -7,6 +7,7 @@ contracts: instructions/notice-delivery.instructions.md.
 """
 
 from synapse_pangea_chat.notice_delivery.click import NoticeClick
+from synapse_pangea_chat.notice_delivery.contact_preferences import ContactPreferences
 from synapse_pangea_chat.notice_delivery.deliver import DeliverNotice
 from synapse_pangea_chat.notice_delivery.missed_message_unsubscribe import (
     MISSED_MESSAGE_UNSUBSCRIBE_PATH,
@@ -20,6 +21,7 @@ from synapse_pangea_chat.notice_delivery.unsubscribe import NoticeUnsubscribe
 from synapse_pangea_chat.notice_delivery.unsubscribe_link import MintUnsubscribeLink
 
 __all__ = [
+    "ContactPreferences",
     "DeliverNotice",
     "MISSED_MESSAGE_UNSUBSCRIBE_PATH",
     "MissedMessageUnsubscribe",

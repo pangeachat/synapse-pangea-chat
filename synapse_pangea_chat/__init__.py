@@ -111,6 +111,7 @@ from synapse_pangea_chat.name_checks.username_check import PATH as USERNAME_CHEC
 from synapse_pangea_chat.name_checks.username_check import UsernameCheck
 from synapse_pangea_chat.notice_delivery import (
     MISSED_MESSAGE_UNSUBSCRIBE_PATH,
+    ContactPreferences,
     DeliverNotice,
     MintUnsubscribeLink,
     MissedMessageUnsubscribe,
@@ -964,6 +965,12 @@ class PangeaChat:
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/unsubscribe",
             resource=self.notice_unsubscribe_resource,
+        )
+        # What the signed-in person refused as a CMS contact, for the app's
+        # email preferences, beside the account's own switches.
+        self._api.register_web_resource(
+            path="/_synapse/client/pangea/v1/contact_preferences",
+            resource=ContactPreferences(api, config),
         )
         # The same signed link, minted for account mail the engagement runner sends itself.
         self.notice_unsubscribe_link_resource = MintUnsubscribeLink(api, config)
