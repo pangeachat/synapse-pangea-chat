@@ -265,6 +265,26 @@ class CourseShare:
 
         await self._end(course, student, decide, managed_until_now=course)
 
+    async def course_deleted(self, course: str, people: FrozenSet[str]) -> None:
+        """The course is gone, and with it who ran it: ``people`` were ever in
+        it. Every student's share with it ends, and in a student's room each
+        of the others is judged by what the student still shares, so nobody
+        keeps a place because of this course. Its unanswered requests to
+        manage an account go too."""
+        await self._managed.withdraw_asks(course)
+        here: Dict[str, List[str]] = {}
+        for person in sorted(people):
+            for room_id in await self._analytics_rooms(person):
+                here.setdefault(room_id, []).append(person)
+        for room_id, present in sorted(here.items()):
+            room = await self._room(room_id)
+            if room is None or room.student not in people:
+                continue
+            with self._refusals(room_id, room.student):
+                await self._update(room_id, room.student, course, _ended)
+            for person in present:
+                await self._settle(room_id, person)
+
     async def _start(
         self,
         course: str,
@@ -457,12 +477,7 @@ class CourseShare:
             for room_id in await self._course_rooms(course):
                 await self._settle(room_id, person, (course, person))
             return
-        memberships = await self._main.get_rooms_for_local_user_where_membership_is(
-            person, (JOIN, INVITE)
-        )
-        for room_id in await self._of_type(
-            (m.room_id for m in memberships), ANALYTICS_ROOM_TYPE
-        ):
+        for room_id in await self._analytics_rooms(person):
             room = await self._room(room_id)
             if room is None or room.student == person:
                 continue
@@ -634,6 +649,15 @@ class CourseShare:
         )
         return membership
 
+    async def _analytics_rooms(self, person: str) -> List[str]:
+        """Those they are in or invited to, their own included."""
+        memberships = await self._main.get_rooms_for_local_user_where_membership_is(
+            person, (JOIN, INVITE)
+        )
+        return await self._of_type(
+            (m.room_id for m in memberships), ANALYTICS_ROOM_TYPE
+        )
+
     async def _of_type(self, room_ids: Iterable[str], kind: str) -> List[str]:
         types = await self._main.bulk_get_room_type(set(room_ids))
         return sorted(room_id for room_id, found in types.items() if found == kind)
@@ -692,6 +716,10 @@ class CourseShare:
 
 async def _unchanged(current: Optional[Share]) -> Optional[Share]:
     return current
+
+
+async def _ended(current: Optional[Share]) -> Optional[Share]:
+    return ENDED if current is not None else None
 
 
 def _same_language(course: str, room: str) -> bool:

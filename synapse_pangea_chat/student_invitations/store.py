@@ -18,7 +18,8 @@ The tables (SPEC §6):
   ``status`` is ``managed``, or ``asked``/``declined`` for a member who was
   in a course before it became Protected; ``graduated`` (by whom, when, and
   when the student saw it) or ``moved`` by the team once management ended
-  (``graduation.py``). Nothing here deletes it: management ends only when a
+  (``graduation.py``). A deleted course's unanswered ``asked`` ones are
+  deleted. Nothing here deletes another: management ends only when a
   course admin graduates the student, or the team moves it (managed-accounts doc;
   pangeachat/.github#799), so leaving, removal, a ban, a withdrawn invitation
   and promotion to admin keep it.
@@ -926,6 +927,20 @@ class StudentInvitationStore:
             return [room_id for (room_id,) in txn.fetchall()]
 
         return await self.db.runInteraction("pangea_managed_account_asked", select)
+
+    async def withdraw_asks(self, room_id: str) -> None:
+        """Take back the questions of a deleted course: it can manage nobody,
+        and no answer means anything any more."""
+        await self.ensure()
+
+        def write(txn: Any) -> None:
+            txn.execute(
+                "DELETE FROM pangea_managed_account"
+                " WHERE course_room_id = ? AND status = 'asked'",
+                (room_id,),
+            )
+
+        await self.db.runInteraction("pangea_managed_account_withdraw", write)
 
     async def unseen_graduations(self, user_id: str) -> List[Dict[str, Any]]:
         await self.ensure()

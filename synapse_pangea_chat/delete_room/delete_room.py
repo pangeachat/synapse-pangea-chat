@@ -127,7 +127,11 @@ class DeleteRoom(Resource):
             # Clean up space relationships before purging the room
             await cleanup_space_relationships(self._api, room_id, requester_id)
 
-            for user in room_members_ids:
+            # The requester last: they may ask again when a restart cuts this
+            # short, which only a member may.
+            for user in sorted(
+                room_members_ids, key=lambda user: (user == requester_id, user)
+            ):
                 try:
                     # Only works for local users; remote members can't be
                     # removed from here (accepted: single-homeserver deployment).

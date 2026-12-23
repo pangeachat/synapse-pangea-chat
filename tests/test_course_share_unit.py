@@ -259,6 +259,35 @@ class TestFollower(unittest.IsolatedAsyncioTestCase):
         await drain()
         self.assertEqual(saved, [5])
 
+    async def test_a_deleted_course_is_read_from_its_changes_alone(self) -> None:
+        """A purge may have taken its events: nothing here can read one."""
+        follower, saved, _ = self.follower([])
+        share, main = follower._share, follower._main
+        share.course_deleted = mock.AsyncMock()
+        follower._api.is_mine = lambda user: user.endswith(":hs")
+        dropped = [
+            ("m.room.create", ""),
+            ("pangea.course_plan", ""),
+            *(("m.room.member", u) for u in (ADMIN, STUDENT, "@bot:hs", "@far:away")),
+        ]
+        main.get_partial_current_state_deltas.return_value = (
+            5,
+            [
+                SimpleNamespace(
+                    stream_id=5,
+                    room_id=COURSE,
+                    event_type=kind,
+                    state_key=key,
+                    event_id=None,
+                    prev_event_id="$purged",
+                )
+                for kind, key in dropped
+            ],
+        )
+        await follower._step()
+        share.course_deleted.assert_awaited_once_with(COURSE, {ADMIN, STUDENT})
+        self.assertEqual(saved, [5])
+
     async def test_a_refusal_for_good_is_reported_and_passed_over(self) -> None:
         """SYNAPSE-F3: the report keeps the error's type, status and errcode,
         with no ids in its title."""

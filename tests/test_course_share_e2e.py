@@ -7,15 +7,17 @@ from __future__ import annotations
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
 import psycopg2
+import requests
 
 from tests.test_protected_courses_e2e import LIMITS, P, ProtectedE2E
 
 SHARE = "pangea.course_share"
 STUDENTS = 120
+CLASS = 12
 
 
 class _CourseShare(ProtectedE2E):
@@ -128,6 +130,9 @@ class _CourseShare(ProtectedE2E):
     def member_event(self, room: str, user: str, token: str) -> str:
         path = f"{self.state(room, 'm.room.member', user)}?format=event"
         return self.ok("GET", path, token)["event_id"]
+
+    def delete(self, course: str, token: str) -> requests.Response:
+        return self.call("POST", P + "delete_room", token, body={"room_id": course})
 
     def never_in(self, room: str, user: str, token: str) -> None:
         got = self.call("GET", self.state(room, "m.room.member", user), token)
@@ -411,9 +416,17 @@ class TestCourseShareE2E(_CourseShare):
 
 
 class TestCourseShareScaleE2E(_CourseShare):
-    """A class of 120, with Synapse's own limit of 10 joins at once and then
+    """A whole class, with Synapse's own limit of 10 joins at once and then
     one every 10 seconds per person left in place: only how fast a class may
     enter one course is raised."""
+
+    async def start(self) -> None:
+        await self.homeserver(
+            module_config=self.config(),
+            synapse_config_overrides={
+                "rc_joins_per_room": {"per_second": 9999, "burst_count": 9999}
+            },
+        )
 
     def rooms_of(self, user: str, rooms: Sequence[str]) -> int:
         conn = psycopg2.connect(self.database_url)
@@ -423,6 +436,19 @@ class TestCourseShareScaleE2E(_CourseShare):
                     "SELECT count(*) FROM local_current_membership WHERE user_id = %s"
                     " AND membership = 'join' AND room_id = ANY(%s)",
                     (user, list(rooms)),
+                )
+                return int(cur.fetchone()[0])
+        finally:
+            conn.close()
+
+    def members(self, course: str) -> int:
+        conn = psycopg2.connect(self.database_url)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*) FROM local_current_membership"
+                    " WHERE room_id = %s AND membership = 'join'",
+                    (course,),
                 )
                 return int(cur.fetchone()[0])
         finally:
@@ -438,12 +464,7 @@ class TestCourseShareScaleE2E(_CourseShare):
         self.fail(f"in {self.rooms_of(user, rooms)} of {want} rooms")
 
     async def test_a_new_admin_of_120_students(self) -> None:
-        await self.homeserver(
-            module_config=self.config(),
-            synapse_config_overrides={
-                "rc_joins_per_room": {"per_second": 9999, "burst_count": 9999}
-            },
-        )
+        await self.start()
         owner, o_token = await self.new_user("owner")
         course = self.owned_course(owner, o_token, requires=True)
         people = [await self.new_user(f"student{n}") for n in range(STUDENTS)]
@@ -479,3 +500,134 @@ class TestCourseShareScaleE2E(_CourseShare):
         took = time.monotonic() - started
         print(f"course share: a lowered admin was out of them after {took:.1f} s")
         self.assertEqual(self.rooms_of(owner, rooms), STUDENTS)
+
+        # The course is deleted, and Synapse killed halfway through that. The
+        # teacher who asked is still in the course, and asks again.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            asked = pool.submit(self.delete, course, o_token)
+            while self.members(course) > STUDENTS // 2:
+                await asyncio.sleep(0.01)
+            await self.crash_and_restart()
+            with self.assertRaises(requests.exceptions.ConnectionError):
+                asked.result()
+        self.assertGreater(self.members(course), 1)
+        self.assertEqual(self.delete(course, o_token).status_code, 200)
+        started = time.monotonic()
+        for teacher in (owner, halfway):
+            while self.rooms_of(teacher, rooms):
+                self.assertLess(time.monotonic() - started, 240)
+                await asyncio.sleep(0.05)
+        took = time.monotonic() - started
+        print(f"course share: a deleted course's admins were out after {took:.1f} s")
+        for (_, token), room in zip(people, rooms):
+            self.assertEqual(self.record(course, room, token), {})
+
+    async def test_a_deleted_course_shares_with_no_one(self) -> None:
+        """However a course is deleted, and whoever is taken out of it first,
+        nobody keeps a student's room because of it. An admin of another
+        course the student shares with never leaves their room."""
+        await self.start()
+        bot, b_token = await self.new_user("bot", admin=True)
+
+        def by_owner(course: str, o_token: str, _others: List[str]) -> None:
+            got = self.delete(course, o_token)
+            self.assertEqual(got.status_code, 200, got.text)
+
+        def by_bot(course: str, o_token: str, others: List[str]) -> None:
+            self.enter(course, b_token)
+            self.set_level(course, o_token, bot, 150)
+            by_owner(course, b_token, others)
+
+        def by_leaving(course: str, o_token: str, others: List[str]) -> None:
+            # Without the endpoint, and a student the last one out.
+            owner = self.ok("GET", "/_matrix/client/v3/account/whoami", o_token)
+            for token in others[:2]:
+                self.leave(course, token)
+            self.ok(
+                "POST",
+                f"/_synapse/admin/v1/deactivate/{quote(owner['user_id'])}",
+                b_token,
+                body={"erase": False},
+            )
+            for token in others[2:]:
+                self.leave(course, token)
+
+        # The endpoint takes people out by name, whoever asked last: the
+        # students first, then the course's admins first.
+        for teacher, delete in (
+            ("zteacher", by_owner),
+            ("ateacher", by_bot),
+            ("bteacher", by_leaving),
+        ):
+            with self.subTest(delete=delete.__name__):
+                await self.deleted_course(teacher, delete)
+
+    async def deleted_course(
+        self, teacher: str, delete: Callable[[str, str, List[str]], None]
+    ) -> None:
+        owner, o_token = await self.new_user(f"{teacher}own")
+        course = self.owned_course(owner, o_token, requires=True)
+        other = self.owned_course(owner, o_token)
+        x_owner, x_token = await self.new_user(f"{teacher}x")
+        kept_course = self.owned_course(x_owner, x_token)
+        admin, a_token = await self.admin(f"{teacher}admin", (course, o_token))
+        both, both_token = await self.admin(
+            f"{teacher}both", (course, o_token), (kept_course, x_token)
+        )
+        helper, h_token = await self.new_user(f"{teacher}helper")
+        self.enter(course, h_token)
+        teachers = [owner, admin, both]
+        # ``other`` is the owner's too, and none of these shares with it.
+        students = [
+            await self.student(f"student{n}{teacher}", other, course)
+            for n in range(CLASS)
+        ]
+        for _, token, room in students:
+            self.all_become(room, token, teachers, "join")
+        kept, named, removed, gone = students[:4]
+        self.enter(kept_course, kept[1])
+        self.allow(kept_course, kept[2], kept[1], x_owner, x_token)
+        self.membership_becomes(kept[2], x_owner, kept[1], "join")
+        stayed = self.member_event(kept[2], both, kept[1])
+        self.allow(course, named[2], named[1], helper, h_token)
+        self.membership_becomes(named[2], helper, named[1], "join")
+        self.remove(course, o_token, removed[0])
+        self.leave(gone[2], gone[1])
+        # From before the record: only the owner being there says it was shared.
+        old, old_token = await self.new_user(f"studentold{teacher}")
+        self.enter(course, old_token)
+        old_room = self.analytics_room(old, old_token)
+        self.old_share(old_room, old_token, (owner, o_token))
+
+        tokens = [token for user, token, _ in students if user != removed[0]]
+        delete(course, o_token, [a_token, both_token, h_token, *tokens, old_token])
+
+        others = [s for s in students if s not in (kept, gone)]
+        for student, _, room in [*others, (old, old_token, old_room)]:
+            self.becomes(lambda: self.joined(room), [student], "alone in their room")
+        self.becomes(lambda: self.joined(gone[2]), [], "a room its student left")
+        self.becomes(
+            lambda: self.joined(kept[2]),
+            sorted([kept[0], both, x_owner]),
+            "the other course's admins alone",
+        )
+        self.assertEqual(self.member_event(kept[2], both, kept[1]), stayed)
+        for _, token, room in [kept, *others]:
+            self.assertEqual(self.record(course, room, token), {})
+        self.assertEqual(self.record(kept_course, kept[2], kept[1]), {"by": "allowed"})
+        self.assertIn(self.record(course, old_room, old_token), (None, {}))
+
+    def joined(self, room: str) -> List[str]:
+        """Who is in the room or invited to it, read from the database: its
+        student may have left it."""
+        conn = psycopg2.connect(self.database_url)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT user_id FROM local_current_membership WHERE room_id = %s"
+                    " AND membership IN ('join', 'invite') ORDER BY user_id",
+                    (room,),
+                )
+                return sorted(user for (user,) in cur.fetchall())
+        finally:
+            conn.close()
