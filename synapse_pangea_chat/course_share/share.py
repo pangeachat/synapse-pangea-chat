@@ -10,6 +10,10 @@ student shares, ``{}`` once that ended:
 * ``allowed``: they tapped Allow. ``also`` then names whoever it let in who is
   below admin.
 
+``{"asked": [...]}`` names the admins who asked for this course and have no
+answer yet (#491). It lets nobody in, and counts while the student is in the
+course and one of them is still its admin. A share or a Deny takes it away.
+
 It counts only when the room's creator, the student, sent it. The module sends
 it as them, and nobody else can: ``check_event_allowed`` refuses one a client
 sends, a teacher's or the student's own.
@@ -89,12 +93,20 @@ ALLOWED = "allowed"
 #: themselves outlives being managed.
 _STRENGTH = {JOINED: 1, MANAGED: 2, ALLOWED: 3}
 
+#: What an admin who asks is told (``CourseShare.ask``).
+REQUESTED = "requested"
+SHARED = "shared"
+NOT_A_STUDENT = "not_a_student"
+NO_ROOM = "no_room"
+
 #: On the invite an Allow sent before the record existed.
 ALLOWED_BY_STUDENT = "org.pangea.analytics_allowed"
 
 SPACE = "m.space"
 JOIN = "join"
 INVITE = "invite"
+KNOCK = "knock"
+LEAVE = "leave"
 _LOCK = "pangea_course_share"
 # How many profile changes back a member event is followed to its invite.
 _MAX_PRIOR = 20
@@ -104,29 +116,32 @@ _MAX_PRIOR = 20
 WasAdmin = Optional[Tuple[str, str]]
 
 
+def _names(value: Any) -> FrozenSet[str]:
+    names = value if isinstance(value, (list, tuple)) else ()
+    return frozenset(name for name in names if isinstance(name, str))
+
+
 @attr.s(auto_attribs=True, frozen=True)
 class Share:
-    """One record. ``by`` is None once it ended."""
+    """One record. ``by`` is None once it ended, or before it started:
+    ``asked`` may then name who is waiting for an answer."""
 
     by: Optional[str] = None
     also: FrozenSet[str] = frozenset()
+    asked: FrozenSet[str] = frozenset()
     written_ms: int = attr.ib(default=0, eq=False)
 
     @classmethod
     def read(cls, event: Any) -> "Share":
-        by, also = event.content.get("by"), event.content.get("also")
+        content, written_ms = event.content, event.origin_server_ts
+        by = content.get("by")
         if not isinstance(by, str) or by not in _STRENGTH:
-            return cls(written_ms=event.origin_server_ts)
-        names = also if isinstance(also, (list, tuple)) else ()
-        return cls(
-            by,
-            frozenset(n for n in names if isinstance(n, str)),
-            event.origin_server_ts,
-        )
+            return cls(asked=_names(content.get("asked")), written_ms=written_ms)
+        return cls(by, also=_names(content.get("also")), written_ms=written_ms)
 
     def content(self) -> Dict[str, Any]:
         if self.by is None:
-            return {}
+            return {"asked": sorted(self.asked)} if self.asked else {}
         return {"by": self.by, **({"also": sorted(self.also)} if self.also else {})}
 
     def plus(self, new: "Share") -> "Share":
@@ -193,7 +208,7 @@ class CourseShare:
     ) -> Tuple[bool, Optional[dict]]:
         return event.type != COURSE_SHARE or is_module_write(), None
 
-    # -- what starts and ends a share ----------------------------------------
+    # -- what starts a share -------------------------------------------------
 
     async def allowed(
         self, course: str, room_id: str, student: str, also: Iterable[str] = ()
@@ -248,6 +263,116 @@ class CourseShare:
                 since_ms=member.origin_server_ts,
             )
 
+    # -- requests ------------------------------------------------------------
+
+    async def ask(self, course: str, student: str, admin: str) -> str:
+        """The course's ``admin`` asks for the student's analytics:
+        ``REQUESTED``, or why there is nothing to wait for."""
+        if student in await self.admins(course) or (
+            await self._membership(course, student) != JOIN
+        ):
+            return NOT_A_STUDENT
+        room_id = await self._room_for(course, student)
+        if room_id is None:
+            return NO_ROOM
+
+        async def decide(current: Optional[Share]) -> Optional[Share]:
+            share = current or ENDED
+            if share.by is not None or await self._membership(course, student) != JOIN:
+                return current
+            return attr.evolve(share, asked=share.asked | {admin})
+
+        records = await self._update(room_id, student, course, decide)
+        share = records.get(course, ENDED)
+        if share.by is not None:
+            return SHARED
+        if admin not in share.asked:
+            # They left the course, or their own room, meanwhile.
+            return NOT_A_STUDENT
+        await self._knock(course, room_id, admin)
+        return REQUESTED
+
+    async def _knock(self, course: str, room_id: str, admin: str) -> None:
+        """The same request as an older app shows it, a knock naming the
+        course. There is one for each person, so only when they have none
+        waiting and are not in the room; a refused one changes nothing."""
+        if await self._membership(room_id, admin) not in (None, LEAVE):
+            return
+        with self._refusals(room_id, admin):
+            await set_membership(
+                self._api,
+                admin,
+                admin,
+                room_id,
+                KNOCK,
+                {"reason": course},
+                ratelimit=False,
+            )
+
+    async def has_asked(self, course: str, room_id: str, person: str) -> bool:
+        """Whether an Allow for the course may name them: on its record, or
+        knocking for it, which is all an older dashboard sends."""
+        state = await self._api.get_room_state(room_id, [(EventTypes.Member, person)])
+        if knocks_for(state.get((EventTypes.Member, person))) == course:
+            return True
+        room = await self._room(room_id)
+        return (
+            room is not None
+            and person in room.records.get(course, ENDED).asked
+            and await self.is_admin(course, person)
+        )
+
+    async def denied(self, course: str, room_id: str, student: str) -> bool:
+        """The student tapped Deny: every request for the course goes, and
+        nothing they share changes. False for a room that is not theirs."""
+        room = await self._room(room_id)
+        if room is None or room.student != student:
+            return False
+        await self._clear_asked(room, course)
+        state = await self._api.get_room_state(room_id, [(EventTypes.Member, None)])
+        for (_, person), member in sorted(state.items()):
+            if knocks_for(member) == course:
+                with module_write():
+                    await set_membership(
+                        self._api,
+                        student,
+                        person,
+                        room_id,
+                        LEAVE,
+                        ratelimit=False,
+                        by_server=True,
+                    )
+        return True
+
+    async def knock_denied(
+        self, course: str, room_id: str, student: str, denied_ms: int
+    ) -> None:
+        """An older app's Deny: the student removed a knock for the course."""
+        room = await self._room(room_id)
+        if room is not None and room.student == student:
+            with self._refusals(room_id, student):
+                await self._clear_asked(room, course, denied_ms)
+
+    async def _clear_asked(
+        self, room: StudentRoom, course: str, denied_ms: Optional[int] = None
+    ) -> None:
+        """``denied_ms`` is when they said no, if that is being caught up
+        with: a request written later is a new one."""
+
+        async def decide(current: Optional[Share]) -> Optional[Share]:
+            if current is None or (
+                denied_ms is not None and current.written_ms > denied_ms
+            ):
+                return current
+            return attr.evolve(current, asked=frozenset())
+
+        # With no request there is nothing to write, not even the records of a
+        # room from before there were any: a Deny must share nothing.
+        if room.records.get(course, ENDED).asked:
+            await self._update(room.room_id, room.student, course, decide)
+
+    # -- what ends a share ---------------------------------------------------
+
     async def member_left(self, course: str, student: str, left_ms: int) -> None:
         """The student left the course themselves: their share with it ends,
         unless they are back and have shared again since."""
@@ -269,7 +394,7 @@ class CourseShare:
             if await self._manages(course, student):
                 return current
             if current is not None and (
-                current.by == ALLOWED
+                current.by in (None, ALLOWED)
                 or (current.by == JOINED and current.written_ms > graduated_ms)
             ):
                 return current
@@ -307,10 +432,10 @@ class CourseShare:
     ) -> bool:
         """Whether the student now shares with the course. ``since_ms`` is when
         what starts it happened, if that is being caught up with: a record
-        written later already knows better."""
+        written later already knows better, unless it is only a request."""
 
         async def decide(current: Optional[Share]) -> Optional[Share]:
-            if current is not None and since_ms is not None:
+            if current is not None and since_ms is not None and not current.asked:
                 if current.written_ms > since_ms:
                     return current
             if share.by == MANAGED and not await self._manages(course, student):
@@ -411,7 +536,7 @@ class CourseShare:
                 "Course share of %s in %s: %s",
                 course,
                 room.room_id,
-                share.by or "ended",
+                share.by or ("asked" if share.asked else "ended"),
             )
 
     async def _unrecorded(
@@ -583,7 +708,7 @@ class CourseShare:
                 person,
                 person,
                 room_id,
-                "leave",
+                LEAVE,
                 ratelimit=False,
                 by_server=True,
             )
@@ -627,6 +752,9 @@ class CourseShare:
             and not is_probable_bot_user_id(person)
             and await self._membership(course, person) == JOIN
         )
+
+    async def is_analytics_room(self, room_id: str) -> bool:
+        return bool(await self._of_type([room_id], ANALYTICS_ROOM_TYPE))
 
     async def is_course(self, room_id: str) -> bool:
         # Its type is cached, so most rooms cost no state read.
@@ -735,6 +863,14 @@ async def _unchanged(current: Optional[Share]) -> Optional[Share]:
 
 async def _ended(current: Optional[Share]) -> Optional[Share]:
     return ENDED if current is not None else None
+
+
+def knocks_for(member: Any) -> Optional[str]:
+    """The course a member event asks for, if it is a knock that names one."""
+    if member is None or member.content.get("membership") != KNOCK:
+        return None
+    course = member.content.get("reason")
+    return course if isinstance(course, str) else None
 
 
 def _same_language(course: str, room: str) -> bool:

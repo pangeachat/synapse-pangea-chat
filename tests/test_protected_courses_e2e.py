@@ -1355,7 +1355,7 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             "POST",
             f"/_matrix/client/v3/knock/{quote(early_analytics)}",
             c_token,
-            body={},
+            body={"reason": course},
         )
         self.ok(
             "POST",

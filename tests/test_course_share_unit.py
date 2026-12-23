@@ -61,6 +61,16 @@ class TestShare(unittest.TestCase):
             Share(ALLOWED, frozenset({"@a:hs"})),
         )
 
+    def test_a_request_lasts_until_the_course_is_shared_with(self) -> None:
+        asked = Share.read(_event({"asked": ["@b:hs", "@a:hs", 7]}))
+        self.assertEqual(asked, Share(asked=frozenset({"@a:hs", "@b:hs"})))
+        self.assertEqual(asked.content(), {"asked": ["@a:hs", "@b:hs"]})
+        self.assertEqual(asked.plus(Share(JOINED)).content(), {"by": "joined"})
+        # One that shares has nothing left to ask.
+        self.assertEqual(
+            Share.read(_event({"by": "joined", "asked": ["@a:hs"]})), Share(JOINED)
+        )
+
 
 class TestStandingChanges(unittest.TestCase):
     def test_only_those_who_cross_admin(self) -> None:
@@ -111,6 +121,9 @@ class TestWritingARecord(unittest.IsolatedAsyncioTestCase):
 
         share._room, share._send = room, send
         share._membership, share._manages = membership, manages
+        share._room_for = mock.AsyncMock(return_value=ROOM)
+        share.admins = mock.AsyncMock(return_value=frozenset({ADMIN}))
+        share._knock = mock.AsyncMock()
         self.share: CourseShare = share
 
     async def test_an_allow_that_races_the_leave_shares_nothing(self) -> None:
@@ -133,10 +146,34 @@ class TestWritingARecord(unittest.IsolatedAsyncioTestCase):
         await self.share.member_left(COURSE, STUDENT, left_ms=10)
         self.assertEqual(self.records[COURSE], ENDED)
 
+    async def test_a_denial_caught_up_with_late_clears_no_newer_request(self) -> None:
+        again = Share(asked=frozenset({ADMIN}), written_ms=20)
+        self.records[COURSE] = again
+        await self.share.knock_denied(COURSE, ROOM, STUDENT, denied_ms=10)
+        self.assertEqual(self.records[COURSE], again)
+        await self.share.knock_denied(COURSE, ROOM, STUDENT, denied_ms=30)
+        self.assertEqual(self.records[COURSE], ENDED)
+        # An old request, from before the record: there is nothing to write.
+        self.records.clear()
+        await self.share.knock_denied(COURSE, ROOM, STUDENT, denied_ms=30)
+        self.assertEqual(self.records, {})
+
+    async def test_a_request_written_after_a_join_does_not_undo_it(self) -> None:
+        """The follower catches up with a join the course's setting makes a
+        share; an ended record since says otherwise, a request does not."""
+        for since, shares in ((Share(asked=frozenset({ADMIN})), True), (ENDED, False)):
+            self.records[COURSE] = Share(asked=since.asked, written_ms=20)
+            shared = await self.share._start(
+                COURSE, ROOM, STUDENT, Share(JOINED), since_ms=10
+            )
+            self.assertEqual(shared, shares)
+
     async def test_graduation_ends_only_what_being_managed_shared(self) -> None:
         for held, stays in (
             (Share(MANAGED, written_ms=5), False),
             (Share(JOINED, written_ms=5), False),
+            # Asked for since the graduation, on one run again.
+            (Share(asked=frozenset({ADMIN}), written_ms=5), True),
             # Shared by their app since, on a graduation run again.
             (Share(JOINED, written_ms=15), True),
             (Share(ALLOWED, written_ms=5), True),
@@ -248,6 +285,34 @@ class TestFollower(unittest.IsolatedAsyncioTestCase):
         waits = [call.args[0] for call in follower._api.sleep.await_args_list]
         self.assertEqual(waits[:2], [1.0, 2.0])
 
+    async def test_a_request_moves_nobody(self) -> None:
+        """Nor does its answer, unless that is a share."""
+        asked, shared = _event({"asked": [ADMIN]}), _event({"by": "allowed"})
+        for before, after, moves in (
+            (None, asked, False),
+            (asked, _event({}), False),
+            (asked, shared, True),
+            (shared, _event({}), True),
+            # Ended with none before: whoever is there leaves.
+            (None, _event({}), True),
+        ):
+            with self.subTest(before=before, after=after):
+                follower, _, settled = self.follower([])
+                events = {"$before": before, "$after": after}
+                follower._main.get_event = mock.AsyncMock(
+                    side_effect=lambda event_id, **_: events[event_id]
+                )
+                await follower._handle(
+                    SimpleNamespace(
+                        room_id=ROOM,
+                        event_type="pangea.course_share",
+                        state_key=COURSE,
+                        event_id="$after",
+                        prev_event_id="$before",
+                    )
+                )
+                self.assertEqual(settled, [ADMIN] if moves else [])
+
     async def test_it_wakes_when_the_stream_moves(self) -> None:
         """Not on the event itself: one saved while an earlier one is still
         being saved is not readable yet, and nothing would wake it again."""
@@ -275,6 +340,7 @@ class TestFollower(unittest.IsolatedAsyncioTestCase):
                 share, main = follower._share, follower._main
                 share.course_deleted = mock.AsyncMock()
                 share.is_course = mock.AsyncMock(return_value=False)
+                share.is_analytics_room = mock.AsyncMock(return_value=False)
                 follower._api.is_mine = lambda user: user.endswith(":hs")
                 events = {"$m.room.create": create, "$pangea.course_plan": plan_event}
                 main.get_event = mock.AsyncMock(

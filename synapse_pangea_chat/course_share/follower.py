@@ -13,15 +13,18 @@ from __future__ import annotations
 
 import logging
 from itertools import groupby
-from typing import Any, Dict, Optional, Sequence, Set
+from typing import Any, Dict, Optional, Sequence
 
 from synapse_pangea_chat.analytics_forward.consent import COURSE_PLAN_TYPE
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
 from synapse_pangea_chat.course_share.share import (
+    ENDED,
     JOIN,
+    LEAVE,
     CourseShare,
     Share,
     counts_as_course,
+    knocks_for,
 )
 from synapse_pangea_chat.course_share.store import COURSE_SHARE
 from synapse_pangea_chat.delete_user.only_teacher import sole_teacher
@@ -183,13 +186,24 @@ class CourseShareFollower:
         if delta.event_type not in FOLLOWED:
             return False
         if delta.event_type == COURSE_SHARE:
-            names: Set[str] = set()
-            for event_id in (delta.prev_event_id, delta.event_id):
-                event = await self._event(event_id)
-                if event is not None:
-                    names.update(Share.read(event).also)
-            await self._share.record_changed(delta.state_key, delta.room_id, names)
+            was, now = [
+                Share.read(event) if event is not None else ENDED
+                for event in (
+                    await self._event(delta.prev_event_id),
+                    await self._event(delta.event_id),
+                )
+            ]
+            if was.by is None and now.by is None and was.asked != now.asked:
+                # A request, or its denial, moves nobody.
+                return True
+            await self._share.record_changed(
+                delta.state_key, delta.room_id, was.also | now.also
+            )
             return True
+        if delta.event_type == MEMBER and (
+            await self._share.is_analytics_room(delta.room_id)
+        ):
+            return await self._knock_removed(delta)
         if not await self._share.is_course(delta.room_id):
             return False
         before = await self._event(delta.prev_event_id)
@@ -203,6 +217,24 @@ class CourseShareFollower:
             )
             for person, was_admin in sorted(changed.items()):
                 await self._share.standing_changed(delta.room_id, person, was_admin)
+        return True
+
+    async def _knock_removed(self, delta: Any) -> bool:
+        """Whether the change was somebody's knock on the analytics room for a
+        course being removed by another: the student, whose older app denies a
+        request that way."""
+        course = knocks_for(await self._event(delta.prev_event_id))
+        after = await self._event(delta.event_id)
+        if (
+            course is None
+            or after is None
+            or after.content.get("membership") != LEAVE
+            or after.sender == delta.state_key
+        ):
+            return False
+        await self._share.knock_denied(
+            course, delta.room_id, after.sender, after.origin_server_ts
+        )
         return True
 
     async def _member_changed(self, delta: Any, before: Any, after: Any) -> None:

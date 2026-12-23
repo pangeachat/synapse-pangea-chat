@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 from urllib.parse import quote
 
 import psycopg2
@@ -18,6 +18,21 @@ from tests.test_protected_courses_e2e import LIMITS, P, ProtectedE2E
 SHARE = "pangea.course_share"
 STUDENTS = 120
 CLASS = 12
+
+
+class _TwoCourses(NamedTuple):
+    """Two courses with their owners, someone who runs both, and a student of
+    both with their analytics room."""
+
+    x: str
+    x_owner: str
+    y: str
+    y_owner: str
+    both: str
+    b_token: str
+    student: str
+    s_token: str
+    room: str
 
 
 class _CourseShare(ProtectedE2E):
@@ -99,18 +114,40 @@ class _CourseShare(ProtectedE2E):
     def allow(self, course: str, room: str, token: str, *asker: str) -> None:
         """The student taps Allow on ``asker``'s (user, token) request."""
         user, a_token = asker
-        self.ok("POST", f"/_matrix/client/v3/knock/{quote(room)}", a_token, body={})
-        answer = self.ok(
-            "POST",
-            P + "grant_instructor_analytics_access",
-            token,
-            body={
-                "mx_course_id": course,
-                "mx_analytics_room_id": room,
-                "mx_instructor_id": user,
-            },
+        path = f"/_matrix/client/v3/knock/{quote(room)}"
+        self.ok("POST", path, a_token, body={"reason": course})
+        self.answer_yes(course, room, token, user)
+
+    def grant(
+        self, course: str, room: str, token: str, asker: str
+    ) -> requests.Response:
+        body = {
+            "mx_course_id": course,
+            "mx_analytics_room_id": room,
+            "mx_instructor_id": asker,
+        }
+        return self.call(
+            "POST", P + "grant_instructor_analytics_access", token, body=body
         )
-        self.assertEqual(answer["errors"], [])
+
+    def answer_yes(self, course: str, room: str, token: str, asker: str) -> None:
+        got = self.grant(course, room, token, asker)
+        self.assertEqual(got.status_code, 200, got.text)
+        self.assertEqual(got.json()["errors"], [])
+
+    def answer_no(self, course: str, room: str, token: str) -> None:
+        body = {"mx_course_id": course, "mx_analytics_room_id": room}
+        self.ok("POST", P + "deny_analytics_access", token, body=body)
+
+    def ask(self, course: str, token: str, student: str) -> requests.Response:
+        """An admin asks for the student's analytics, for this course."""
+        body = {"mx_course_id": course, "mx_student_id": student}
+        return self.call("POST", P + "request_analytics_access", token, body=body)
+
+    def asked(self, course: str, token: str, student: str) -> str:
+        got = self.ask(course, token, student)
+        self.assertEqual(got.status_code, 200, got.text)
+        return got.json()["status"]
 
     def old_share(self, room: str, token: str, teacher: Tuple[str, str]) -> None:
         """A teacher let in before the record existed: the student's invite,
@@ -294,6 +331,99 @@ class TestCourseShareE2E(_CourseShare):
         # Coming back shares nothing by itself.
         self.enter(x, s_token)
         self.stays(room, x_owner, s_token, "leave")
+
+    async def two_courses(self) -> _TwoCourses:
+        await self.start()
+        x_owner, x_token = await self.new_user("xowner")
+        y_owner, y_token = await self.new_user("yowner")
+        x = self.owned_course(x_owner, x_token)
+        y = self.owned_course(y_owner, y_token)
+        both, b_token = await self.admin("both", (x, x_token), (y, y_token))
+        student, s_token, room = await self.student("student", x, y)
+        return _TwoCourses(
+            x, x_owner, y, y_owner, both, b_token, student, s_token, room
+        )
+
+    async def test_a_request_is_for_one_course(self) -> None:
+        """#491: someone who sees the student through X asks for Y, and what
+        the student answers is about Y alone."""
+        t = await self.two_courses()
+        self.allow(t.x, t.room, t.s_token, t.both, t.b_token)
+        self.all_become(t.room, t.s_token, [t.both, t.x_owner], "join")
+
+        self.assertEqual(self.asked(t.x, t.b_token, t.student), "shared")
+        for _ in range(2):
+            self.assertEqual(self.asked(t.y, t.b_token, t.student), "requested")
+        self.assertEqual(self.record(t.y, t.room, t.s_token), {"asked": [t.both]})
+        self.answer_no(t.y, t.room, t.s_token)
+        self.assertEqual(self.record(t.y, t.room, t.s_token), {})
+        self.stays(t.room, t.both, t.s_token, "join")
+        self.assertEqual(self.record(t.x, t.room, t.s_token), {"by": "allowed"})
+        self.never_in(t.room, t.y_owner, t.s_token)
+
+        self.assertEqual(self.asked(t.y, t.b_token, t.student), "requested")
+        self.answer_yes(t.y, t.room, t.s_token, t.both)
+        self.membership_becomes(t.room, t.y_owner, t.s_token, "join")
+        # Denying what is shared changes nothing.
+        self.answer_no(t.y, t.room, t.s_token)
+        self.assertEqual(self.record(t.y, t.room, t.s_token), {"by": "allowed"})
+
+    async def test_an_older_app_answers_a_request(self) -> None:
+        """It shows only knocks, one for each person, and its Deny removes
+        the knock."""
+        t = await self.two_courses()
+        for course in (t.x, t.y):
+            self.assertEqual(self.asked(course, t.b_token, t.student), "requested")
+        knock = self.ok("GET", self.state(t.room, "m.room.member", t.both), t.s_token)
+        self.assertEqual((knock["membership"], knock["reason"]), ("knock", t.x))
+        self.remove(t.room, t.s_token, t.both)
+        for _ in range(100):
+            if self.record(t.x, t.room, t.s_token) == {}:
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual(self.record(t.x, t.room, t.s_token), {})
+        self.assertEqual(self.record(t.y, t.room, t.s_token), {"asked": [t.both]})
+
+        # Asked again, there is a knock again for the older app to allow.
+        self.assertEqual(self.asked(t.x, t.b_token, t.student), "requested")
+        self.membership_becomes(t.room, t.both, t.s_token, "knock")
+        self.answer_yes(t.x, t.room, t.s_token, t.both)
+        self.all_become(t.room, t.s_token, [t.both, t.x_owner], "join")
+        self.never_in(t.room, t.y_owner, t.s_token)
+
+    async def test_who_may_ask_and_who_may_deny(self) -> None:
+        t = await self.two_courses()
+        outsider, o_token = await self.new_user("outsider")
+        for token in (t.s_token, o_token):
+            got = self.ask(t.x, token, t.student)
+            self.assertEqual(got.status_code, 403, got.text)
+        no_room, n_token = await self.new_user("noroom")
+        self.enter(t.x, n_token)
+        for person, errcode in (
+            (t.x_owner, "ORG.PANGEA.NOT_A_STUDENT"),
+            (outsider, "ORG.PANGEA.NOT_A_STUDENT"),
+            (no_room, "ORG.PANGEA.NO_ANALYTICS_ROOM"),
+        ):
+            got = self.ask(t.x, t.b_token, person)
+            self.assertEqual((got.status_code, got.json()["errcode"]), (404, errcode))
+        # A knock an older dashboard sent, naming Y, with no record.
+        self.ok(
+            "POST",
+            f"/_matrix/client/v3/knock/{quote(t.room)}",
+            t.b_token,
+            body={"reason": t.y},
+        )
+        body = {"mx_course_id": t.y, "mx_analytics_room_id": t.room}
+        for token in (t.b_token, o_token):
+            got = self.call("POST", P + "deny_analytics_access", token, body=body)
+            self.assertEqual(got.status_code, 404, got.text)
+        # It is no request for X, to allow or to deny.
+        got = self.grant(t.x, t.room, t.s_token, t.both)
+        self.assertEqual(got.status_code, 403, got.text)
+        self.answer_no(t.x, t.room, t.s_token)
+        self.stays(t.room, t.both, t.s_token, "knock")
+        self.answer_no(t.y, t.room, t.s_token)
+        self.membership_becomes(t.room, t.both, t.s_token, "leave")
 
     async def test_a_course_with_its_plan_emptied(self) -> None:
         """Its students share with it still, so its people are followed as in

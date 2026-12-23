@@ -30,7 +30,6 @@ logger = logging.getLogger(
 )
 
 MEMBERSHIP_JOIN = "join"
-MEMBERSHIP_KNOCK = "knock"
 
 COURSE_SETTINGS_STATE_EVENT_TYPE = "pangea.course_settings"
 REQUIRE_ANALYTICS_ACCESS_KEY = "require_analytics_access"
@@ -153,10 +152,11 @@ class GrantInstructorAnalyticsAccess(Resource):
 
             if mx_instructor_id is not None:
                 # Consent gate: the student is answering an instructor's standing
-                # request, and that request IS a knock on this analytics room, so
-                # the knock is the consent record the grant rides on. The
-                # course-level toggle is beside the point here.
-                if not await self._has_knocked(mx_analytics_room_id, mx_instructor_id):
+                # request for this course. The course-level toggle is beside the
+                # point here.
+                if not await self._course_share.has_asked(
+                    mx_course_id, mx_analytics_room_id, mx_instructor_id
+                ):
                     respond_with_json(
                         request,
                         403,
@@ -293,12 +293,3 @@ class GrantInstructorAnalyticsAccess(Resource):
         except Exception:
             return False
         return True
-
-    async def _has_knocked(self, room_id: str, user_id: str) -> bool:
-        member_event = await self._storage_controllers.state.get_current_state_event(
-            room_id, EventTypes.Member, user_id
-        )
-        return (
-            member_event is not None
-            and member_event.content.get("membership") == MEMBERSHIP_KNOCK
-        )
