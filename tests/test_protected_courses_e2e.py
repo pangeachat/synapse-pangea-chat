@@ -931,6 +931,78 @@ class TestProtectedCoursesE2E(ProtectedE2E):
                 self.assertEqual(got.get("membership"), "join", (room, got))
             time.sleep(0.5)
 
+    async def test_an_unanswered_request_ends_with_their_place(self) -> None:
+        """A course's request to manage an account stands only while the
+        student is in the course: not once they left, were removed, or the
+        course was deleted. Deleting it releases those it manages."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        _, t_token = await self.teacher()
+        course = self.course(t_token)
+        people = {
+            name: await self.new_user(name)
+            for name in ("left", "removed", "waiting", "managed")
+        }
+        for _, token in people.values():
+            self.ok("POST", f"/_matrix/client/v3/join/{quote(course)}", token, body={})
+        asked = self.ok(
+            "POST",
+            P + "course_management/set",
+            t_token,
+            body={"room_id": course, "protected": True},
+        )["asked"]
+        self.assertCountEqual(asked, [user for user, _ in people.values()])
+
+        def accept(name: str) -> int:
+            return self.call(
+                "POST",
+                P + "course_management/answer",
+                people[name][1],
+                body={"room_id": course, "accept": True},
+            ).status_code
+
+        def mine(name: str) -> Tuple[List[str], List[str]]:
+            """The courses asking them, and those managing them."""
+            got = self.ok("GET", P + "course_management/mine", people[name][1])
+            return (
+                [c["room_id"] for c in got["asked"]],
+                [c["room_id"] for c in got["courses"]],
+            )
+
+        self.assertEqual(accept("managed"), 200)
+        path = f"/_matrix/client/v3/rooms/{quote(course)}"
+        self.ok("POST", f"{path}/leave", people["left"][1], body={})
+        self.ok("POST", f"{path}/kick", t_token, body={"user_id": people["removed"][0]})
+        for name in ("left", "removed"):
+            self.assertEqual((mine(name), accept(name)), (([], []), 404), name)
+        self.assertEqual(mine("waiting"), ([course], []))
+        self.assertEqual(mine("managed"), ([], [course]))
+
+        self.pangea_delete_room(course, t_token)
+        self.assertEqual((mine("waiting"), accept("waiting")), (([], []), 404))
+        self.assertEqual(mine("managed"), ([], []))
+        self.becomes(
+            lambda: self.stored(course),
+            [(people["managed"][0], "managed")],
+            "the records of the deleted course",
+        )
+
+    def stored(self, course: str) -> List[Tuple[str, str]]:
+        """The course's records as the database has them: a deleted course has
+        no admin to read them."""
+        conn = psycopg2.connect(self.database_url)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT user_id, status FROM pangea_managed_account"
+                    " WHERE course_room_id = %s ORDER BY user_id",
+                    (course,),
+                )
+                return list(cur.fetchall())
+        finally:
+            conn.close()
+
     async def test_a_student_managed_by_two_courses_stays_in_both(self) -> None:
         """A course that manages or is asking the student is never another
         course to its sibling: accepting one never takes them out of the

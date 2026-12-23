@@ -298,6 +298,8 @@ class ProtectedCourseHandlers:
         if room_id is None or not isinstance(body.get("accept"), bool):
             return _bad("'room_id' and 'accept' are required")
         accept = body["accept"]
+        if accept and not await self._in_course(caller, room_id):
+            return 404, NOT_FOUND
         # A decline may be repeated, so one whose removal failed finishes it.
         status = await self._store.answer(
             room_id,
@@ -326,6 +328,11 @@ class ProtectedCourseHandlers:
             )
         return 200, {"status": status}
 
+    async def _in_course(self, user_id: str, room_id: str) -> bool:
+        """A course's question stands only while the student is in it. One who
+        left, was removed, or whose course was deleted has nothing to accept."""
+        return await self._accounts.membership(room_id, user_id) == "join"
+
     async def _remove_declined(self, user_id: str, room_id: str) -> None:
         """Take a declined member out of the course, then record it. Never
         raises: a failure is reported, and declining again finishes it
@@ -348,7 +355,9 @@ class ProtectedCourseHandlers:
         status["graduations"] = await self._store.unseen_graduations(caller)
         # The courses waiting on the caller's answer, so the app can ask.
         status["asked"] = [
-            {"room_id": room_id} for room_id in await self._store.asked_courses(caller)
+            {"room_id": room_id}
+            for room_id in await self._store.asked_courses(caller)
+            if await self._in_course(caller, room_id)
         ]
         if self._suspensions is not None:
             _, status["suspension"] = await self._suspensions.mine(caller)
