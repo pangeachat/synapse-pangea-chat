@@ -53,7 +53,7 @@ class TestEffectivePowerLevels(unittest.TestCase):
 
 
 class TestVisibleMemberIds(unittest.TestCase):
-    def test_excludes_caller_bots_admins_and_remote_users(self):
+    def test_lists_admins_with_the_students_but_no_bots_or_remote_users(self):
         joined = [
             "@teacher:home",
             "@coteacher:home",
@@ -65,29 +65,20 @@ class TestVisibleMemberIds(unittest.TestCase):
             "@alice:home",
             "@mod:home",
         ]
-        levels = {
-            "@teacher:home": 100,
-            "@coteacher:home": 150,
-            "@mod:home": 50,
-        }
         self.assertEqual(
-            visible_member_ids(
-                joined_member_ids=joined,
-                power_levels=levels,
-                caller_id="@teacher:home",
-                is_mine=_is_mine,
-            ),
-            ["@alice:home", "@bob:home", "@mod:home"],
+            visible_member_ids(joined_member_ids=joined, is_mine=_is_mine),
+            [
+                "@alice:home",
+                "@bob:home",
+                "@coteacher:home",
+                "@mod:home",
+                "@teacher:home",
+            ],
         )
 
     def test_a_human_whose_name_starts_with_bot_is_not_a_bot(self):
         self.assertEqual(
-            visible_member_ids(
-                joined_member_ids=["@bottomley:home"],
-                power_levels={},
-                caller_id="@teacher:home",
-                is_mine=_is_mine,
-            ),
+            visible_member_ids(joined_member_ids=["@bottomley:home"], is_mine=_is_mine),
             ["@bottomley:home"],
         )
 

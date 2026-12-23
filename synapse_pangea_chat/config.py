@@ -161,7 +161,7 @@ class PangeaChatConfig:
     remove_email_pusher_burst_duration_seconds: int = 60
 
     # --- course_member_emails config ---
-    # A course admin reads the sign-in email of each student in the course.
+    # A course admin reads the sign-in email of each member of the course.
     # Off by default: turning it on is an owner decision (privacy).
     course_member_emails_enabled: bool = False
     course_member_emails_requests_per_burst: int = 20

@@ -62,20 +62,15 @@ def effective_power_levels(
 def visible_member_ids(
     *,
     joined_member_ids: Iterable[str],
-    power_levels: Mapping[str, int],
-    caller_id: str,
     is_mine: Callable[[str], bool],
 ) -> List[str]:
-    """Members whose email a course admin may see: joined, local, not the
-    caller, not a bot, and not another course admin. Sorted for a stable
-    response."""
+    """Members whose email a course admin may see: joined, local and not a bot.
+    Course admins, the caller included, are listed like students. Sorted for a
+    stable response."""
     return sorted(
         user_id
         for user_id in set(joined_member_ids)
-        if user_id != caller_id
-        and is_mine(user_id)
-        and not is_probable_bot_user_id(user_id)
-        and power_levels.get(user_id, 0) < COURSE_ADMIN_POWER_LEVEL
+        if is_mine(user_id) and not is_probable_bot_user_id(user_id)
     )
 
 

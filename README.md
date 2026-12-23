@@ -15,7 +15,7 @@ Unified [Synapse](https://github.com/element-hq/synapse) module that bundles all
 | [Delete User](#delete-user)                   | `synapse_pangea_chat/delete_user/`          | `POST /_synapse/client/pangea/v1/delete_user`             | Delete user associations then deactivate account   |
 | [Find User By Email](#find-user-by-email)     | `synapse_pangea_chat/find_user_by_email/`   | `POST /_synapse/client/pangea/v1/find_user_by_email`      | Server-admin lookup of the account holding an email |
 | [Remove Email Pusher](#remove-email-pusher)   | `synapse_pangea_chat/remove_email_pusher/`  | `POST /_synapse/client/pangea/v1/remove_email_pusher`     | Server-admin removal of an account's missed-message email to one address |
-| [Course Member Emails](#course-member-emails) | `synapse_pangea_chat/course_member_emails/` | `POST /_synapse/client/pangea/v1/course_member_emails`    | A course admin reads their joined students' sign-in emails (off by default) |
+| [Course Member Emails](#course-member-emails) | `synapse_pangea_chat/course_member_emails/` | `POST /_synapse/client/pangea/v1/course_member_emails`    | A course admin reads their joined members' sign-in emails (off by default)  |
 | [Direct Message](#direct-message)             | `synapse_pangea_chat/direct_message/`       | `POST /_synapse/client/pangea/v1/ensure_direct_message`   | Create or repair a 1:1 DM for two local users     |
 | [Analytics Forward](#analytics-forward)       | `synapse_pangea_chat/analytics_forward/`    | `GET /_synapse/client/pangea/v1/analytics_forward/head`, `POST /_synapse/client/pangea/v1/analytics_state` | Pushes the dashboard's Matrix inputs from course and analytics rooms to admin-dash-api (runs when configured) |
 | [Unread Counts](#unread-counts)               | `synapse_pangea_chat/unread_counts/`        | `POST /_synapse/client/pangea/v1/unread_counts`           | The caller's own unread count for each room they ask about |
@@ -481,7 +481,7 @@ The app adds the pusher back when the person next signs in, unless they have ref
 
 ## Course Member Emails
 
-A course admin reads the sign-in email of each student currently in their course, for the teacher dashboard's Students page. Off by default (`course_member_emails_enabled`); when off, the route does not exist. Design: [course-member-emails.instructions.md](.github/instructions/course-member-emails.instructions.md).
+A course admin reads the sign-in email of each member currently in their course, students and other admins alike, for the teacher dashboard. Off by default (`course_member_emails_enabled`); when off, the route does not exist. Design: [course-member-emails.instructions.md](.github/instructions/course-member-emails.instructions.md).
 
 **Route:** `POST /_synapse/client/pangea/v1/course_member_emails`
 
@@ -499,7 +499,7 @@ A course admin reads the sign-in email of each student currently in their course
 { "members": [{ "user_id": "@student:example.com", "email": "student@school.edu" }] }
 ```
 
-Lists members whose current membership is `join`, excluding the caller, bots, and other course admins. A member with no bound email is omitted. Addresses are never logged.
+Lists members whose current membership is `join`, the caller and other course admins included, bots excluded. A member with no bound email is omitted. Addresses are never logged.
 
 ---
 
