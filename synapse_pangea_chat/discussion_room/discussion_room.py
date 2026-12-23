@@ -1217,11 +1217,10 @@ class DiscussionRoom(Resource):
                 course_id,
             )
             return None
-        lo_ids = activity_lo_ids(doc)
-        can_do_id = await self._course_can_do(course_id, activity_id, lo_ids)
-        if copy_of:
-            return _Discussion(plan, can_do_id or next(iter(lo_ids), None))
-        if can_do_id is None:
+        can_do_id = await self._course_can_do(
+            course_id, activity_id, activity_lo_ids(doc), own_copy=bool(copy_of)
+        )
+        if can_do_id is None and not copy_of:
             logger.info(
                 "discussion_room: %s is not in a Mission of %s",
                 activity_id,
@@ -1231,14 +1230,16 @@ class DiscussionRoom(Resource):
         return _Discussion(plan, can_do_id)
 
     async def _course_can_do(
-        self, course_id: str, activity_id: str, lo_ids: List[str]
+        self, course_id: str, activity_id: str, lo_ids: List[str], own_copy: bool
     ) -> Optional[str]:
         """Which of these Missions, the activity's, is one of the course's:
         the first in the course's own Can-Do list (``pangea.course_missions``,
         read as the client reads it, so only a course admin's list counts), or
         in the quest the course follows (``pangea.course_plan``). The list can
         add Can-Dos the quest does not carry, and the client lists their
-        activities. None for a course with neither.
+        activities. None for a course with neither. The course's own copy is
+        its own whatever its quest says, so the quest is not read for one: out
+        of the list, it counts toward its own first.
 
         The order is the client's for a session opened from no Can-Do
         (``ActivityCourseResolver.sessionCanDo``), so in the list one that
@@ -1264,6 +1265,8 @@ class DiscussionRoom(Resource):
                 if activity_id in mission["activity_ids"]
             }
             return next((lo_id for lo_id in listed if lo_id in showing), listed[0])
+        if own_copy:
+            return lo_ids[0]
         course_plan = state.get((COURSE_PLAN_EVENT, ""))
         # The quest id under either key the course plan has carried, by the
         # catalog's own rule, as the client reads it.

@@ -727,11 +727,14 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
         tied = ["lo-3", "lo-2", "lo-1"]
         shown_under_3 = _can_do_list_content("lo-1", "lo-3")
         shown_under_3["missions"][1]["activity_ids"] = [ACTIVITY]
+        shown_under_1 = _can_do_list_content("lo-1", "lo-3")
+        shown_under_1["missions"][0]["activity_ids"] = [ACTIVITY]
         for case, state, row, can_do in (
             ("the list shows it", shown_under_3, {}, "lo-3"),
             ("the list has two", _can_do_list_content("lo-1", "lo-2"), {}, "lo-1"),
             ("the quest's order", None, {}, "lo-1"),
-            ("a copy, by the course", None, {"course_room_id": COURSE}, "lo-1"),
+            ("a copy in the list", shown_under_1, {"course_room_id": COURSE}, "lo-1"),
+            ("a copy out of it", None, {"course_room_id": COURSE}, "lo-3"),
         ):
             with self.subTest(case):
                 self.api.get_room_state.return_value = _course_state(
@@ -742,15 +745,8 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
                     await self.resource._fetch_discussion(COURSE, ACTIVITY),
                     _Discussion(plan, can_do),
                 )
-        # A copy the course files elsewhere counts toward its own first.
-        self._cms(
-            200,
-            [_row(plan, learningObjectiveRefs=["lo-9"], course_room_id=COURSE)],
-        )
-        self.assertEqual(
-            await self.resource._fetch_discussion(COURSE, ACTIVITY),
-            _Discussion(plan, "lo-9"),
-        )
+        # Only the catalog's own needed the quest: a copy opens without it.
+        self.quest_lo_ids.assert_awaited_once_with("quest-1")
 
     async def test_an_activity_not_shaped_as_a_discussion_is_not_found(self):
         roleplay = _discussion_plan(mode="Roleplay")
