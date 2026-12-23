@@ -54,6 +54,9 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     # A suspended student's messages to a course admin or support; Synapse's
     # own message limit applies too.
     "course_management_suspended_message": (10, 60),
+    # The dashboard asks once per student, for a whole class at a time.
+    "request_analytics_access": (600, 60),
+    "deny_analytics_access": (60, 60),
     # A course admin's teacher invitations (email_invite.teacher_invitations),
     # per caller: invite, list and withdraw share it.
     "course_teacher_invitations": (30, 60),

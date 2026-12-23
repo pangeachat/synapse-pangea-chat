@@ -13,6 +13,7 @@ from twisted.web.resource import Resource
 
 from synapse_pangea_chat.assign_room_membership import AssignRoomMembership
 from synapse_pangea_chat.course_share import CourseShare, CourseShareFollower
+from synapse_pangea_chat.course_share.requests import AnalyticsRequests
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.student_invitations.accounts import Accounts
 from synapse_pangea_chat.student_invitations.api import (
@@ -129,6 +130,7 @@ def register_student_invitations(
         share=share.managed_later,
         suspensions=suspensions,
     )
+    requests = AnalyticsRequests(admins, share)
     routes: Dict[str, Tuple[str, str, str, Callable[..., Any]]] = {
         # route name: (path, method, kind, handler)
         "student_invitations_add": (
@@ -283,6 +285,19 @@ def register_student_invitations(
             "GET",
             "student",
             suspensions.mine,
+        ),
+        # Asking for a student's analytics, per course (#491, course_share).
+        "request_analytics_access": (
+            "request_analytics_access",
+            "POST",
+            "teacher",
+            requests.ask,
+        ),
+        "deny_analytics_access": (
+            "deny_analytics_access",
+            "POST",
+            "student",
+            requests.deny,
         ),
     }
     for name, (path, method, kind, handler) in routes.items():
