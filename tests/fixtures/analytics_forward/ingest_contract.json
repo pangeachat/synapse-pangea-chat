@@ -451,6 +451,7 @@
         "pangea.course_plan",
         "pangea.course_progress",
         "pangea.course_settings",
+        "pangea.course_share",
         "pangea.orchestrator_awarded_goals",
         "pangea.teacher_mode"
       ],
@@ -513,6 +514,7 @@
       "pangea.course_plan",
       "pangea.course_progress",
       "pangea.course_settings",
+      "pangea.course_share",
       "pangea.orchestrator_awarded_goals",
       "pangea.teacher_mode"
     ]

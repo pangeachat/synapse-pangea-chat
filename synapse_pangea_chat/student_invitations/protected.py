@@ -250,30 +250,19 @@ class ManagedMembership:
         unmanaged: Any,
         regained: Callable[[str, str], None],
         share: Callable[[str, str], None] = lambda _room, _user: None,
-        levels_changed: Callable[[Any], None] = lambda _event: None,
-        member_joined: Callable[[str, str], None] = lambda _room, _user: None,
     ) -> None:
         self._main = api._hs.get_datastores().main
         self._store = store
         # (room_id, user_id) -> whether this member is never managed here.
         self._unmanaged = unmanaged
         self._regained = regained
-        # Shares a managed student's analytics with the course's admins
-        # (``managed_analytics.py``); a rejoin shares again, as access may
-        # have been taken back while they were away.
+        # Records that a managed student shares with the course
+        # (``CourseShare.managed_later``); a rejoin shares again, as leaving
+        # may have ended it.
         self._share = share
-        # Shares the managed students' analytics with an admin added later
-        # (``ManagedAnalyticsShare.levels_changed``).
-        self._levels_changed = levels_changed
-        # Shares them with an admin raised while only invited, who is a
-        # course admin only once joined (``ManagedAnalyticsShare.member_joined``).
-        self._member_joined = member_joined
 
     async def on_new_event(self, event: Any, state: StateMap) -> None:
         if not is_protected(state):
-            return
-        if event.type == "m.room.power_levels" and event.get_state_key() == "":
-            self._levels_changed(event)
             return
         if event.type != "m.room.member" or not isinstance(event.state_key, str):
             return
@@ -295,7 +284,6 @@ class ManagedMembership:
         prior = await prior_member(self._main, event)
         before = prior.content.get("membership") if prior is not None else None
         if membership == "join" and before != "join":
-            self._member_joined(room_id, user_id)
             record = await self._store.managed_record(user_id, room_id)
             # Managed before this join: a rejoin, however they came back. A
             # claim's own record is written after its join.

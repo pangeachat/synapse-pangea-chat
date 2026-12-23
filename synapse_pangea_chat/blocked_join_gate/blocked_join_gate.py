@@ -63,13 +63,15 @@ async def set_membership(
     content: Optional[dict] = None,
     *,
     ratelimit: bool = True,
+    by_server: bool = False,
 ) -> None:
     """``ModuleApi.update_room_membership``, which rate limits joins and
     invites against ``sender``'s budget. With ``ratelimit`` False, the same
     change through Synapse's room member handler without the rate limit, for
     a membership the module restores on its own (internal API: re-check on
     every Synapse upgrade). The handler adds the profile to a join or invite
-    itself."""
+    itself. ``by_server`` with it names the server as the one asking, so a
+    suspended account, which may not invite or join, does not stop it."""
     if ratelimit:
         await api.update_room_membership(
             sender=sender,
@@ -80,7 +82,9 @@ async def set_membership(
         )
         return
     await api._hs.get_room_member_handler().update_membership(
-        requester=create_requester(sender),
+        requester=create_requester(
+            sender, authenticated_entity=api.server_name if by_server else None
+        ),
         target=UserID.from_string(target),
         room_id=room_id,
         action=membership,
@@ -95,6 +99,7 @@ async def server_initiated_join(
     user_id: str,
     via: Optional[str] = None,
     ratelimit: bool = True,
+    by_server: bool = False,
 ) -> None:
     """Join ``user_id`` to ``room_id`` as themselves, on the server's behalf.
 
@@ -103,7 +108,7 @@ async def server_initiated_join(
     admits the user through its allow list, an invited user through the
     invite). Shared by every flow that joins a user without their client.
     ``via`` names the module path in the join event (``joined_via``);
-    ``ratelimit`` as ``set_membership``.
+    ``ratelimit`` and ``by_server`` as ``set_membership``.
     """
     with server_initiated_entry(), module_write():
         await set_membership(
@@ -114,6 +119,7 @@ async def server_initiated_join(
             MEMBERSHIP_JOIN,
             named(via) if via is not None else None,
             ratelimit=ratelimit,
+            by_server=by_server,
         )
 
 

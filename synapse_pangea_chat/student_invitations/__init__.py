@@ -12,6 +12,7 @@ from synapse.module_api import ModuleApi
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.assign_room_membership import AssignRoomMembership
+from synapse_pangea_chat.course_share import CourseShare, CourseShareFollower
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.student_invitations.accounts import Accounts
 from synapse_pangea_chat.student_invitations.api import (
@@ -26,9 +27,6 @@ from synapse_pangea_chat.student_invitations.claim import StudentClaims
 from synapse_pangea_chat.student_invitations.controls import Controls
 from synapse_pangea_chat.student_invitations.graduation import Graduation
 from synapse_pangea_chat.student_invitations.invite_email import InviteMailer
-from synapse_pangea_chat.student_invitations.managed_analytics import (
-    ManagedAnalyticsShare,
-)
 from synapse_pangea_chat.student_invitations.membership_callback import (
     MembershipRelease,
 )
@@ -72,12 +70,15 @@ class StudentInvitations:
         mailer: InviteMailer,
         handlers: StudentInvitationHandlers,
         controls: Controls,
+        course_share: CourseShare,
     ) -> None:
         self.store = store
         self.claims = claims
         self.mailer = mailer
         self.handlers = handlers
         self.controls = controls
+        # What students share with their courses (``course_share``).
+        self.course_share = course_share
 
 
 def register_student_invitations(
@@ -106,14 +107,14 @@ def register_student_invitations(
     )
     h = handlers
     suspensions = Suspensions(api, store, admins, controls)
-    graduation = Graduation(api, admins, store, suspensions)
-    share = ManagedAnalyticsShare(api, store, admins, graduation.later)
+    share = CourseShare(api, store, admins)
+    graduation = Graduation(api, admins, store, suspensions, share)
 
     def started(room_id: str, user_id: str) -> None:
         # Management started by a join or a claim: a graduate gets back what
-        # graduation took, and the course's admins get the student's analytics.
+        # graduation took, and the student shares their analytics.
         graduation.regained(room_id, user_id)
-        share.later(room_id, user_id)
+        share.managed_later(room_id, user_id)
 
     claims.regained = started
     p = ProtectedCourseHandlers(
@@ -125,7 +126,7 @@ def register_student_invitations(
         VerifiedEducators(api, config).is_verified,
         controls,
         graduation,
-        share=share.later,
+        share=share.managed_later,
         suspensions=suspensions,
     )
     routes: Dict[str, Tuple[str, str, str, Callable[..., Any]]] = {
@@ -370,10 +371,10 @@ def register_student_invitations(
             store,
             claims.unmanaged,
             started,
-            share=share.later,
-            levels_changed=share.levels_changed,
-            member_joined=share.member_joined,
+            share=share.managed_later,
         )
         api.register_third_party_rules_callbacks(on_new_event=joins.on_new_event)
+        # One follower, for the whole server.
+        CourseShareFollower(api, share)
     ScheduledInvites(api, store, rooms, mailer).start()
-    return StudentInvitations(store, claims, mailer, handlers, controls)
+    return StudentInvitations(store, claims, mailer, handlers, controls, share)

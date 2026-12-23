@@ -123,7 +123,7 @@ class ProtectedCourseHandlers:
         self._controls = controls
         self._graduation = graduation
         # Shares a student's analytics with the course's admins once they are
-        # managed by an answer, the team, or a move (``managed_analytics.py``).
+        # managed by an answer, the team, or a move (``course_share``).
         self._share = share
         # Whether each account is suspended (``suspension.py``), for the
         # roster and the student's own read.

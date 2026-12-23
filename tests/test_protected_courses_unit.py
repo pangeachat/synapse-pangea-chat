@@ -372,23 +372,6 @@ class TestJoinRecords(_Base):
         # Starting management gives back anything graduation took.
         self.assertEqual(self.regained, [(ROOM, STUDENT)])
 
-    async def test_a_join_lets_a_late_admin_have_the_analytics(self):
-        """synapse#447: an admin raised while only invited is no course admin
-        at the power level change; their join is when the share reaches them."""
-        joined: List[Tuple[str, str]] = []
-        self.callback = ManagedMembership(
-            self.h.api,
-            self.store,
-            self.h.claims.unmanaged,
-            lambda room, user: None,
-            member_joined=lambda room, user: joined.append((room, user)),
-        )
-        self.events.add(member(TEACHER, "join", event_id="$tj", replaces="$code"))
-        await self.on(member(TEACHER, "join", replaces="$code"))
-        await self.on(member(TEACHER, "join", replaces="$tj"))  # a profile change
-        await self.on(member(STUDENT, "join", replaces="$code"), protected=False)
-        self.assertEqual(joined, [(ROOM, TEACHER)])
-
     async def test_a_failed_record_is_retried_once_then_reported(self):
         real, calls = self.store.start_managed, []
 

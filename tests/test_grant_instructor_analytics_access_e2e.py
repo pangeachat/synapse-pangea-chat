@@ -1,3 +1,4 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
@@ -155,6 +156,15 @@ class GrantInstructorAnalyticsAccessMixin:
             return None
         return response.json().get("membership")
 
+    async def _joins(self, room_id: str, user_id: str, access_token: str) -> None:
+        """The endpoint answers once the share is recorded; the joins follow
+        (course_share)."""
+        for _ in range(100):
+            if await self._membership(room_id, user_id, access_token) == "join":
+                return
+            await asyncio.sleep(0.1)
+        self.fail(f"{user_id} never joined {room_id}")
+
     async def _join_room(self, room_id: str, access_token: str) -> None:
         response = requests.post(
             self._join_url(room_id), headers=self._headers(access_token)
@@ -215,12 +225,7 @@ class TestGrantInstructorAnalyticsAccessE2E(
         )
         self.assertEqual(data["errors"], [])
 
-        membership = requests.get(
-            self._member_state_url(analytics_room_id, teacher_user_id),
-            headers=self._headers(student_token),
-        )
-        self.assertEqual(membership.status_code, 200, membership.text)
-        self.assertEqual(membership.json()["membership"], "join")
+        await self._joins(analytics_room_id, teacher_user_id, student_token)
 
     async def test_grant_silences_the_invite_it_generates(self):
         """The invite that precedes the force-join must not notify the instructor.
@@ -254,6 +259,7 @@ class TestGrantInstructorAnalyticsAccessE2E(
         )
         self.assertEqual(response.status_code, 200, response.text)
 
+        await self._joins(analytics_room_id, teacher_user_id, student_token)
         after = requests.get(
             self._push_rule_url(), headers=self._headers(teacher_token)
         )
@@ -301,6 +307,7 @@ class TestGrantInstructorAnalyticsAccessE2E(
             [{"user_id": teacher_user_id, "action": "joined"}],
         )
 
+        await self._joins(analytics_room_id, teacher_user_id, student_token)
         second = requests.post(
             self._endpoint(),
             headers=self._headers(student_token),
@@ -355,16 +362,10 @@ class TestGrantInstructorAnalyticsAccessE2E(
         )
 
         # The one who asked gets in even though the cohort excludes them.
-        self.assertEqual(
-            await self._membership(analytics_room_id, ta_user_id, student_token),
-            "join",
-        )
+        await self._joins(analytics_room_id, ta_user_id, student_token)
         # The rest of the teaching staff comes with them: only one teacher
         # has to ask, or the co-teachers stay stuck pending on the dashboard.
-        self.assertEqual(
-            await self._membership(analytics_room_id, teacher_user_id, student_token),
-            "join",
-        )
+        await self._joins(analytics_room_id, teacher_user_id, student_token)
         # A fellow learner is not staff and is never swept in.
         self.assertIsNone(
             await self._membership(analytics_room_id, classmate_user_id, student_token),
@@ -537,6 +538,7 @@ class TestGrantInstructorAnalyticsAccessE2E(
         self.assertEqual(response.status_code, 200, response.text)
         joined = response.json()["instructors_joined"]
         self.assertEqual(joined, [{"user_id": teacher_user_id, "action": "joined"}])
+        await self._joins(analytics_room_id, teacher_user_id, student_token)
 
         ta_membership = requests.get(
             self._member_state_url(analytics_room_id, ta_user_id),
@@ -583,10 +585,7 @@ class TestGrantInstructorAnalyticsAccessE2E(
             sorted([owner_user_id, coteacher_user_id]),
         )
         for user_id in (owner_user_id, coteacher_user_id):
-            self.assertEqual(
-                await self._membership(analytics_room_id, user_id, student_token),
-                "join",
-            )
+            await self._joins(analytics_room_id, user_id, student_token)
         self.assertIsNone(
             await self._membership(analytics_room_id, ta_user_id, student_token)
         )
@@ -696,11 +695,7 @@ class TestConcurrentGrantInstructorAnalyticsAccessE2E(
             self.assertEqual(response.json()["errors"], [], response.text)
 
         for token, analytics_room_id in students:
-            self.assertEqual(
-                await self._membership(analytics_room_id, teacher_user_id, token),
-                "join",
-                f"instructor missing from {analytics_room_id}",
-            )
+            await self._joins(analytics_room_id, teacher_user_id, token)
 
         rule = requests.get(self._push_rule_url(), headers=self._headers(teacher_token))
         self.assertEqual(rule.status_code, 200, rule.text)

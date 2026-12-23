@@ -3,7 +3,7 @@ class code."""
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional, Set
+from typing import AbstractSet, Any, Mapping, Optional, Set, Tuple
 
 from synapse.api.constants import EventTypes
 
@@ -21,6 +21,18 @@ SPACE_ROOM_TYPE = "m.space"
 MEMBERSHIP_JOIN = "join"
 
 
+def named_admins(content: Any, creators: AbstractSet[str] = frozenset()) -> Set[str]:
+    """Whom a course's power levels name at admin, and its creators. A default
+    level of admin names nobody: it is every student's too."""
+    users = content.get("users") if content is not None else None
+    if not isinstance(users, Mapping):
+        users = {}
+    levels = effective_power_levels(
+        {*users, *creators}, {"users": users}, set(creators)
+    )
+    return {user for user, level in levels.items() if level >= COURSE_ADMIN_POWER_LEVEL}
+
+
 class ModuleCourseAdmins:
     """Course admin = joined, in a space, at power level 100 as the room
     enforces it (room-version creators count), as ``course_member_emails``
@@ -36,13 +48,28 @@ class ModuleCourseAdmins:
         )
         if membership != MEMBERSHIP_JOIN:
             return False
+        power = await self._power(room_id)
+        if power is None:
+            return False
+        levels = effective_power_levels([user_id], *power)
+        return levels[user_id] >= COURSE_ADMIN_POWER_LEVEL
+
+    async def named(self, room_id: str) -> Set[str]:
+        """The course's ``named_admins``, joined or not: the power levels keep
+        a member's entry after they leave."""
+        power = await self._power(room_id)
+        return named_admins(*power) if power is not None else set()
+
+    async def _power(self, room_id: str) -> Optional[Tuple[Any, Set[str]]]:
+        """The course's power levels, and the creators its room version puts
+        above them; None for a room that is no course."""
         state = await self._api.get_room_state(
             room_id=room_id,
             event_filter=[(EventTypes.Create, ""), (EventTypes.PowerLevels, "")],
         )
         create = state.get((EventTypes.Create, ""))
         if create is None or create.content.get("type") != SPACE_ROOM_TYPE:
-            return False
+            return None
         creators: Set[str] = set()
         if getattr(create.room_version, "msc4289_creator_power_enabled", False):
             additional = create.content.get("additional_creators", [])
@@ -50,10 +77,7 @@ class ModuleCourseAdmins:
                 creators.update(c for c in additional if isinstance(c, str))
             creators.add(create.sender)
         power = state.get((EventTypes.PowerLevels, ""))
-        levels = effective_power_levels(
-            [user_id], power.content if power is not None else None, creators
-        )
-        return levels[user_id] >= COURSE_ADMIN_POWER_LEVEL
+        return power.content if power is not None else None, creators
 
     async def is_protected(self, room_id: str) -> bool:
         """Whether the course is Protected (``protected.py``)."""

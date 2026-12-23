@@ -52,6 +52,9 @@ MEASURED_SECONDS = {
     "tests.test_claimed_course_space_e2e.TestClaimedCourseSpaceE2E": 8,
     "tests.test_logcontext_e2e.TestModerationLogcontext": 6,
     "tests.test_analytics_forward_e2e.TestSafetyPushE2E": 20,
+    # Measured locally (71 s and 43 s); refresh from CI.
+    "tests.test_course_share_e2e.TestCourseShareScaleE2E": 75,
+    "tests.test_course_share_e2e.TestCourseShareE2E": 45,
 }
 
 

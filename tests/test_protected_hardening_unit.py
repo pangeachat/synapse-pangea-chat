@@ -527,42 +527,6 @@ class TestGraduationRetryRepairs(_Base):
         self.assertEqual(levels["users"][STUDENT], -1)
 
 
-class TestUnshareKeepsALaterShare(_Base):
-    """The course's admins leave a graduate's analytics room only if they
-    were in it before the graduation; one the student invited again since
-    stays, however often the graduation is repaired."""
-
-    async def test_only_admins_from_before_the_graduation_leave(self) -> None:
-        old_admin, new_admin = TEACHER, "@coteacher:x"
-        self.h.admins.admins.add((ROOM, new_admin))
-        left: List[str] = []
-
-        async def room_state(room_id: str, event_filter: Any) -> Dict:
-            if {t for t, _ in event_filter} == {"m.room.create"}:
-                create = SimpleNamespace(
-                    sender=STUDENT, content={"type": "p.analytics"}
-                )
-                return {("m.room.create", ""): create}
-            return {
-                ("m.room.member", old_admin): member(old_admin, "join", ts=50),
-                ("m.room.member", new_admin): member(new_admin, "invite", ts=150),
-                ("m.room.member", STUDENT): member(STUDENT, "join", ts=10),
-            }
-
-        async def leave(sender: str, target: str, room_id: str, m: str) -> None:
-            left.append(target)
-
-        self.h.main.get_room_max_stream_ordering = lambda: 0
-        api = SimpleNamespace(
-            _hs=self.h.api._hs,
-            get_room_state=room_state,
-            update_room_membership=leave,
-        )
-        graduation = Graduation(api, self.h.admins, self.store)
-        await graduation._unshare(CHAT, STUDENT, ROOM, 100)
-        self.assertEqual(left, [old_admin])
-
-
 # --- 7. two graduations in one room keep both power levels ---
 
 

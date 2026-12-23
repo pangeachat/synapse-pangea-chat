@@ -227,6 +227,7 @@ class TestAcceptorJoinsOnlyTheProvenInvite(unittest.IsolatedAsyncioTestCase):
     def _acceptor(self, facts_seq: List[InviteFacts]) -> Any:
         acceptor = ConsentAcceptor.__new__(ConsentAcceptor)
         acceptor._api = object()
+        acceptor._course_share = mock.Mock(allowed=mock.AsyncMock(return_value=True))
         reads = list(facts_seq)
 
         async def invite_facts(room_id: str, invitee: str) -> InviteFacts:
@@ -249,6 +250,37 @@ class TestAcceptorJoinsOnlyTheProvenInvite(unittest.IsolatedAsyncioTestCase):
         verdict = await acceptor.accept_if_consented(ROOM, TEACHER)
         self.assertEqual(verdict, (ACCEPT, 9))
         acceptor._join.assert_awaited_once()
+
+    async def test_the_student_shares_with_the_course_that_proves_it(self) -> None:
+        """An older app's Allow names no course (synapse#482)."""
+        acceptor = self._acceptor([_invite()])
+        acceptor._join = mock.AsyncMock(return_value=9)
+        allowed = acceptor._course_share.allowed
+        await acceptor.accept_if_consented(ROOM, TEACHER)
+        allowed.assert_awaited_once_with("!course:hs", ROOM, STUDENT)
+
+        # Two prove it: which one the student meant is not known.
+        acceptor.course_facts = mock.AsyncMock(
+            return_value=[_course(), _course(course_id="!two:hs")]
+        )
+        verdict = await acceptor.accept_if_consented(ROOM, TEACHER)
+        self.assertEqual(verdict, (ACCEPT, 9))
+        allowed.assert_awaited_once()
+
+        # The student left the course since the proof.
+        acceptor.course_facts = mock.AsyncMock(return_value=[_course()])
+        allowed.return_value = False
+        acceptor._join.reset_mock()
+        verdict = await acceptor.accept_if_consented(ROOM, TEACHER)
+        self.assertEqual(verdict, (REFUSED_NO_CLAIM, 0))
+        acceptor._join.assert_not_awaited()
+
+    async def test_the_modules_own_invite_is_no_consent(self) -> None:
+        acceptor = self._acceptor([_invite(by_module=True)])
+        acceptor._join = mock.AsyncMock(return_value=9)
+        verdict = await acceptor.accept_if_consented(ROOM, TEACHER)
+        self.assertEqual(verdict, (REFUSED_NOT_INVITED, 0))
+        acceptor._join.assert_not_awaited()
 
     async def test_fence_is_the_join_just_made(self) -> None:
         """The join's own position, even if the teacher has left again by the
@@ -350,6 +382,7 @@ class TestCourseLanguageThroughTheFactReads(unittest.IsolatedAsyncioTestCase):
 
         acceptor = ConsentAcceptor.__new__(ConsentAcceptor)
         acceptor._api = object()
+        acceptor._course_share = mock.Mock(allowed=mock.AsyncMock(return_value=True))
         acceptor._store = Store()
         acceptor._state = State()
         acceptor._course_filter = mock.sentinel.state_filter

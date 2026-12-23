@@ -739,7 +739,11 @@ class PangeaChat:
         # runs only on the background-tasks instance, never in the send path.
         self.analytics_forward: Optional[AnalyticsForward] = None
         if config.analytics_forward is not None:
-            self.analytics_forward = AnalyticsForward(api, config.analytics_forward)
+            self.analytics_forward = AnalyticsForward(
+                api,
+                config.analytics_forward,
+                self.student_invitations.course_share,
+            )
         else:
             logger.info(
                 "analytics_forward is not configured; the dashboard's Matrix "
@@ -855,7 +859,9 @@ class PangeaChat:
 
         # --- Grant Instructor Analytics Access ---
         self.grant_instructor_analytics_access_resource = (
-            GrantInstructorAnalyticsAccess(api, config)
+            GrantInstructorAnalyticsAccess(
+                api, config, self.student_invitations.course_share
+            )
         )
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/grant_instructor_analytics_access",

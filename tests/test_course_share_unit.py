@@ -1,0 +1,282 @@
+"""The parts of a course share (#482) a real homeserver does not reach on
+demand: what outranks what, races with the student leaving, and a follower
+that keeps its place. The feature itself is in ``test_course_share_e2e.py``."""
+
+from __future__ import annotations
+
+import unittest
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
+from unittest import mock
+
+from synapse.api.errors import Codes, SynapseError
+
+from synapse_pangea_chat.course_share.follower import (
+    CourseShareFollower,
+    standing_changes,
+)
+from synapse_pangea_chat.course_share.share import (
+    ALLOWED,
+    ENDED,
+    JOINED,
+    MANAGED,
+    CourseShare,
+    Share,
+    StudentRoom,
+)
+from synapse_pangea_chat.joined_via import JOINED_VIA, VIA_INSTRUCTOR
+from synapse_pangea_chat.student_invitations import report
+from synapse_pangea_chat.student_invitations.rooms import named_admins
+
+COURSE = "!course:hs"
+OTHER_COURSE = "!other:hs"
+ROOM = "!analytics:hs"
+STUDENT = "@student:hs"
+ADMIN = "@admin:hs"
+
+
+def _event(content: Any, ts: int = 1) -> Any:
+    return SimpleNamespace(content=content, origin_server_ts=ts)
+
+
+class TestShare(unittest.TestCase):
+    def test_a_stronger_share_is_never_replaced(self) -> None:
+        allowed = Share(ALLOWED, frozenset({"@a:hs"}))
+        for weaker in (Share(JOINED), Share(MANAGED)):
+            self.assertEqual(allowed.plus(weaker), allowed)
+        self.assertEqual(Share(JOINED).plus(Share(MANAGED)), Share(MANAGED))
+        self.assertEqual(
+            allowed.plus(Share(ALLOWED, frozenset({"@b:hs"}))).content(),
+            {"by": "allowed", "also": ["@a:hs", "@b:hs"]},
+        )
+        # An ended one starts afresh: whoever was let in by name asks again.
+        self.assertEqual(ENDED.plus(Share(JOINED)), Share(JOINED))
+
+    def test_what_is_not_a_share_reads_as_ended(self) -> None:
+        for content in ({}, {"by": "teacher"}, {"by": None}, {"by": ["allowed"]}):
+            self.assertEqual(Share.read(_event(content)), ENDED, content)
+        self.assertEqual(
+            Share.read(_event({"by": "allowed", "also": ("@a:hs", 7)})),
+            Share(ALLOWED, frozenset({"@a:hs"})),
+        )
+
+
+class TestStandingChanges(unittest.TestCase):
+    def test_only_those_who_cross_admin(self) -> None:
+        before = {"users": {"@out:hs": 100, "@same:hs": 100, "@up:hs": 0}}
+        after = {"users": {"@same:hs": 150, "@up:hs": 100, "@mod:hs": 50}}
+        self.assertEqual(
+            standing_changes(before, after), {"@out:hs": True, "@up:hs": False}
+        )
+        self.assertEqual(
+            standing_changes({}, after), {"@same:hs": False, "@up:hs": False}
+        )
+        # A default level of admin is every student's too, and names nobody.
+        everyone = {"users": {"@odd:hs": "x", "@low:hs": 0}, "users_default": 100}
+        self.assertEqual(standing_changes({}, everyone), {})
+        self.assertEqual(named_admins(everyone, {"@creator:hs"}), {"@creator:hs"})
+
+
+class _Locks:
+    @asynccontextmanager
+    async def _held(self) -> AsyncIterator[None]:
+        yield
+
+    def acquire_lock(self, _name: str, _key: str) -> Any:
+        return self._held()
+
+
+class TestWritingARecord(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.records: Dict[str, Share] = {OTHER_COURSE: ENDED}
+        self.in_course = True
+        self.managing: Set[str] = set()
+        share: Any = CourseShare.__new__(CourseShare)
+        share._locks = _Locks()
+        share.store = SimpleNamespace(rooms=mock.AsyncMock(return_value=[ROOM]))
+        share._language = mock.AsyncMock(return_value=None)
+
+        async def room(_room_id: str) -> StudentRoom:
+            return StudentRoom(ROOM, STUDENT, True, "es", dict(self.records))
+
+        async def send(_room: StudentRoom, changes: Dict[str, Share]) -> None:
+            self.records.update(changes)
+
+        async def membership(_room_id: str, _person: str) -> Optional[str]:
+            return "join" if self.in_course else "leave"
+
+        async def manages(course: str, _student: str) -> bool:
+            return course in self.managing
+
+        share._room, share._send = room, send
+        share._membership, share._manages = membership, manages
+        self.share: CourseShare = share
+
+    async def test_an_allow_that_races_the_leave_shares_nothing(self) -> None:
+        self.in_course = False
+        for ended in ({}, {COURSE: ENDED}):
+            self.records = {OTHER_COURSE: ENDED, **ended}
+            self.assertFalse(await self.share.allowed(COURSE, ROOM, STUDENT))
+            self.assertEqual(self.records, {OTHER_COURSE: ENDED, **ended})
+
+    async def test_a_leave_caught_up_with_late_ends_no_newer_share(self) -> None:
+        self.records[COURSE] = Share(ALLOWED, written_ms=20)
+        # They came back, and shared again.
+        await self.share.member_left(COURSE, STUDENT, left_ms=10)
+        self.assertEqual(self.records[COURSE].by, ALLOWED)
+        await self.share.member_left(COURSE, STUDENT, left_ms=30)
+        self.assertEqual(self.records[COURSE], ENDED)
+        # An Allow written just as they left: they are not in the course.
+        self.records[COURSE] = Share(ALLOWED, written_ms=20)
+        self.in_course = False
+        await self.share.member_left(COURSE, STUDENT, left_ms=10)
+        self.assertEqual(self.records[COURSE], ENDED)
+
+    async def test_graduation_ends_only_what_being_managed_shared(self) -> None:
+        for held, stays in (
+            (Share(MANAGED, written_ms=5), False),
+            (Share(JOINED, written_ms=5), False),
+            # Shared by their app since, on a graduation run again.
+            (Share(JOINED, written_ms=15), True),
+            (Share(ALLOWED, written_ms=5), True),
+        ):
+            self.records[COURSE] = held
+            await self.share.graduated(COURSE, STUDENT, 10)
+            self.assertEqual(self.records[COURSE], held if stays else ENDED, held)
+        # Managed again before the graduation was done.
+        self.records[COURSE] = Share(MANAGED)
+        self.managing = {COURSE}
+        await self.share.graduated(COURSE, STUDENT, 10)
+        self.assertEqual(self.records[COURSE], Share(MANAGED))
+
+
+class TestAReturningAdmin(unittest.IsolatedAsyncioTestCase):
+    """Whoever comes back is a Member, though their old level is live until
+    rejoin_as_member lowers it: it opens no student's room meanwhile."""
+
+    async def standing(
+        self, *, before: str = "leave", via: str = "", sole: bool = False
+    ) -> bool:
+        """Whether the join is followed as an admin's, not a Member's."""
+        prior = SimpleNamespace(content={"membership": before}, unsigned={})
+        join = SimpleNamespace(
+            content={"membership": "join", **({JOINED_VIA: via} if via else {})},
+            unsigned={"replaces_state": "$prior"},
+        )
+        share: Any = mock.MagicMock(
+            is_admin=mock.AsyncMock(return_value=True),
+            standing_changed=mock.AsyncMock(),
+            member_joined=mock.AsyncMock(),
+        )
+        api = mock.MagicMock()
+        api._hs.get_datastores.return_value.main.get_event = mock.AsyncMock(
+            return_value=prior
+        )
+        follower = CourseShareFollower(api, share)
+        delta = SimpleNamespace(room_id=COURSE, state_key=ADMIN)
+        with mock.patch(
+            "synapse_pangea_chat.course_share.follower.sole_teacher",
+            mock.AsyncMock(return_value=sole),
+        ):
+            await follower._member_changed(delta, prior, join)
+        self.assertNotEqual(
+            share.standing_changed.await_count, share.member_joined.await_count
+        )
+        return bool(share.standing_changed.await_count)
+
+    async def test_their_old_level_lets_them_in_nowhere(self) -> None:
+        self.assertFalse(await self.standing())
+        self.assertFalse(await self.standing(before="ban"))
+
+    async def test_a_role_the_join_keeps_does(self) -> None:
+        # A first join by invitation, an admin code, the course's only teacher.
+        self.assertTrue(await self.standing(before="invite"))
+        self.assertTrue(await self.standing(via=VIA_INSTRUCTOR))
+        self.assertTrue(await self.standing(sole=True))
+
+
+class TestFollower(unittest.IsolatedAsyncioTestCase):
+    """What Synapse is briefly unable to do is tried again from the same
+    place; what it refuses for good is reported and passed over."""
+
+    def follower(self, failures: List[Exception]) -> Tuple[Any, List[int], List[str]]:
+        saved: List[int] = []
+        settled: List[str] = []
+        share: Any = CourseShare.__new__(CourseShare)
+
+        async def settle(room_id: str, person: str, _was: Any = None) -> None:
+            if failures:
+                raise failures.pop(0)
+            settled.append(person)
+
+        async def save(position: int) -> None:
+            saved.append(position)
+
+        share.settle = settle
+        share.admins = mock.AsyncMock(return_value=frozenset({ADMIN}))
+        share.store = SimpleNamespace(start=mock.AsyncMock(return_value=4), save=save)
+        delta = SimpleNamespace(
+            stream_id=5,
+            room_id=ROOM,
+            event_type="pangea.course_share",
+            state_key=COURSE,
+            event_id=None,
+            prev_event_id=None,
+        )
+        main = SimpleNamespace(
+            get_room_max_stream_ordering=lambda: 5,
+            get_partial_current_state_deltas=mock.AsyncMock(return_value=(5, [delta])),
+        )
+        api = mock.MagicMock(sleep=mock.AsyncMock())
+        api._hs.get_datastores.return_value.main = main
+        return CourseShareFollower(api, share), saved, settled
+
+    async def test_it_keeps_its_place_until_the_change_is_done(self) -> None:
+        busy = SynapseError(429, "slow down", Codes.LIMIT_EXCEEDED)
+        follower, saved, settled = self.follower([ConnectionError(), busy])
+        follower._woken = True
+        with (
+            mock.patch(
+                "synapse_pangea_chat.course_share.follower.report_failure"
+            ) as reported,
+            self.assertLogs("synapse.module.synapse_pangea_chat.course_share"),
+        ):
+            await follower._drain()
+        self.assertEqual((saved, settled), ([5], [ADMIN]))
+        self.assertEqual(reported.call_count, 2)
+        waits = [call.args[0] for call in follower._api.sleep.await_args_list]
+        self.assertEqual(waits[:2], [1.0, 2.0])
+
+    async def test_it_wakes_when_the_stream_moves(self) -> None:
+        """Not on the event itself: one saved while an earlier one is still
+        being saved is not readable yet, and nothing would wake it again."""
+        follower, saved, _ = self.follower([])
+        notifier = follower._api._hs.get_notifier.return_value
+        (moved,) = notifier.add_replication_callback.call_args.args
+        moved()
+        drain = follower._api.run_as_background_process.call_args.args[1]
+        await drain()
+        self.assertEqual(saved, [5])
+
+    async def test_a_refusal_for_good_is_reported_and_passed_over(self) -> None:
+        """SYNAPSE-F3: the report keeps the error's type, status and errcode,
+        with no ids in its title."""
+        refused = SynapseError(403, f"refused {ADMIN}", Codes.FORBIDDEN)
+        follower, saved, settled = self.follower([refused])
+        with (
+            mock.patch.object(report, "sentry_sdk") as sentry,
+            self.assertLogs(report.logger, "WARNING"),
+        ):
+            await follower._step()
+        self.assertEqual((saved, settled), ([5], []))
+        sentry.capture_message.assert_called_once()
+        call = sentry.capture_message.call_args
+        self.assertEqual(call.args, ("course share failed (SynapseError)",))
+        self.assertEqual(
+            call.kwargs["tags"], {"http_status": "403", "errcode": "M_FORBIDDEN"}
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
