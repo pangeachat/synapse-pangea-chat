@@ -552,7 +552,7 @@ class TestCourseShareScaleE2E(_CourseShare):
         took = time.monotonic() - started
         print(f"course share: a deleted course's admins were out after {took:.1f} s")
         for (_, token), room in zip(people, rooms):
-            self.becomes(lambda: self.record(course, room, token), {}, "an ended share")
+            self.assertEqual(self.record(course, room, token), {})
 
     async def test_a_deleted_course_shares_with_no_one(self) -> None:
         """However a course is deleted, and whoever is taken out of it first,
