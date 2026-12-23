@@ -13,10 +13,16 @@ from __future__ import annotations
 
 import logging
 from itertools import groupby
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional, Sequence, Set
 
+from synapse_pangea_chat.analytics_forward.consent import COURSE_PLAN_TYPE
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
-from synapse_pangea_chat.course_share.share import JOIN, CourseShare, Share
+from synapse_pangea_chat.course_share.share import (
+    JOIN,
+    CourseShare,
+    Share,
+    counts_as_course,
+)
 from synapse_pangea_chat.course_share.store import COURSE_SHARE
 from synapse_pangea_chat.delete_user.only_teacher import sole_teacher
 from synapse_pangea_chat.joined_via import HistoryUnreadable, rejoin_via
@@ -25,6 +31,7 @@ from synapse_pangea_chat.student_invitations.rooms import named_admins
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.course_share")
 
+CREATE = "m.room.create"
 MEMBER = "m.room.member"
 POWER_LEVELS = "m.room.power_levels"
 FOLLOWED = frozenset({MEMBER, POWER_LEVELS, COURSE_SHARE})
@@ -130,7 +137,11 @@ class CourseShareFollower:
             self._position, head, BATCH
         )
         for stream_id, group in groupby(deltas, key=lambda delta: delta.stream_id):
-            if any([await self._handle(delta) for delta in group]):
+            changes = list(group)
+            if await self._was_course(changes):
+                await self._course_deleted(changes[0].room_id, changes)
+                await self._move(stream_id)
+            elif any([await self._handle(delta) for delta in changes]):
                 await self._move(stream_id)
         await self._move(reached)
         return reached < head
@@ -139,6 +150,33 @@ class CourseShareFollower:
         if position != self._position:
             await self._store.save(position)
             self._position = position
+
+    async def _was_course(self, changes: Sequence[Any]) -> bool:
+        """Whether these changes, which came together, are a course going. When
+        a room's last member leaves, however it was deleted, Synapse drops its
+        whole state at once, its creation too, naming everyone it ever had as a
+        member. A purge deletes the events but not these changes."""
+        return counts_as_course(
+            {
+                (change.event_type, change.state_key): await self._event(
+                    change.prev_event_id
+                )
+                for change in changes
+                if change.event_id is None
+                and change.event_type in (CREATE, COURSE_PLAN_TYPE)
+            }
+        )
+
+    async def _course_deleted(self, course: str, changes: Sequence[Any]) -> None:
+        people = {change.state_key for change in changes if change.event_type == MEMBER}
+        await self._share.course_deleted(
+            course,
+            frozenset(
+                person
+                for person in people
+                if self._api.is_mine(person) and not is_probable_bot_user_id(person)
+            ),
+        )
 
     async def _handle(self, delta: Any) -> bool:
         """Whether the change was one to follow."""

@@ -157,6 +157,18 @@ class StudentRoom:
     records: Mapping[str, Share]
 
 
+def counts_as_course(state: Mapping[Tuple[str, str], Any]) -> bool:
+    """What a course is for sharing, given a room's create and plan events: a
+    space with a plan event, emptied or not, as students share with it still.
+    (``moderation.courses.is_course`` asks for a plan that can be used.) With
+    its create event purged, None, a room counts too: it is gone, so nobody
+    runs it, and all that is left is to end what names it."""
+    if not {(EventTypes.Create, ""), (COURSE_PLAN_TYPE, "")} <= state.keys():
+        return False
+    create = state[EventTypes.Create, ""]
+    return create is None or create.content.get("type") == SPACE
+
+
 #: The record a change leaves, given the one there is; None for no record.
 Decide = Callable[[Optional[Share]], Awaitable[Optional[Share]]]
 
@@ -264,6 +276,26 @@ class CourseShare:
             return ENDED
 
         await self._end(course, student, decide, managed_until_now=course)
+
+    async def course_deleted(self, course: str, people: FrozenSet[str]) -> None:
+        """The course is gone, and with it who ran it: ``people`` were ever in
+        it. Every student's share with it ends, and in a student's room each
+        of the others is judged by what the student still shares, so nobody
+        keeps a place because of this course. Its unanswered requests to
+        manage an account go too."""
+        await self._managed.withdraw_asks(course)
+        here: Dict[str, List[str]] = {}
+        for person in sorted(people):
+            for room_id in await self._analytics_rooms(person):
+                here.setdefault(room_id, []).append(person)
+        for room_id, present in sorted(here.items()):
+            room = await self._room(room_id)
+            if room is None or room.student not in people:
+                continue
+            with self._refusals(room_id, room.student):
+                await self._update(room_id, room.student, course, _ended)
+            for person in present:
+                await self._settle(room_id, person)
 
     async def _start(
         self,
@@ -457,12 +489,7 @@ class CourseShare:
             for room_id in await self._course_rooms(course):
                 await self._settle(room_id, person, (course, person))
             return
-        memberships = await self._main.get_rooms_for_local_user_where_membership_is(
-            person, (JOIN, INVITE)
-        )
-        for room_id in await self._of_type(
-            (m.room_id for m in memberships), ANALYTICS_ROOM_TYPE
-        ):
+        for room_id in await self._analytics_rooms(person):
             room = await self._room(room_id)
             if room is None or room.student == person:
                 continue
@@ -602,8 +629,11 @@ class CourseShare:
         )
 
     async def is_course(self, room_id: str) -> bool:
-        return bool(await self._of_type([room_id], SPACE)) and (
-            await self._language(room_id) is not None
+        # Its type is cached, so most rooms cost no state read.
+        return bool(await self._of_type([room_id], SPACE)) and counts_as_course(
+            await self._api.get_room_state(
+                room_id, [(EventTypes.Create, ""), (COURSE_PLAN_TYPE, "")]
+            )
         )
 
     async def _room(self, room_id: str) -> Optional[StudentRoom]:
@@ -634,13 +664,22 @@ class CourseShare:
         )
         return membership
 
+    async def _analytics_rooms(self, person: str) -> List[str]:
+        """Those they are in or invited to, their own included."""
+        memberships = await self._main.get_rooms_for_local_user_where_membership_is(
+            person, (JOIN, INVITE)
+        )
+        return await self._of_type(
+            (m.room_id for m in memberships), ANALYTICS_ROOM_TYPE
+        )
+
     async def _of_type(self, room_ids: Iterable[str], kind: str) -> List[str]:
         types = await self._main.bulk_get_room_type(set(room_ids))
         return sorted(room_id for room_id, found in types.items() if found == kind)
 
     async def _language(self, course: str) -> Optional[str]:
         """The language the course teaches, "" when its plan does not say, or
-        None for a space with no plan, which is no course."""
+        None for a space with no plan or an emptied one."""
         state = await self._api.get_room_state(course, [(COURSE_PLAN_TYPE, "")])
         if not is_course(state):
             return None
@@ -692,6 +731,10 @@ class CourseShare:
 
 async def _unchanged(current: Optional[Share]) -> Optional[Share]:
     return current
+
+
+async def _ended(current: Optional[Share]) -> Optional[Share]:
+    return ENDED if current is not None else None
 
 
 def _same_language(course: str, room: str) -> bool:

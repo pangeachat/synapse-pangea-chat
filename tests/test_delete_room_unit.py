@@ -9,6 +9,7 @@ from synapse_pangea_chat.delete_room import is_rate_limited as rate_limit_module
 from synapse_pangea_chat.delete_room.cleanup_space_relationships import (
     cleanup_space_relationships,
 )
+from synapse_pangea_chat.delete_room.delete_room import DeleteRoom
 from synapse_pangea_chat.delete_room.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.delete_room.user_has_highest_power_level import (
     user_has_highest_power_level,
@@ -19,6 +20,7 @@ OTHER = "@student:my.domain.name"
 BOT = "@bot:my.domain.name"
 ROOM = "!room:my.domain.name"
 SPACE = "!space:my.domain.name"
+LOGGER = "synapse.module.synapse_pangea_chat.delete_room"
 
 
 def _api_with_power_levels(content: dict | None) -> MagicMock:
@@ -167,6 +169,78 @@ class TestCleanupSpaceRelationships(unittest.IsolatedAsyncioTestCase):
             await cleanup_space_relationships(api, ROOM, BOT)
         api.create_and_send_event_into_room.assert_not_awaited()
         self.assertEqual([r.levelname for r in logs.records], ["WARNING"])
+
+
+class TestLeavesThatFail(unittest.IsolatedAsyncioTestCase):
+    """The bot, whose name sorts between the others', deletes a room."""
+
+    ANNA = "@anna:my.domain.name"
+    FAR = "@far:other.server"
+
+    async def delete(self, failures: dict[str, int]) -> list[str]:
+        """Delete the room, with each of ``failures`` failing to leave that
+        many times. Everyone who left, in order."""
+        rate_limit_module.request_log.clear()
+        self.tries: list[str] = []
+        left: list[str] = []
+
+        async def leave(sender, target, room_id, membership, content):
+            self.assertEqual((sender, room_id, membership), (target, ROOM, "leave"))
+            self.tries.append(target)
+            if self.tries.count(target) <= failures.get(target, 0):
+                raise RuntimeError("refused")
+            left.append(target)
+
+        api = MagicMock()
+        api.is_mine = lambda user_id: user_id.endswith(":my.domain.name")
+        api.is_user_admin = AsyncMock(return_value=True)
+        api.update_room_membership = AsyncMock(side_effect=leave)
+        api._hs.get_auth.return_value.get_user_by_req = AsyncMock(
+            return_value=SimpleNamespace(user=SimpleNamespace(to_string=lambda: BOT))
+        )
+        purge = AsyncMock()
+        api._hs.get_task_scheduler.return_value.schedule_task = purge
+        api._hs.get_clock.return_value.time_msec.return_value = 0
+        members = {self.ANNA, BOT, OTHER, *(user for user in failures)}
+        module = "synapse_pangea_chat.delete_room.delete_room."
+        with (
+            patch(
+                module + "extract_body_json", AsyncMock(return_value={"room_id": ROOM})
+            ),
+            patch(module + "get_room_members", AsyncMock(return_value=members)),
+            patch(
+                module + "user_has_highest_power_level", AsyncMock(return_value=True)
+            ),
+            patch(module + "cleanup_space_relationships", AsyncMock()),
+            patch(module + "respond_with_json") as respond,
+        ):
+            await DeleteRoom(api, PangeaChatConfig())._async_render_POST(MagicMock())
+        self.assertEqual(respond.call_args.args[1:], (200, {"message": "Deleted"}))
+        purge.assert_awaited_once()
+        return left
+
+    async def test_a_leave_that_failed_is_tried_once_more(self):
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            left = await self.delete({self.ANNA: 1, BOT: 1})
+        self.assertEqual(left, [OTHER, self.ANNA, BOT])
+        self.assertEqual({r.levelname for r in logs.records}, {"WARNING"})
+
+    async def test_a_member_who_cannot_leave_is_reported(self):
+        for failures, stayed in (
+            ({self.ANNA: 9, self.FAR: 9}, 1),
+            # Accepted: nobody of another server can be removed from here.
+            ({self.FAR: 9}, 0),
+        ):
+            with self.subTest(failures=failures):
+                with self.assertLogs(LOGGER, level="WARNING") as logs:
+                    left = await self.delete(failures)
+                self.assertEqual(
+                    left, [OTHER, BOT] if stayed else [self.ANNA, OTHER, BOT]
+                )
+                self.assertEqual(self.tries.count(self.FAR), 1)
+                self.assertEqual(self.tries.count(self.ANNA), 1 + stayed)
+                errors = [r for r in logs.records if r.levelname == "ERROR"]
+                self.assertEqual([r.args for r in errors], [(ROOM, 1)] * stayed)
 
 
 class TestIsRateLimited(unittest.TestCase):

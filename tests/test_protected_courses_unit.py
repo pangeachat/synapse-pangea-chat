@@ -743,6 +743,8 @@ class TestCourseManagementRoute(_Base):
         await super().asyncSetUp()
         self.fake = FakeApi(self.h)
         self.controls = FakeControls()
+        # In the course, as its state above says.
+        self.h.main.membership[(ROOM, STUDENT)] = "join"
 
     def handlers(self, verified: Any) -> ProtectedCourseHandlers:
         """``verified``: True or False for every caller, or an exception the
