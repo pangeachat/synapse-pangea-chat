@@ -152,6 +152,9 @@ ERRCODE_UNKNOWN_VERSION = "PANGEA_DISCUSSION_UNKNOWN_VERSION"
 # The room version every discussion room is created in: version 12 forbids
 # listing the creator in power levels, which these rooms do for the bot.
 DISCUSSION_ROOM_VERSION = "11"
+# What one goal (a question answered) pays. A discussion plays at Easy, so it
+# saves what the app saves on an Easy session (pangeachat/client#10231).
+DISCUSSION_GOAL_XP = 50
 
 # Choreo's content signature (canonicalize.compute_activity_signature): 32 hex.
 VERSION_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
@@ -188,6 +191,15 @@ class _Refused(Exception):
         refused = cls(403, "")
         refused.body = refusal_body(control, by)
         return refused
+
+
+@dataclass(frozen=True)
+class _Discussion:
+    """The discussion's plan, and the one Can-Do its sessions count toward:
+    None when the activity is filed under none."""
+
+    plan: Dict[str, Any]
+    can_do_id: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -290,8 +302,8 @@ class DiscussionRoom(Resource):
             self._limiters[route] = SlidingWindowRateLimiter(
                 requests_per_burst=burst, burst_duration_seconds=seconds
             )
-        # (course_id, activity_id) -> (expires at, plan)
-        self._plans: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+        # (course_id, activity_id) -> (expires at, discussion)
+        self._plans: Dict[Tuple[str, str], Tuple[float, _Discussion]] = {}
         # (course_id, activity_id) -> (expires at, the room image)
         self._images: Dict[Tuple[str, str], Tuple[float, Optional[str]]] = {}
         # (activity_id, version_id) -> expires at, for versions choreo knows
@@ -395,7 +407,7 @@ class DiscussionRoom(Resource):
 
         await self._check_course(user_id, course_id)
 
-        plan = await self._discussion_plan(course_id, activity_id)
+        discussion = await self._discussion(course_id, activity_id)
         if preview:
             return await self._preview(user_id, course_id, activity_id, bot_user_id)
 
@@ -406,12 +418,12 @@ class DiscussionRoom(Resource):
             activity_id,
             self._auth.get_access_token_from_request(request),
         )
-        avatar_url = await self._room_image(course_id, activity_id, plan)
+        avatar_url = await self._room_image(course_id, activity_id, discussion.plan)
         room_id, created = await self._place(
             user_id,
             course_id,
             activity_id,
-            plan,
+            discussion,
             version,
             avatar_url,
             bot_user_id,
@@ -570,7 +582,7 @@ class DiscussionRoom(Resource):
         user_id: str,
         course_id: str,
         activity_id: str,
-        plan: Dict[str, Any],
+        discussion: _Discussion,
         version: _Version,
         avatar_url: Optional[str],
         bot_user_id: str,
@@ -587,7 +599,7 @@ class DiscussionRoom(Resource):
                     user_id,
                     course_id,
                     activity_id,
-                    plan,
+                    discussion,
                     version,
                     avatar_url,
                     bot_user_id,
@@ -632,7 +644,7 @@ class DiscussionRoom(Resource):
         user_id: str,
         course_id: str,
         activity_id: str,
-        plan: Dict[str, Any],
+        discussion: _Discussion,
         version: _Version,
         avatar_url: Optional[str],
         bot_user_id: str,
@@ -657,7 +669,7 @@ class DiscussionRoom(Resource):
                 user_id,
                 course_id,
                 activity_id,
-                plan,
+                discussion,
                 version.pin,
                 avatar_url,
                 bot_user_id,
@@ -816,7 +828,7 @@ class DiscussionRoom(Resource):
         user_id: str,
         course_id: str,
         activity_id: str,
-        plan: Dict[str, Any],
+        discussion: _Discussion,
         version_id: Optional[str],
         avatar_url: Optional[str],
         bot_user_id: str,
@@ -825,6 +837,7 @@ class DiscussionRoom(Resource):
         caller joins once it is set up, so their arrival comes after the
         activity's own state, which the chat draws as its top block. The
         version and the image were read before the lock."""
+        plan = discussion.plan
         admins = await course_admins(self._api, course_id)
         initial_state: List[Dict[str, Any]] = [
             {
@@ -838,6 +851,8 @@ class DiscussionRoom(Resource):
                     **({"version_id": version_id} if version_id else {}),
                     "source_course_id": course_id,
                     "mode": DISCUSSION_MODE,
+                    "goal_xp": DISCUSSION_GOAL_XP,
+                    "can_do_id": discussion.can_do_id,
                 },
             },
             {
@@ -1123,10 +1138,8 @@ class DiscussionRoom(Resource):
 
     # --- The plan -------------------------------------------------------------
 
-    async def _discussion_plan(
-        self, course_id: str, activity_id: str
-    ) -> Dict[str, Any]:
-        """The discussion's plan; raises ``DiscussionNotFound`` unless the
+    async def _discussion(self, course_id: str, activity_id: str) -> _Discussion:
+        """The discussion; raises ``DiscussionNotFound`` unless the
         activity is a discussion this course may use."""
         key = (course_id, activity_id)
         now = self._clock.time()
@@ -1134,10 +1147,10 @@ class DiscussionRoom(Resource):
         if cached is not None and cached[0] > now:
             return cached[1]
         try:
-            plan = await make_deferred_yieldable(
+            discussion = await make_deferred_yieldable(
                 timeout_deferred(
                     deferred=run_in_background(
-                        self._fetch_plan, course_id, activity_id
+                        self._fetch_discussion, course_id, activity_id
                     ),
                     timeout=CMS_TIMEOUT_SECONDS,
                     clock=self._clock,
@@ -1145,18 +1158,17 @@ class DiscussionRoom(Resource):
             )
         except Exception as e:
             raise CmsUnavailable(f"{type(e).__name__}: {e}") from e
-        if plan is None:
+        if discussion is None:
             raise DiscussionNotFound()
         self._plans = {k: v for k, v in self._plans.items() if v[0] > now}
-        self._plans[key] = (now + DISCUSSION_CACHE_SECONDS, plan)
-        return plan
+        self._plans[key] = (now + DISCUSSION_CACHE_SECONDS, discussion)
+        return discussion
 
-    async def _fetch_plan(
+    async def _fetch_discussion(
         self, course_id: str, activity_id: str
-    ) -> Optional[Dict[str, Any]]:
-        """The plan, or None when the activity is not a discussion this course
-        may use; raises on any failure to ask, and on two rows for one
-        activity.
+    ) -> Optional[_Discussion]:
+        """The discussion, or None when the activity is not one this course may
+        use; raises on any failure to ask, and on two rows for one activity.
 
         A discussion is a catalog activity filed under a Mission, as a
         roleplay is. A course may use it when the discussion is the course's
@@ -1198,33 +1210,43 @@ class DiscussionRoom(Resource):
             )
             return None
         copy_of = doc.get("course_room_id")
-        if copy_of:
-            if copy_of == course_id:
-                return plan
+        if copy_of and copy_of != course_id:
             logger.info(
                 "discussion_room: %s is another course's copy, not %s",
                 activity_id,
                 course_id,
             )
             return None
-        if not await self._in_course_missions(course_id, activity_lo_ids(doc)):
+        can_do_id = await self._course_can_do(
+            course_id, activity_id, activity_lo_ids(doc), own_copy=bool(copy_of)
+        )
+        if can_do_id is None and not copy_of:
             logger.info(
                 "discussion_room: %s is not in a Mission of %s",
                 activity_id,
                 course_id,
             )
             return None
-        return plan
+        return _Discussion(plan, can_do_id)
 
-    async def _in_course_missions(self, course_id: str, lo_ids: List[str]) -> bool:
-        """Whether one of these Missions is one of the course's: in the course's
-        own Can-Do list (``pangea.course_missions``, read as the client reads
-        it, so only a course admin's list counts), or in the quest the course
-        follows (``pangea.course_plan``). The list can add Can-Dos the quest
-        does not carry, and the client lists their activities. A course with
-        neither uses none."""
+    async def _course_can_do(
+        self, course_id: str, activity_id: str, lo_ids: List[str], own_copy: bool
+    ) -> Optional[str]:
+        """Which of these Missions, the activity's, is one of the course's:
+        the first in the course's own Can-Do list (``pangea.course_missions``,
+        read as the client reads it, so only a course admin's list counts), or
+        in the quest the course follows (``pangea.course_plan``). The list can
+        add Can-Dos the quest does not carry, and the client lists their
+        activities. None for a course with neither. The course's own copy is
+        its own whatever its quest says, so the quest is not read for one: out
+        of the list, it counts toward its own first.
+
+        The order is the client's for a session opened from no Can-Do
+        (``ActivityCourseResolver.sessionCanDo``), so in the list one that
+        shows the activity comes before one that does not. The room is the
+        whole class's, so the Can-Do one student opened it from has no say."""
         if not lo_ids:
-            return False
+            return None
         state = await self._api.get_room_state(
             course_id,
             event_filter=[
@@ -1234,9 +1256,17 @@ class DiscussionRoom(Resource):
                 (EventTypes.PowerLevels, ""),
             ],
         )
-        wanted = set(lo_ids)
-        if not wanted.isdisjoint(can_do_list_lo_ids(state)):
-            return True
+        listed = [lo_id for lo_id in can_do_list_lo_ids(state) if lo_id in lo_ids]
+        if listed:
+            can_do_list = state[(COURSE_MISSIONS_STATE_EVENT_TYPE, "")].content
+            showing = {
+                mission["lo_id"]
+                for mission in can_do_list["missions"]
+                if activity_id in mission["activity_ids"]
+            }
+            return next((lo_id for lo_id in listed if lo_id in showing), listed[0])
+        if own_copy:
+            return lo_ids[0]
         course_plan = state.get((COURSE_PLAN_EVENT, ""))
         # The quest id under either key the course plan has carried, by the
         # catalog's own rule, as the client reads it.
@@ -1244,6 +1274,6 @@ class DiscussionRoom(Resource):
             extract_plan_id(course_plan.content) if course_plan is not None else None
         )
         if quest_id is None:
-            return False
+            return None
         quest_lo_ids = await self._quests.quest_lo_ids(quest_id)
-        return not wanted.isdisjoint(quest_lo_ids)
+        return next((lo_id for lo_id in quest_lo_ids if lo_id in lo_ids), None)

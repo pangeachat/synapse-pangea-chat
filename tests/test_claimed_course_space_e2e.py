@@ -337,6 +337,10 @@ class TestClaimedCourseSpaceE2E(BaseSynapseE2ETest):
         settings = self._state(teacher, room_id, "pangea.course_settings")
         self.assertIs(settings.get("require_analytics_access"), True)
 
+        # A new course asks for 2,000 XP on each Can-Do (admin-dash#569).
+        mode = self._state(teacher, room_id, "pangea.teacher_mode")
+        self.assertEqual(mode["xp_to_complete_objective"], 2000)
+
     async def test_can_do_list_written_at_the_claim_and_absent_when_cms_fails(
         self,
     ) -> None:

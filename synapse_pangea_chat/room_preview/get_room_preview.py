@@ -33,11 +33,15 @@ from synapse_pangea_chat.room_preview.course_list import (
 # media) in this state event; only the reference is exposed publicly.
 # play_level is the session's play choice (easy, medium or hard), written once at
 # session creation, so the open-session list can show it and match on it.
+# goal_xp (what one goal pays in the session) and can_do_id (the Can-Do it counts
+# toward) are written with it; the dashboard reads them here (.github#1091).
 ACTIVITY_PLAN_PREVIEW_KEYS = (
     "activity_id",
     "version_id",
     "source_course_id",
     "play_level",
+    "goal_xp",
+    "can_do_id",
 )
 
 if TYPE_CHECKING:
@@ -133,8 +137,8 @@ def _filter_activity_plan_content(event_data: Dict[str, Any]) -> Dict[str, Any]:
 
     Legacy activity rooms embed the full plan body in this state event; only the
     reference (activity_id, version_id, source_course_id) and the session's
-    play_level are ever exposed in the public preview, never the activity body,
-    goals, or media.
+    play_level, goal_xp and can_do_id are ever exposed in the public preview,
+    never the activity body, goals, or media.
     """
     if not isinstance(event_data, dict):
         return event_data

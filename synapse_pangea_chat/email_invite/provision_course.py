@@ -45,7 +45,9 @@ from synapse_pangea_chat.email_invite.course_missions_rebuild import (
 from synapse_pangea_chat.email_invite.course_space_defaults import (
     COURSE_OWNER_POWER_LEVEL,
     DEFAULT_SPACE_POWER_LEVELS,
+    NEW_COURSE_TEACHER_MODE,
     PANGEA_COURSE_PLAN_STATE_EVENT_TYPE,
+    TEACHER_MODE_STATE_EVENT_TYPE,
     build_course_plan_content,
 )
 from synapse_pangea_chat.joined_via import VIA_INSTRUCTOR, module_write, named
@@ -182,6 +184,11 @@ class CourseProvisioner:
                     "type": "pangea.course_settings",
                     "state_key": "",
                     "content": {"require_analytics_access": True},
+                },
+                {
+                    "type": TEACHER_MODE_STATE_EVENT_TYPE,
+                    "state_key": "",
+                    "content": dict(NEW_COURSE_TEACHER_MODE),
                 },
             ]
             # The course space's Can-Do list. A course is created without one

@@ -420,6 +420,27 @@ class TestXpAsTheMergeLeavesIt(unittest.TestCase):
         self.assertEqual(merged["first_completed_at"], SEEN)
 
 
+class TestBestXp(unittest.TestCase):
+    """An entry the app wrote with ``best_xp`` dates its completion for the
+    course's current number (pangeachat/client#10086)."""
+
+    def test_its_own_completion_stays_and_the_highest_best_xp_is_kept(self) -> None:
+        new = {**_entry(900, LATER, 1000), "best_xp": 1200}
+        old = {**_entry(1500, SEEN, 500), "best_xp": 1500}
+        content, _ = _merge({"M": new, "x1": old}, [("x2", _entry(700, EARLIER, 500))])
+
+        assert content is not None
+        self.assertEqual(content["can_dos"], {"M": {**new, "best_xp": 1500}})
+
+    def test_an_older_date_in_history_changes_nothing(self) -> None:
+        for at in (LATER, None):
+            new = {**_entry(900, at, 1000 if at else None), "best_xp": 1200}
+            content, report = _merge({"M": new}, [("x1", _entry(700, EARLIER, 500))])
+
+            self.assertIsNone(content)
+            self.assertEqual(report["completions_kept"], 0)
+
+
 class TestHonestCounts(unittest.TestCase):
     """Audit finding 5: what the merge leaves or defaults is counted."""
 
