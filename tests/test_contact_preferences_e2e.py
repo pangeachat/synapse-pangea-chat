@@ -165,6 +165,15 @@ class TestContactPreferencesE2E(_Preferences):
             401,
         )
 
+    async def test_a_burst_from_one_account_is_limited_and_others_are_not(self):
+        admin = await self._admin()
+        token = await self._account(admin, "gina", self._address("burst"))
+        other = await self._account(admin, "hank", self._address("calm"))
+        statuses = [self._read(token).status_code for _ in range(31)]
+        self.assertEqual(statuses[:30], [200] * 30)
+        self.assertEqual(statuses[30], 429)
+        self.assertEqual(self._read(other).status_code, 200)
+
     async def test_a_failing_cms_is_502_never_an_empty_state(self):
         admin = await self._admin()
         token = await self._account(admin, "frank", self._address("failing"))

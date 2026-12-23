@@ -50,7 +50,7 @@ from synapse_pangea_chat.notice_delivery.contact_refusal import (
 )
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
-from synapse_pangea_chat.sentry_capture import capture_exception
+from synapse_pangea_chat.sentry_capture import capture_message
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -71,6 +71,19 @@ _BAD_BODY = {
     "error": 'Body must be {"category": "<kind>"} or {"all_off": true}',
     "errcode": "M_BAD_JSON",
 }
+
+
+def _report(reason: str, cause: str) -> None:
+    """One Sentry event with fixed text. Never ``capture_exception`` or an
+    ERROR log here: either ships each frame's local variables, and these
+    frames hold the account's addresses and the CMS key's header."""
+    capture_message(
+        "contact preferences request failed",
+        level="error",
+        tags={"reason": reason},
+        context={"cause": cause},
+        without_breadcrumbs=True,
+    )
 
 
 def parse_clear(body: Any) -> Optional[Tuple[Optional[str], bool]]:
@@ -131,24 +144,19 @@ class ContactPreferences(Resource):
                 respond_with_json(request, 400, _BAD_BODY, send_cors=True)
                 return
             category, all_off = named
-            before = await self._contact_refusals.state(user_id)
-            held = before.all_off if all_off else category in before.refused
-            after = (
-                await self._contact_refusals.clear(
-                    user_id, category=category, all_off=all_off
-                )
-                if held
-                else before
+            after, cleared = await self._contact_refusals.clear(
+                user_id, category=category, all_off=all_off
             )
-            if held:
-                # The person's consent to this kind of mail again: who and
-                # which kind, never an address.
+            if cleared:
+                # Who turned which kind back on, never an address. Deployed
+                # servers log this module at WARNING, so the line shows only
+                # where INFO is on; the CMS logs each clear by contact.
                 logger.info(
                     "contact refusal cleared from the app: user=%s refusal=%s",
                     user_id,
                     "all_off" if all_off else category,
                 )
-            payload: Dict[str, Any] = {"cleared": held, **after.to_json()}
+            payload: Dict[str, Any] = {"cleared": cleared, **after.to_json()}
             respond_with_json(request, 200, payload, send_cors=True)
 
         # silent-ok: the caller's auth failure, answered 401 (logged at INFO)
@@ -167,16 +175,20 @@ class ContactPreferences(Resource):
             )
         except ContactRefusalUnavailable as error:
             logger.warning("contact preferences unreadable: %s", error)
-            capture_exception(error)
+            _report("cms_unavailable", str(error))
             respond_with_json(
                 request,
                 502,
                 {"error": "Contact preferences unavailable", "errcode": "M_UNKNOWN"},
                 send_cors=True,
             )
-        except Exception:
-            # No request data in the message: nothing here may echo an address.
-            logger.exception("Error handling contact preferences")
+        except Exception as error:  # noqa: BLE001
+            # WARNING with the type only, then one explicit report: an ERROR
+            # record or a traceback would carry this frame's addresses.
+            logger.warning(
+                "Error handling contact preferences: %s", type(error).__name__
+            )
+            _report("unexpected", type(error).__name__)
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )

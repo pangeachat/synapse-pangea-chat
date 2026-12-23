@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from synapse_pangea_chat.config import PangeaChatConfig
 from synapse_pangea_chat.notice_delivery.contact_preferences import (
     CONTACT_CATEGORIES,
+    ContactPreferences,
     parse_clear,
 )
 from synapse_pangea_chat.notice_delivery.contact_refusal import (
@@ -71,7 +72,8 @@ class TestContactRefusalState(unittest.IsolatedAsyncioTestCase):
         with patch(CMS_REQUEST, new=AsyncMock()) as ask:
             self.assertEqual(await refusals.state("@a:x"), ContactRefusalState())
             self.assertEqual(
-                await refusals.clear("@a:x", all_off=True), ContactRefusalState()
+                await refusals.clear("@a:x", all_off=True),
+                (ContactRefusalState(), False),
             )
         ask.assert_not_awaited()
 
@@ -111,8 +113,10 @@ class TestContactRefusalState(unittest.IsolatedAsyncioTestCase):
     async def test_clear_names_the_one_refusal(self):
         refusals = _refusals(["a@x.org"])
         with patch(CMS_REQUEST, new=AsyncMock(return_value=_answer())) as ask:
-            await refusals.clear("@a:x", category="campaigns")
+            _, cleared = await refusals.clear("@a:x", category="campaigns")
             await refusals.clear("@a:x", all_off=True)
+        # The CMS said nothing was removed, so nothing is claimed.
+        self.assertFalse(cleared)
         first, second = ask.await_args_list
         self.assertTrue(first.args[2].endswith("/api/contacts/refusal/clear"))
         self.assertEqual(
@@ -121,6 +125,16 @@ class TestContactRefusalState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             second.kwargs["body"], {"emails": ["a@x.org"], "all_off": True}
         )
+
+    async def test_cleared_is_the_cms_answer_from_any_turn(self):
+        addresses = [f"a{i}@x.org" for i in range(MAX_ADDRESSES_PER_ASK + 1)]
+        refusals = _refusals(addresses)
+        removed = (200, json.dumps({**json.loads(_answer()[1]), "cleared": True}))
+        answers = [_answer(), (removed[0], removed[1].encode())]
+        with patch(CMS_REQUEST, new=AsyncMock(side_effect=answers)):
+            state, cleared = await refusals.clear("@a:x", all_off=True)
+        self.assertTrue(cleared)
+        self.assertEqual(state, ContactRefusalState())
 
     async def test_clear_refuses_both_or_neither(self):
         refusals = _refusals(["a@x.org"])
@@ -144,6 +158,61 @@ class TestContactRefusalState(unittest.IsolatedAsyncioTestCase):
         with patch(CMS_REQUEST, new=AsyncMock(side_effect=OSError("down"))):
             with self.assertRaises(ContactRefusalUnavailable):
                 await refusals.state("@a:x")
+
+
+class TestFailuresReachSentryWithoutAddresses(unittest.IsolatedAsyncioTestCase):
+    """A failed request is one fixed-text event. The handler's frames hold the
+    account's addresses and the CMS key, so nothing here may send a traceback."""
+
+    MODULE = "synapse_pangea_chat.notice_delivery.contact_preferences"
+
+    async def _fail_with(self, error):
+        resource = ContactPreferences.__new__(ContactPreferences)
+        requester = MagicMock()
+        requester.user.to_string.return_value = "@a:x"
+        resource._auth = MagicMock(get_user_by_req=AsyncMock(return_value=requester))
+        resource._contact_refusals = MagicMock(state=AsyncMock(side_effect=error))
+        resource._rate_limiter = MagicMock(
+            is_rate_limited=MagicMock(return_value=False)
+        )
+        with (
+            patch(f"{self.MODULE}.respond_with_json") as respond,
+            patch(f"{self.MODULE}.capture_message") as capture,
+            self.assertLogs(f"synapse.module.{self.MODULE}", level="WARNING") as logs,
+        ):
+            await resource._respond(MagicMock(), clearing=False)
+        return respond.call_args.args[1], capture, logs
+
+    async def test_an_unreadable_cms_is_502_and_one_bare_message(self):
+        status, capture, logs = await self._fail_with(
+            ContactRefusalUnavailable("CMS answered 503")
+        )
+        self.assertEqual(status, 502)
+        capture.assert_called_once()
+        self.assertEqual(
+            capture.call_args.args, ("contact preferences request failed",)
+        )
+        self.assertEqual(
+            capture.call_args.kwargs["tags"], {"reason": "cms_unavailable"}
+        )
+        self.assertTrue(capture.call_args.kwargs["without_breadcrumbs"])
+        # Below ERROR, or the logging integration reports it a second time.
+        self.assertTrue(all(r.levelname == "WARNING" for r in logs.records))
+
+    async def test_an_unexpected_error_names_only_its_type(self):
+        status, capture, logs = await self._fail_with(
+            RuntimeError("lookup failed for someone@example.test")
+        )
+        self.assertEqual(status, 500)
+        capture.assert_called_once()
+        self.assertEqual(capture.call_args.kwargs["context"], {"cause": "RuntimeError"})
+        self.assertNotIn("someone@example.test", "".join(logs.output))
+        self.assertTrue(all(r.exc_info is None for r in logs.records))
+
+    def test_the_module_never_captures_an_exception(self):
+        import synapse_pangea_chat.notice_delivery.contact_preferences as module
+
+        self.assertFalse(hasattr(module, "capture_exception"))
 
 
 if __name__ == "__main__":

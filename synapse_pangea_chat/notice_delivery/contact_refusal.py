@@ -8,18 +8,22 @@ that kind of mail, and push and in-app of that kind, for every account that
 has the contact's address confirmed (contacts doc, "What they have asked us
 not to send").
 
-The CMS read takes the account's confirmed addresses, read live, and one
-category, and answers only ``refused`` and ``suppressed``. It is read on every
-send, never cached, like the account's own preferences, with the module's own
-CMS key. Consent that cannot be checked is not consent: an unreachable CMS or
-an answer of the wrong shape raises ``ContactRefusalUnavailable`` and the
-caller sends nothing.
+The send-time read takes the account's confirmed addresses, read live, and
+one category, and answers only ``refused`` and ``suppressed``. It is read on
+every send, never cached, like the account's own preferences, with the
+module's own CMS key. Consent that cannot be checked is not consent: an
+unreachable CMS or an answer of the wrong shape raises
+``ContactRefusalUnavailable`` and the caller sends nothing.
+
+The signed-in app's email preferences read more (``state``): every kind the
+contacts refused. They can also lift one refusal (``clear``), which is the
+only write this module makes to a contact.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 import attr
 from synapse.module_api import ModuleApi
@@ -105,8 +109,9 @@ class ContactRefusals:
         self._url = config.cms_base_url.rstrip("/") + "/api/contacts/refusal"
         self._state_url = self._url + "/state"
         self._clear_url = self._url + "/clear"
-        # The module's own CMS key: the endpoint answers it yes or no and
-        # returns no contact data, so no second credential is needed.
+        # The module's own CMS key. The CMS answers it with refusals and
+        # stops only, never a contact's identity, so no second credential is
+        # needed.
         self._headers = service_headers(config.cms_service_api_key, json_body=True)
 
     async def confirmed_addresses(self, user_id: str) -> List[str]:
@@ -141,15 +146,18 @@ class ContactRefusals:
 
     async def state(self, user_id: str) -> ContactRefusalState:
         """What contacts at the account's confirmed addresses have refused."""
-        return await self._each_turn(user_id, self._state_url, {})
+        state, _ = await self._each_turn(user_id, self._state_url, {})
+        return state
 
     async def clear(
         self, user_id: str, *, category: Optional[str] = None, all_off: bool = False
-    ) -> ContactRefusalState:
+    ) -> Tuple[ContactRefusalState, bool]:
         """Removes one refusal, a kind's or the all-mail switch, from the
-        contacts at the account's confirmed addresses, and answers what they
-        still hold. The addresses are read here from the account, never taken
-        from the caller, so a person lifts only their own refusal."""
+        contacts at the account's confirmed addresses. Answers what they still
+        hold, and whether the CMS removed anything (it decides that under its
+        own row lock, so two clears at once do not both claim it). The
+        addresses are read here from the account, never taken from the caller,
+        so a person lifts only their own refusal."""
         if all_off == (category is not None):
             raise ValueError("clear takes a category or all_off, not both or neither")
         what: Dict[str, Any] = {"all_off": True} if all_off else {"category": category}
@@ -157,9 +165,12 @@ class ContactRefusals:
 
     async def _each_turn(
         self, user_id: str, url: str, extra: Dict[str, Any]
-    ) -> ContactRefusalState:
+    ) -> Tuple[ContactRefusalState, bool]:
+        """The joined state over the account's addresses, asked 20 at a time,
+        and whether any turn answered ``cleared``."""
         addresses = await self.confirmed_addresses(user_id)
         state = NO_CONTACT_STATE
+        cleared = False
         for start in range(0, len(addresses), MAX_ADDRESSES_PER_ASK):
             payload = await self._post(
                 url,
@@ -179,6 +190,7 @@ class ContactRefusals:
                 raise ContactRefusalUnavailable(
                     "CMS answer is not the contract's shape"
                 )
+            cleared = cleared or payload.get("cleared") is True
             state = state.joined(
                 ContactRefusalState(
                     refused=frozenset(refused),
@@ -187,7 +199,7 @@ class ContactRefusals:
                     disabled=disabled,
                 )
             )
-        return state
+        return state, cleared
 
     async def _ask(self, addresses: List[str], category: str) -> ContactStanding:
         payload = await self._post(
