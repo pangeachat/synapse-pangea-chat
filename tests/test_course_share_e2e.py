@@ -552,7 +552,7 @@ class TestCourseShareScaleE2E(_CourseShare):
         took = time.monotonic() - started
         print(f"course share: a deleted course's admins were out after {took:.1f} s")
         for (_, token), room in zip(people, rooms):
-            self.assertEqual(self.record(course, room, token), {})
+            self.becomes(lambda: self.record(course, room, token), {}, "an ended share")
 
     async def test_a_deleted_course_shares_with_no_one(self) -> None:
         """However a course is deleted, and whoever is taken out of it first,
@@ -644,10 +644,16 @@ class TestCourseShareScaleE2E(_CourseShare):
             "the other course's admins alone",
         )
         self.assertEqual(self.member_event(kept[2], both, kept[1]), stayed)
+        # Waited for: where the course's admins left first, their places in a
+        # student's room are gone before the student's own share ends.
         for _, token, room in [kept, *others]:
-            self.assertEqual(self.record(course, room, token), {})
+            self.becomes(lambda: self.record(course, room, token), {}, "an ended share")
         self.assertEqual(self.record(kept_course, kept[2], kept[1]), {"by": "allowed"})
-        self.assertIn(self.record(course, old_room, old_token), (None, {}))
+        self.becomes(
+            lambda: self.record(course, old_room, old_token) or None,
+            None,
+            "no share of the older student",
+        )
 
     def joined(self, room: str) -> List[str]:
         """Who is in the room or invited to it, read from the database: its
