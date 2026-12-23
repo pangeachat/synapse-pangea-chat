@@ -352,13 +352,13 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
 
     async def crash_and_restart(self) -> None:
         """SIGKILL the class's homeserver and start it again on the same
-        database."""
-        shared = type(self).__dict__["_shared_homeserver"]
+        database, as after a crash."""
+        shared: Homeserver = type(self).__dict__["_shared_homeserver"]
         shared.server_process.kill()
         shared.server_process.wait(timeout=10)
         shared.stdout_thread.join(timeout=5)
         shared.stderr_thread.join(timeout=5)
-        process = subprocess.Popen(
+        shared.server_process = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -380,24 +380,27 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
             pipe.close()
 
         shared.stdout_thread = threading.Thread(
-            target=pump, args=(process.stdout, shared.stdout_lines), daemon=True
+            target=pump,
+            args=(shared.server_process.stdout, shared.stdout_lines),
+            daemon=True,
         )
         shared.stderr_thread = threading.Thread(
-            target=pump, args=(process.stderr, shared.stderr_lines), daemon=True
+            target=pump,
+            args=(shared.server_process.stderr, shared.stderr_lines),
+            daemon=True,
         )
         shared.stdout_thread.start()
         shared.stderr_thread.start()
-        shared.server_process = process
 
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             try:
-                if requests.get(f"{self.server_url}/health", timeout=2).ok:
+                if requests.get(f"{shared.url}/health", timeout=2).ok:
                     return
             except requests.exceptions.ConnectionError:
                 pass
-            await asyncio.sleep(0.2)
-        self.fail("the restarted homeserver never became healthy")
+            await asyncio.sleep(0.1)
+        self.fail(f"The homeserver did not restart.\n{shared.log_tail()}")
 
     def _attach_homeserver(self, homeserver: Homeserver) -> None:
         self._attached = homeserver
@@ -674,6 +677,8 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
             # #207). Run the queue back-to-back so it drains before the first
             # request, and `_wait_for_background_updates` below proves it did.
             config["background_updates"] = {"sleep_enabled": False}
+            # The generated path is under the working directory, the repo.
+            config["media_store_path"] = os.path.join(synapse_dir, "media_store")
             if synapse_config_overrides:
                 for key_name, value in synapse_config_overrides.items():
                     config[key_name] = value

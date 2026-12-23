@@ -28,7 +28,7 @@ def _make_handler() -> ExportUserData:
     clock = MagicMock()
     clock.time_msec.return_value = 1_000_000
     api._hs.get_clock.return_value = clock
-    handler = ExportUserData(api, PangeaChatConfig())
+    handler = ExportUserData(api, PangeaChatConfig(), MagicMock())
     handler._ensure_schedule_table = AsyncMock()  # type: ignore[method-assign]
     handler._upsert_schedule = AsyncMock()  # type: ignore[method-assign]
     handler._export_user_now = AsyncMock()  # type: ignore[method-assign]

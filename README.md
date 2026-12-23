@@ -18,6 +18,8 @@ Unified [Synapse](https://github.com/element-hq/synapse) module that bundles all
 | [Course Member Emails](#course-member-emails) | `synapse_pangea_chat/course_member_emails/` | `POST /_synapse/client/pangea/v1/course_member_emails`    | A course admin reads their joined students' sign-in emails (off by default) |
 | [Direct Message](#direct-message)             | `synapse_pangea_chat/direct_message/`       | `POST /_synapse/client/pangea/v1/ensure_direct_message`   | Create or repair a 1:1 DM for two local users     |
 | [Analytics Forward](#analytics-forward)       | `synapse_pangea_chat/analytics_forward/`    | `GET /_synapse/client/pangea/v1/analytics_forward/head`, `POST /_synapse/client/pangea/v1/analytics_state` | Pushes the dashboard's Matrix inputs from course and analytics rooms to admin-dash-api (runs when configured) |
+| [Unread Counts](#unread-counts)               | `synapse_pangea_chat/unread_counts/`        | `POST /_synapse/client/pangea/v1/unread_counts`           | The caller's own unread count for each room they ask about |
+| [Scheduled Announcements](#scheduled-announcements) | `synapse_pangea_chat/scheduled_announcements/` | `GET`, `POST /_synapse/client/pangea/v1/scheduled_announcements`, `POST …/change`, `…/send`, `…/delete` | A course admin's announcements, posted to the course's Announcements chat at the time they chose |
 | [Delayed Push](#delayed-push)                 | `synapse_pangea_chat/delayed_push/`         | _(HttpPusher monkey patch)_                               | Delay HTTP pushes while users are active          |
 | [Limit User Directory](#limit-user-directory) | `synapse_pangea_chat/limit_user_directory/` | _(spam checker)_                                          | Filter user directory by public profile attribute |
 
@@ -40,7 +42,6 @@ modules:
       public_courses_requests_per_burst: 120 # default: 120
       course_plan_state_event_type: "pangea.course_plan" # default: null (falls back to pangea.course_plan)
       public_courses_cms_cache_ttl_seconds: 5 # default: 5s — short burst cache; refreshes quickly
-      central_course_admin_user_ids: [] # default: [] (trusts @support:<server name>)
 
       # --- Protected Courses ---
       protected_courses_always_reachable: # default: [] (a managed student reaches only their course's admins past the controls)
@@ -324,6 +325,41 @@ Requester must be a Synapse server admin. The endpoint accepts exactly two disti
   "action": "created_room"
 }
 ```
+
+---
+
+## Unread Counts
+
+The caller's own unread count for each room they ask about. It is the `notification_count` plain `/sync` gives them for that room, threads included, read from the same Synapse function.
+
+**Route:** `POST /_synapse/client/pangea/v1/unread_counts`
+
+**Body:** `{"rooms": ["!room:example.com"]}`, at most 1,000 room IDs. Anything else is a 400.
+
+**Response:** `{"counts": {"!room:example.com": 3}}`
+
+- Only rooms the caller is joined to now are answered. Any other ID is left out, with no reason given.
+- It is read-only, has no config, and has no rate limit of its own.
+
+---
+
+## Scheduled Announcements
+
+A course admin writes an announcement and a time; the server posts it to the course's Announcements chat then, as them. Once posted it is an ordinary message. Every route takes the caller's own token and refuses anyone who is not an admin of the course.
+
+| Route | Body | Response |
+|---|---|---|
+| `GET /_synapse/client/pangea/v1/scheduled_announcements?room_id=` | | `{"announcements": [...]}`, soonest first |
+| `POST …/scheduled_announcements` | `room_id`, `chat_room_id`, `messages`, `send_at_ms` | the announcement |
+| `POST …/scheduled_announcements/change` | `room_id`, `id`, `version`, and `send_at_ms` or `messages` | the announcement |
+| `POST …/scheduled_announcements/send` | `room_id`, `id`, `version` | `{"outcome": "sent"}`, or `{"outcome": "kept", "announcement": {...}}` when it could not be sent |
+| `POST …/scheduled_announcements/delete` | `room_id`, `id`, `version` | `{}` |
+
+- An announcement is `waiting`, `sending`, `not_sent` (with a `reason`: `late`, `not_admin`, `chat_changed`, `refused` or `writer_gone`) or `check`: it may have been posted, so it is never posted again. It is deleted once posted.
+- It is 1 to 11 text, image or file messages, 128 KB in all, for a time within 366 days. A course has at most 50 waiting.
+- Any admin of the course can move, send or delete it. Only its writer can edit the messages.
+- Every action names the `version` the caller saw, and gets a 409 when someone else acted first.
+- Deleting an account removes its words, files and name from its announcements. They are in the account's data export until then.
 
 ---
 
