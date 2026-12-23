@@ -5,6 +5,7 @@ student invitation routes are:
   "mx_student_id"}``: ``{"status": "requested"}``, asked before or not, or
   ``"shared"`` when the student shares with the course already. 404 for
   someone who is not its student, or has no analytics room for its language.
+  A teacher the student has blocked gets the 403 of anyone who may not ask.
 * ``POST …/deny_analytics_access`` (the student), ``{"mx_course_id",
   "mx_analytics_room_id"}``: ``{}``. 404 for a room that is not their own.
 
@@ -19,6 +20,7 @@ from synapse.types import UserID
 from synapse_pangea_chat.course_share.share import (
     NO_ROOM,
     NOT_A_STUDENT,
+    REFUSED,
     CourseShare,
 )
 from synapse_pangea_chat.student_invitations.api import (
@@ -62,6 +64,8 @@ class AnalyticsRequests:
         if not await self._admins.is_course_admin(course, caller):
             return 403, FORBIDDEN
         answer = await self._share.ask(course, student, caller)
+        if answer == REFUSED:
+            return 403, FORBIDDEN
         if answer in _CANNOT_ASK:
             return 404, _CANNOT_ASK[answer]
         return 200, {"status": answer}

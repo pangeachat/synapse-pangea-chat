@@ -66,6 +66,9 @@ from synapse_pangea_chat.blocked_join_gate.blocked_join_gate import (
     server_initiated_join,
     set_membership,
 )
+from synapse_pangea_chat.blocked_join_gate.is_blocked_by_room_admin import (
+    is_blocked_by_room_admin,
+)
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
 from synapse_pangea_chat.course_share.store import COURSE_SHARE, CourseShareStore
 from synapse_pangea_chat.joined_via import (
@@ -98,6 +101,7 @@ REQUESTED = "requested"
 SHARED = "shared"
 NOT_A_STUDENT = "not_a_student"
 NO_ROOM = "no_room"
+REFUSED = "refused"
 
 #: On the invite an Allow sent before the record existed.
 ALLOWED_BY_STUDENT = "org.pangea.analytics_allowed"
@@ -275,6 +279,9 @@ class CourseShare:
         room_id = await self._room_for(course, student)
         if room_id is None:
             return NO_ROOM
+        if await is_blocked_by_room_admin(self._api, room_id, admin):
+            # As their knock is refused: the student hears nothing of it.
+            return REFUSED
 
         async def decide(current: Optional[Share]) -> Optional[Share]:
             share = current or ENDED

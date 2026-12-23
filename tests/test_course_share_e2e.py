@@ -425,6 +425,23 @@ class TestCourseShareE2E(_CourseShare):
         self.answer_no(t.y, t.room, t.s_token)
         self.membership_becomes(t.room, t.both, t.s_token, "leave")
 
+    async def test_a_teacher_the_student_blocked_cannot_ask(self) -> None:
+        """They are refused as anyone who may not ask is, and the student sees
+        nothing of it, on the record or as a knock."""
+        t = await self.two_courses()
+        self.ok(
+            "PUT",
+            f"/_matrix/client/v3/user/{quote(t.student)}/account_data/"
+            "m.ignored_user_list",
+            t.s_token,
+            body={"ignored_users": {t.both: {}}},
+        )
+        got = self.ask(t.x, t.b_token, t.student)
+        self.assertEqual(got.status_code, 403, got.text)
+        self.assertEqual(got.json(), self.ask(t.x, t.s_token, t.student).json())
+        self.assertIsNone(self.record(t.x, t.room, t.s_token))
+        self.never_in(t.room, t.both, t.s_token)
+
     async def test_a_course_with_its_plan_emptied(self) -> None:
         """Its students share with it still, so its people are followed as in
         any course. A join shares nothing: it names no language to share."""
