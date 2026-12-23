@@ -21,6 +21,7 @@ from synapse_pangea_chat.discussion_room.discussion_room import (
     ERRCODE_UNKNOWN_VERSION,
     ChoreoUnavailable,
     DiscussionRoom,
+    _Discussion,
     _Refused,
     _Reservation,
     _Version,
@@ -611,7 +612,10 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
     async def test_a_catalog_discussion_under_a_mission_of_the_quest(self):
         plan = _discussion_plan()
         cms = self._cms(200, [_row(plan, learningObjectiveRefs=["lo-2"])])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-2"),
+        )
         url = cms.await_args.args[2]
         self.assertIn("/api/activities-v2?", url)
         self.assertIn("limit=2", url)
@@ -619,12 +623,12 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_catalog_discussion_outside_the_quest_is_not_found(self):
         self._cms(200, [_row(_discussion_plan(), learningObjectiveRefs=["lo-9"])])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
 
     async def test_a_course_with_no_quest_uses_no_catalog_discussion(self):
         self.api.get_room_state.return_value = {}
         self._cms(200, [_row(_discussion_plan(), learningObjectiveRefs=["lo-1"])])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
         self.quest_lo_ids.assert_not_awaited()
 
     async def test_an_older_space_naming_its_quest_as_course_plan_id(self):
@@ -633,7 +637,10 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
         )
         plan = _discussion_plan()
         self._cms(200, [_row(plan, learningObjectiveRefs=["lo-2"])])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-2"),
+        )
         self.quest_lo_ids.assert_awaited_once_with("quest-1")
 
     async def test_uuid_wins_over_course_plan_id_and_empty_is_absent(self):
@@ -641,14 +648,14 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
             plan={"uuid": "", "course_plan_id": "quest-old"}
         )
         self._cms(200, [_row(_discussion_plan(), learningObjectiveRefs=["lo-2"])])
-        await self.resource._fetch_plan(COURSE, ACTIVITY)
+        await self.resource._fetch_discussion(COURSE, ACTIVITY)
         self.quest_lo_ids.assert_awaited_once_with("quest-old")
         self.quest_lo_ids.reset_mock()
         self.resource._plans.clear()
         self.api.get_room_state.return_value = _course_state(
             plan={"uuid": "quest-1", "course_plan_id": "quest-old"}
         )
-        await self.resource._fetch_plan(COURSE, ACTIVITY)
+        await self.resource._fetch_discussion(COURSE, ACTIVITY)
         self.quest_lo_ids.assert_awaited_once_with("quest-1")
 
     async def test_a_mission_the_courses_own_list_adds(self):
@@ -658,7 +665,10 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
         )
         plan = _discussion_plan()
         self._cms(200, [_row(plan, learningObjectiveRefs=["lo-added"])])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-added"),
+        )
         # The Can-Do list answered: the quest is not read.
         self.quest_lo_ids.assert_not_awaited()
         state_filter = self.api.get_room_state.await_args.kwargs["event_filter"]
@@ -673,7 +683,7 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
             plan={"uuid": "quest-1"},
         )
         self._cms(200, [_row(_discussion_plan(), learningObjectiveRefs=["lo-added"])])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
 
     async def test_a_quest_mission_the_list_leaves_out_is_still_the_courses(self):
         self.api.get_room_state.return_value = _course_state(
@@ -681,7 +691,10 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
         )
         plan = _discussion_plan()
         self._cms(200, [_row(plan, learningObjectiveRefs=["lo-2"])])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-2"),
+        )
 
     async def test_a_course_with_a_list_and_no_quest(self):
         self.api.get_room_state.return_value = _course_state(
@@ -689,43 +702,80 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
         )
         plan = _discussion_plan()
         self._cms(200, [_row(plan, learningObjectiveRefs=["lo-added"])])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-added"),
+        )
         self.resource._plans.clear()
         self._cms(200, [_row(plan, learningObjectiveRefs=["lo-9"])])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
         self.quest_lo_ids.assert_not_awaited()
 
     async def test_the_courses_own_copy_and_never_another_courses(self):
         plan = _discussion_plan()
         self._cms(200, [_row(plan, course_room_id=COURSE)])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
-        self.assertIsNone(await self.resource._fetch_plan(OTHER_COURSE, ACTIVITY))
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, None),
+        )
+        self.assertIsNone(await self.resource._fetch_discussion(OTHER_COURSE, ACTIVITY))
         self.quest_lo_ids.assert_not_awaited()
+
+    async def test_one_can_do_the_first_the_course_shows_it_under(self):
+        """As the client picks it for a session (pangeachat/client#10087)."""
+        plan = _discussion_plan()
+        tied = ["lo-3", "lo-2", "lo-1"]
+        shown_under_3 = _can_do_list_content("lo-1", "lo-3")
+        shown_under_3["missions"][1]["activity_ids"] = [ACTIVITY]
+        for case, state, row, can_do in (
+            ("the list shows it", shown_under_3, {}, "lo-3"),
+            ("the list has two", _can_do_list_content("lo-1", "lo-2"), {}, "lo-1"),
+            ("the quest's order", None, {}, "lo-1"),
+            ("a copy, by the course", None, {"course_room_id": COURSE}, "lo-1"),
+        ):
+            with self.subTest(case):
+                self.api.get_room_state.return_value = _course_state(
+                    can_do_list=state, plan={"uuid": "quest-1"}
+                )
+                self._cms(200, [_row(plan, learningObjectiveRefs=tied, **row)])
+                self.assertEqual(
+                    await self.resource._fetch_discussion(COURSE, ACTIVITY),
+                    _Discussion(plan, can_do),
+                )
+        # A copy the course files elsewhere counts toward its own first.
+        self._cms(
+            200,
+            [_row(plan, learningObjectiveRefs=["lo-9"], course_room_id=COURSE)],
+        )
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-9"),
+        )
 
     async def test_an_activity_not_shaped_as_a_discussion_is_not_found(self):
         roleplay = _discussion_plan(mode="Roleplay")
         self._cms(200, [_row(roleplay, learningObjectiveRefs=["lo-1"])])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
 
     async def test_an_unknown_activity_is_not_found(self):
         self._cms(200, [])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
 
     async def test_failures_to_ask_raise(self):
         self._cms(500, [])
         with self.assertRaises(ValueError):
-            await self.resource._fetch_plan(COURSE, ACTIVITY)
+            await self.resource._fetch_discussion(COURSE, ACTIVITY)
 
     async def test_two_rows_for_one_activity_raise(self):
         row = _row(_discussion_plan(), learningObjectiveRefs=["lo-1"])
         self._cms(200, [row, row])
         with self.assertRaises(ValueError):
-            await self.resource._fetch_plan(COURSE, ACTIVITY)
+            await self.resource._fetch_discussion(COURSE, ACTIVITY)
 
     async def test_a_row_without_a_plan_raises(self):
         self._cms(200, [{"id": "row-1", "res": {}}])
         with self.assertRaises(ValueError):
-            await self.resource._fetch_plan(COURSE, ACTIVITY)
+            await self.resource._fetch_discussion(COURSE, ACTIVITY)
 
 
 # --- Placement and the preview ---------------------------------------------------
@@ -795,7 +845,7 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
             _student(1),
             COURSE,
             ACTIVITY,
-            _discussion_plan(),
+            _Discussion(_discussion_plan(), "lo-1"),
             version or _Version(SIGNATURE),
             None,
             BOT,
@@ -855,7 +905,7 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
                     _student(1),
                     COURSE,
                     ACTIVITY,
-                    _discussion_plan(),
+                    _Discussion(_discussion_plan(), "lo-1"),
                     _Version(SIGNATURE),
                     None,
                     BOT,
