@@ -25,6 +25,7 @@ from synapse_pangea_chat.course_share.share import (
     Share,
     StudentRoom,
 )
+from synapse_pangea_chat.joined_via import JOINED_VIA, VIA_INSTRUCTOR
 from synapse_pangea_chat.student_invitations import report
 
 COURSE = "!course:hs"
@@ -143,6 +144,51 @@ class TestWritingARecord(unittest.IsolatedAsyncioTestCase):
         self.managing = {COURSE}
         await self.share.graduated(COURSE, STUDENT, 10)
         self.assertEqual(self.records[COURSE], Share(MANAGED))
+
+
+class TestAReturningAdmin(unittest.IsolatedAsyncioTestCase):
+    """Whoever comes back is a Member, though their old level is live until
+    rejoin_as_member lowers it: it opens no student's room meanwhile."""
+
+    async def standing(
+        self, *, before: str = "leave", via: str = "", sole: bool = False
+    ) -> bool:
+        """Whether the join is followed as an admin's, not a Member's."""
+        prior = SimpleNamespace(content={"membership": before}, unsigned={})
+        join = SimpleNamespace(
+            content={"membership": "join", **({JOINED_VIA: via} if via else {})},
+            unsigned={"replaces_state": "$prior"},
+        )
+        share: Any = mock.MagicMock(
+            is_admin=mock.AsyncMock(return_value=True),
+            standing_changed=mock.AsyncMock(),
+            member_joined=mock.AsyncMock(),
+        )
+        api = mock.MagicMock()
+        api._hs.get_datastores.return_value.main.get_event = mock.AsyncMock(
+            return_value=prior
+        )
+        follower = CourseShareFollower(api, share)
+        delta = SimpleNamespace(room_id=COURSE, state_key=ADMIN)
+        with mock.patch(
+            "synapse_pangea_chat.course_share.follower.sole_teacher",
+            mock.AsyncMock(return_value=sole),
+        ):
+            await follower._member_changed(delta, prior, join)
+        self.assertNotEqual(
+            share.standing_changed.await_count, share.member_joined.await_count
+        )
+        return bool(share.standing_changed.await_count)
+
+    async def test_their_old_level_lets_them_in_nowhere(self) -> None:
+        self.assertFalse(await self.standing())
+        self.assertFalse(await self.standing(before="ban"))
+
+    async def test_a_role_the_join_keeps_does(self) -> None:
+        # A first join by invitation, an admin code, the course's only teacher.
+        self.assertTrue(await self.standing(before="invite"))
+        self.assertTrue(await self.standing(via=VIA_INSTRUCTOR))
+        self.assertTrue(await self.standing(sole=True))
 
 
 class TestFollower(unittest.IsolatedAsyncioTestCase):

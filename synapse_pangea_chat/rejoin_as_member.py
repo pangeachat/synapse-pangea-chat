@@ -38,7 +38,7 @@ from synapse_pangea_chat.course_default_chats.course_default_chats import (
 )
 from synapse_pangea_chat.course_member_emails.members import COURSE_ADMIN_POWER_LEVEL
 from synapse_pangea_chat.delete_user.only_teacher import ONLY_TEACHER_ERRCODE
-from synapse_pangea_chat.joined_via import JOINED_VIA, VIA_INSTRUCTOR
+from synapse_pangea_chat.joined_via import rejoin_via
 from synapse_pangea_chat.moderation.courses import is_course
 from synapse_pangea_chat.public_courses.select_state_sender import (
     required_power_for_state_event,
@@ -49,9 +49,6 @@ from synapse_pangea_chat.sentry_capture import capture_exception, capture_messag
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.rejoin_as_member")
 
 JOIN = "join"
-INVITE = "invite"
-KNOCK = "knock"
-GONE = ("leave", "ban")
 
 
 def _as_int(value: Any, default: int) -> int:
@@ -101,34 +98,6 @@ def lowered_power_levels(
     lowered = dict(power)
     lowered["users"] = users
     return lowered
-
-
-async def rejoin_via(store: Any, join: EventBase) -> Tuple[bool, bool]:
-    """Whether ``join`` brings back someone who had left, been removed or been
-    banned, read back through the invitations and requests to join that led
-    to it, and whether the join or the invitation it accepts names the
-    module's instructor path. A join that follows a join is a profile
-    change, not a return. History that cannot be read raises: a role is
-    neither kept nor taken on a guess. The walk ends only on an answer: each step is one earlier
-    membership event, and requests to join are rate-limited."""
-    instructor = join.content.get(JOINED_VIA) == VIA_INSTRUCTOR
-    prior_id = join.unsigned.get("replaces_state")
-    accepted = True
-    while True:
-        if not isinstance(prior_id, str):
-            return False, instructor
-        prior = await store.get_event(prior_id, allow_none=True)
-        if prior is None:
-            raise RuntimeError(f"rejoin_as_member could not read {prior_id}")
-        membership = prior.content.get("membership")
-        if membership in GONE:
-            return True, instructor
-        if membership not in (INVITE, KNOCK):
-            return False, instructor
-        if membership == INVITE and accepted:
-            instructor = instructor or prior.content.get(JOINED_VIA) == VIA_INSTRUCTOR
-        accepted = False
-        prior_id = prior.unsigned.get("replaces_state")
 
 
 class RejoinAsMember:

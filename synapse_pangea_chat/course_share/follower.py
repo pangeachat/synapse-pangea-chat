@@ -22,6 +22,8 @@ from synapse_pangea_chat.course_member_emails.members import (
 )
 from synapse_pangea_chat.course_share.share import JOIN, CourseShare, Share
 from synapse_pangea_chat.course_share.store import COURSE_SHARE
+from synapse_pangea_chat.delete_user.only_teacher import sole_teacher
+from synapse_pangea_chat.joined_via import HistoryUnreadable, rejoin_via
 from synapse_pangea_chat.moderation.log_safety import error_site, report_failure
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.course_share")
@@ -194,7 +196,9 @@ class CourseShareFollower:
         ):
             return
         if now:
-            if await self._share.is_admin(course, person):
+            if await self._share.is_admin(course, person) and (
+                await self._join_keeps_role(course, person, after)
+            ):
                 await self._share.standing_changed(course, person)
             else:
                 await self._share.member_joined(course, after)
@@ -204,6 +208,24 @@ class CourseShareFollower:
         # The power levels keep an admin's entry after they leave.
         await self._share.standing_changed(
             course, person, await self._share.has_admin_level(course, person)
+        )
+
+    async def _join_keeps_role(self, course: str, person: str, join: Any) -> bool:
+        """Whether the admin who just joined stays one. Whoever comes back is
+        a Member, but their old level is live until ``rejoin_as_member``
+        lowers it, and must open no student's room meanwhile. It keeps the
+        role a join through the instructor path grants, and the one of a
+        course's only teacher. A level set after the join is its own change."""
+        try:
+            returning, instructor = await rejoin_via(self._main, join)
+        # silent-ok: rejoin_as_member reports it and leaves the role as it is
+        except HistoryUnreadable as error:
+            logger.warning(
+                "Course share: %s's role in %s stands: %s", person, course, error
+            )
+            return True
+        return (
+            not returning or instructor or await sole_teacher(self._api, course, person)
         )
 
     async def _event(self, event_id: Optional[str]) -> Optional[Any]:

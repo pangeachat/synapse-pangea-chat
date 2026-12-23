@@ -125,6 +125,10 @@ class _CourseShare(ProtectedE2E):
         for user in users:
             self.membership_becomes(room, user, token, want)
 
+    def member_event(self, room: str, user: str, token: str) -> str:
+        path = f"{self.state(room, 'm.room.member', user)}?format=event"
+        return self.ok("GET", path, token)["event_id"]
+
     def never_in(self, room: str, user: str, token: str) -> None:
         got = self.call("GET", self.state(room, "m.room.member", user), token)
         self.assertEqual(got.status_code, 404, got.text)
@@ -155,12 +159,13 @@ class TestCourseShareE2E(_CourseShare):
         # Leaves, and comes back a Member.
         self.leave(course, t_token)
         self.membership_becomes(room, teacher, s_token, "leave")
+        left = self.member_event(room, teacher, s_token)
         self.enter(course, t_token)
-        # Their old role is live until rejoin_as_member lowers it, which is
-        # the follower's next change: whatever it let them into, they leave.
+        # Their old role is live until rejoin_as_member lowers it, and lets
+        # them in nowhere: the student's room still holds the same leave.
         self.becomes(lambda: self.level(course, o_token, teacher), 0, "their level")
-        self.membership_becomes(room, teacher, s_token, "leave")
         self.stays(room, teacher, s_token, "leave")
+        self.assertEqual(self.member_event(room, teacher, s_token), left)
         self.make_admin(course, o_token, teacher)
         self.membership_becomes(room, teacher, s_token, "join")
 
