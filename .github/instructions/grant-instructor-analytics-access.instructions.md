@@ -12,7 +12,7 @@ A share is a `pangea.course_share` state event in the student's own analytics ro
 
 It is written when the student joins a course that requires analytics access, taps Allow on a request, or starts being managed by a Protected course.
 
-It ends when the student leaves the course themselves. Graduating from a Protected course ends it too, unless the student had tapped Allow. A teacher removing the student leaves the share as it is.
+It ends when the student leaves the course themselves, or when the course is deleted. Graduating from a Protected course ends it too, unless the student had tapped Allow. A teacher removing the student leaves the share as it is.
 
 ## Who it lets in
 
