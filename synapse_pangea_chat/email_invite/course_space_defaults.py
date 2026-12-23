@@ -12,6 +12,7 @@ from typing import Any, Dict
 from synapse_pangea_chat.email_invite.course_missions import (
     COURSE_MISSIONS_STATE_EVENT_TYPE,
 )
+from synapse_pangea_chat.xp_values_generated import NEW_COURSE_XP_PER_CAN_DO
 
 # Matches what the client creates a course space with (selected_course_page
 # passes spaceChild: 0 into its defaultSpacePowerLevelsContent). m.space.child
@@ -43,13 +44,13 @@ COURSE_OWNER_POWER_LEVEL = 150
 
 PANGEA_COURSE_PLAN_STATE_EVENT_TYPE = "pangea.course_plan"
 
-# The XP a new course asks for on each Can-Do, as a course created in the
-# client (kNewCourseXpToCompleteObjective). A course with no number asks for
-# 1,000, so it is saved on the course rather than changing that default.
+# A new course asks for the same XP on each Can-Do as one created in the client.
+# A course with no number asks for the client's lower default, so the number is
+# saved on the course.
 TEACHER_MODE_STATE_EVENT_TYPE = "pangea.teacher_mode"
 NEW_COURSE_TEACHER_MODE: Dict[str, Any] = {
     "enabled": False,
-    "xp_to_complete_objective": 2000,
+    "xp_to_complete_objective": NEW_COURSE_XP_PER_CAN_DO,
 }
 
 

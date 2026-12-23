@@ -47,6 +47,19 @@ jobs:
           python-version: "3.x"
       - run: python _synapse-templates/scripts/brand_email.py check module .
 
+  xp-values:
+    # The XP a new course asks for is a copy of the app's value. PRs only, so a
+    # value changed in the app does not turn this repo's main red.
+    name: XP values match the app
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python scripts/sync_xp_values.py --check
+
   unit-tests:
     name: Unit tests
     runs-on: ubuntu-latest
