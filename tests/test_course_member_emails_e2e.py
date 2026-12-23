@@ -130,9 +130,11 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
         tag = self.tag
         student1_email = f"student1.{tag}@school.edu"
         student2_email = f"student2.{tag}@school.edu"
+        teacher_email = f"teacher.{tag}@school.edu"
+        coteacher_email = f"coteacher.{tag}@school.edu"
         for user_id, address in (
-            (teacher_id, f"teacher.{tag}@school.edu"),
-            (coteacher_id, f"coteacher.{tag}@school.edu"),
+            (teacher_id, teacher_email),
+            (coteacher_id, coteacher_email),
             (s1_id, f"Student1.{tag}@School.edu"),
             (s2_id, student2_email),
             (bot_id, f"bot.{tag}@pangea.chat"),
@@ -146,21 +148,21 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
             self._join(course, token)
         self._set_power(course, teacher, coteacher_id, 100)
 
-        # The teacher sees each joined student with an email. The student
-        # with no email is omitted; the caller, the co-teacher and the bot
-        # are never listed.
-        self.assertEqual(
-            self._members(course, teacher),
+        # The teacher sees each joined member with an email, the co-teacher and
+        # herself included. The student with no email is omitted, and the bot
+        # is never listed.
+        everyone = sorted(
             [
+                {"user_id": teacher_id, "email": teacher_email},
+                {"user_id": coteacher_id, "email": coteacher_email},
                 {"user_id": s1_id, "email": student1_email},
                 {"user_id": s2_id, "email": student2_email},
             ],
+            key=lambda member: member["user_id"],
         )
-        # The co-teacher is a course admin too, and sees the same students.
-        self.assertEqual(
-            [m["user_id"] for m in self._members(course, coteacher)],
-            [s1_id, s2_id],
-        )
+        self.assertEqual(self._members(course, teacher), everyone)
+        # The co-teacher is a course admin too, and sees the same list.
+        self.assertEqual(self._members(course, coteacher), everyone)
 
         # Every refusal is the same 403 and the same body: a student in the
         # course, an outsider, an unknown room, and a non-space room.
@@ -183,7 +185,7 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
         self._leave(course, s2)
         self.assertEqual(
             self._members(course, teacher),
-            [{"user_id": s1_id, "email": student1_email}],
+            [member for member in everyone if member["user_id"] != s2_id],
         )
 
         # In a room version where creators hold unlimited power without a
@@ -197,7 +199,7 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
         self._join(v12_course, s1)
         self.assertEqual(
             self._members(v12_course, teacher),
-            [{"user_id": s1_id, "email": student1_email}],
+            [member for member in everyone if member["user_id"] in (teacher_id, s1_id)],
         )
         self.assertEqual(self._call(v12_course, s1).status_code, 403)
 
@@ -215,8 +217,8 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
         log_text = "\n".join(self.server_log())
         # (The module's own log line is captured, so the check below is live.)
         self.assertIn("course_member_emails: room=", log_text)
-        self.assertNotIn(student1_email, log_text)
-        self.assertNotIn(student2_email, log_text)
+        for member in everyone:
+            self.assertNotIn(member["email"], log_text)
 
 
 class TestCourseMemberEmailsDisabled(CourseMemberEmailsHelpers, BaseSynapseE2ETest):

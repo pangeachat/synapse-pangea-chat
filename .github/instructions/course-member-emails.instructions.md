@@ -1,13 +1,13 @@
 ---
 applyTo: "synapse_pangea_chat/course_member_emails/**,tests/test_course_member_emails_e2e.py,tests/test_course_member_emails_unit.py"
-description: "A course admin reads the sign-in email of each student in their course, for the teacher dashboard. Who may call it, whose emails it returns, and what it never does."
+description: "A course admin reads the sign-in email of each member of their course, for the teacher dashboard. Who may call it, whose emails it returns, and what it never does."
 ---
 
 # Course Member Emails — Synapse Module
 
-Teachers asked to see each student's email on the dashboard's Students page, so they can match a Pangea account to a person on their class list and reach a student outside the app. The owner decided (2026-09) that a course's teacher may see the sign-in email of the students in that course.
+Teachers asked to see each student's email on the dashboard's Students page, so they can match a Pangea account to a person on their class list and reach a student outside the app. The owner decided (2026-09) that a course's teacher may see the sign-in email of the students in that course, and (2026-12-23) that of its other admins.
 
-Nothing that existed allowed it. A Matrix client can read only its OWN email (`/account/3pid`); every other path to another user's address needs a server-admin token, which the dashboard must never hold. This endpoint is the narrow exception: one course, the caller's own token, only that course's students.
+Nothing that existed allowed it. A Matrix client can read only its OWN email (`/account/3pid`); every other path to another user's address needs a server-admin token, which the dashboard must never hold. This endpoint is the narrow exception: one course, the caller's own token, only that course's members.
 
 ## Who may call it
 
@@ -21,13 +21,13 @@ Calls are rate limited per caller.
 
 | Rule | Why |
 | --- | --- |
-| Current membership is `join` | A student who leaves the course is no longer the teacher's student; their email disappears on the next call. Invited, knocking, left and banned members are never listed. |
-| Not the caller, not another course admin | Co-teachers are colleagues, not students. |
+| Current membership is `join` | A person who leaves is no longer in the course; their email disappears on the next call. Invited, knocking, left and banned members are never listed. |
+| Course admins are listed like students, the caller too | People who run a course together can see who the others are and reach them. |
 | Not a bot or service account | They have no person behind them. Same naming rule as the rest of the module (`bot`, `bot-*`, `*-bot`). |
 | Local accounts only | The homeserver only stores addresses for its own users. |
-| Bound (validated) addresses only | A bound address is one the student proved they control at sign-up. |
+| Bound (validated) addresses only | A bound address is one the person proved they control at sign-up. |
 
-A member with no bound email is **omitted** from the response rather than listed with a null. The caller already has its own roster; it treats "not in the response" as "no email". When a student has bound more than one address, the first one bound is returned, so the answer is stable between calls.
+A member with no bound email is **omitted** from the response rather than listed with a null. The caller already has its own roster; it treats "not in the response" as "no email". When a member has bound more than one address, the first one bound is returned, so the answer is stable between calls.
 
 ## What it never does
 
