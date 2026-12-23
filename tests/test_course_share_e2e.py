@@ -295,6 +295,38 @@ class TestCourseShareE2E(_CourseShare):
         self.enter(x, s_token)
         self.stays(room, x_owner, s_token, "leave")
 
+    async def test_a_course_with_its_plan_emptied(self) -> None:
+        """Its students share with it still, so its people are followed as in
+        any course. A join shares nothing: it names no language to share."""
+        await self.start()
+        owner, o_token = await self.new_user("owner")
+        course = self.owned_course(owner, o_token, requires=True)
+        admin, a_token = await self.admin("admin", (course, o_token))
+        _, s_token, room = await self.student("student", course)
+        _, l_token, left_room = await self.student("leaver", course)
+        for token, shared in ((s_token, room), (l_token, left_room)):
+            self.all_become(shared, token, [owner, admin], "join")
+        self.ok("PUT", self.state(course, "pangea.course_plan"), o_token, body={})
+
+        with self.subTest("a student joins"):
+            _, j_token, joiner_room = await self.student("joiner", course)
+        with self.subTest("an admin leaves"):
+            self.leave(course, a_token)
+            self.membership_becomes(room, admin, s_token, "leave")
+            self.stays(room, owner, s_token, "join")
+            # Followed after the join above.
+            self.assertIsNone(self.record(course, joiner_room, j_token))
+            self.never_in(joiner_room, owner, j_token)
+        with self.subTest("a student leaves"):
+            self.leave(course, l_token)
+            self.membership_becomes(left_room, owner, l_token, "leave")
+            self.assertEqual(self.record(course, left_room, l_token), {})
+        with self.subTest("the course is deleted"):
+            got = self.delete(course, o_token)
+            self.assertEqual(got.status_code, 200, got.text)
+            self.membership_becomes(room, owner, s_token, "leave")
+            self.assertEqual(self.record(course, room, s_token), {})
+
     async def test_an_old_course_is_caught_up(self) -> None:
         """Shares from before the record are written down the first time a
         change touches the student's room, the admin just removed counting as

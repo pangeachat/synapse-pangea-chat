@@ -157,6 +157,18 @@ class StudentRoom:
     records: Mapping[str, Share]
 
 
+def counts_as_course(state: Mapping[Tuple[str, str], Any]) -> bool:
+    """What a course is for sharing, given a room's create and plan events: a
+    space with a plan event, emptied or not, as students share with it still.
+    (``moderation.courses.is_course`` asks for a plan that can be used.) With
+    its create event purged, None, a room counts too: it is gone, so nobody
+    runs it, and all that is left is to end what names it."""
+    if not {(EventTypes.Create, ""), (COURSE_PLAN_TYPE, "")} <= state.keys():
+        return False
+    create = state[EventTypes.Create, ""]
+    return create is None or create.content.get("type") == SPACE
+
+
 #: The record a change leaves, given the one there is; None for no record.
 Decide = Callable[[Optional[Share]], Awaitable[Optional[Share]]]
 
@@ -617,8 +629,11 @@ class CourseShare:
         )
 
     async def is_course(self, room_id: str) -> bool:
-        return bool(await self._of_type([room_id], SPACE)) and (
-            await self._language(room_id) is not None
+        # Its type is cached, so most rooms cost no state read.
+        return bool(await self._of_type([room_id], SPACE)) and counts_as_course(
+            await self._api.get_room_state(
+                room_id, [(EventTypes.Create, ""), (COURSE_PLAN_TYPE, "")]
+            )
         )
 
     async def _room(self, room_id: str) -> Optional[StudentRoom]:
@@ -664,7 +679,7 @@ class CourseShare:
 
     async def _language(self, course: str) -> Optional[str]:
         """The language the course teaches, "" when its plan does not say, or
-        None for a space with no plan, which is no course."""
+        None for a space with no plan or an emptied one."""
         state = await self._api.get_room_state(course, [(COURSE_PLAN_TYPE, "")])
         if not is_course(state):
             return None

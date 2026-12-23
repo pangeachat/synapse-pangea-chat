@@ -259,34 +259,84 @@ class TestFollower(unittest.IsolatedAsyncioTestCase):
         await drain()
         self.assertEqual(saved, [5])
 
-    async def test_a_deleted_course_is_read_from_its_changes_alone(self) -> None:
-        """A purge may have taken its events: nothing here can read one."""
-        follower, saved, _ = self.follower([])
-        share, main = follower._share, follower._main
-        share.course_deleted = mock.AsyncMock()
-        follower._api.is_mine = lambda user: user.endswith(":hs")
-        dropped = [
-            ("m.room.create", ""),
-            ("pangea.course_plan", ""),
-            *(("m.room.member", u) for u in (ADMIN, STUDENT, "@bot:hs", "@far:away")),
-        ]
-        main.get_partial_current_state_deltas.return_value = (
-            5,
-            [
-                SimpleNamespace(
-                    stream_id=5,
-                    room_id=COURSE,
-                    event_type=kind,
-                    state_key=key,
-                    event_id=None,
-                    prev_event_id="$purged",
+    async def test_which_rooms_that_are_gone_were_a_course(self) -> None:
+        """A space with a plan, emptied or not: its students share with it. A
+        purge may have taken every event."""
+        space, plan = _event({"type": "m.space"}), _event({"uuid": "quest"})
+        for what, create, plan_key, plan_event, course in (
+            ("a course", space, "", plan, True),
+            ("an emptied course", space, "", _event({}), True),
+            ("a course, purged", None, "", None, True),
+            ("an ordinary room with a plan", _event({}), "", plan, False),
+            ("a space with a plan under another key", space, "x", plan, False),
+        ):
+            with self.subTest(what):
+                follower, saved, _ = self.follower([])
+                share, main = follower._share, follower._main
+                share.course_deleted = mock.AsyncMock()
+                share.is_course = mock.AsyncMock(return_value=False)
+                follower._api.is_mine = lambda user: user.endswith(":hs")
+                events = {"$m.room.create": create, "$pangea.course_plan": plan_event}
+                main.get_event = mock.AsyncMock(
+                    side_effect=lambda event_id, **_: events.get(event_id)
                 )
-                for kind, key in dropped
-            ],
-        )
-        await follower._step()
-        share.course_deleted.assert_awaited_once_with(COURSE, {ADMIN, STUDENT})
-        self.assertEqual(saved, [5])
+                people = (ADMIN, STUDENT, "@bot:hs", "@far:away")
+                main.get_partial_current_state_deltas.return_value = (
+                    5,
+                    [
+                        SimpleNamespace(
+                            stream_id=5,
+                            room_id=COURSE,
+                            event_type=kind,
+                            state_key=key,
+                            event_id=None,
+                            prev_event_id=f"${kind}",
+                        )
+                        for kind, key in (
+                            ("m.room.create", ""),
+                            ("pangea.course_plan", plan_key),
+                            *(("m.room.member", user) for user in people),
+                        )
+                    ],
+                )
+                await follower._step()
+                self.assertEqual(
+                    share.course_deleted.await_args_list,
+                    [mock.call(COURSE, {ADMIN, STUDENT})] if course else [],
+                )
+                self.assertEqual(saved, [5])
+
+    async def test_which_rooms_changes_are_followed_in(self) -> None:
+        """The same rule for a room that is still there."""
+        plan, emptied = _event({"uuid": "quest"}), _event({})
+        for what, room_type, plan_event, followed in (
+            ("a course", "m.space", plan, True),
+            ("an emptied course", "m.space", emptied, True),
+            ("a space with no plan", "m.space", None, False),
+            ("an ordinary room with a plan", None, plan, False),
+        ):
+            with self.subTest(what):
+                follower, _, _ = self.follower([])
+                share = follower._share
+                state = {("m.room.create", ""): _event({"type": room_type})}
+                if plan_event is not None:
+                    state[("pangea.course_plan", "")] = plan_event
+                share._api = SimpleNamespace(
+                    get_room_state=mock.AsyncMock(return_value=state)
+                )
+                share._main = SimpleNamespace(
+                    bulk_get_room_type=mock.AsyncMock(return_value={COURSE: room_type})
+                )
+                follower._member_changed = mock.AsyncMock()
+                delta = SimpleNamespace(
+                    room_id=COURSE,
+                    event_type="m.room.member",
+                    state_key=ADMIN,
+                    event_id=None,
+                    prev_event_id=None,
+                )
+                self.assertEqual(await follower._handle(delta), followed)
+                self.assertEqual(follower._member_changed.await_count, int(followed))
 
     async def test_a_refusal_for_good_is_reported_and_passed_over(self) -> None:
         """SYNAPSE-F3: the report keeps the error's type, status and errcode,
