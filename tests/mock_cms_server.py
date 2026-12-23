@@ -83,6 +83,10 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
             self._handle_create_export()
         elif parsed.path == "/api/contacts/refusal":
             self._handle_contact_refusal()
+        elif parsed.path == "/api/contacts/refusal/state":
+            self._handle_contact_refusal_state(clear=False)
+        elif parsed.path == "/api/contacts/refusal/clear":
+            self._handle_contact_refusal_state(clear=True)
         elif parsed.path == "/api/contacts/verified":
             self._handle_contact_verified()
         else:
@@ -245,6 +249,42 @@ class _MockCmsHandler(BaseHTTPRequestHandler):
             refused = refused or category in contact["categories"]
             suppressed = suppressed or contact["suppressed"]
         self._send_json(200, {"refused": refused, "suppressed": suppressed})
+
+    # --- contacts/refusal/state and /clear (the app's email preferences) ---
+
+    def _handle_contact_refusal_state(self, *, clear: bool) -> None:
+        state: _MockCmsState = self.server._state  # type: ignore[attr-defined]
+        body = self._read_json_body()
+        state.record_refusal_ask(self.headers.get("Authorization", ""), body)
+        if state.refusal_status != 200:
+            self._send_json(state.refusal_status, {"error": "unavailable"})
+            return
+        emails = [str(e).strip().lower() for e in body.get("emails") or []]
+        held = [
+            state.contact_refusals[email]
+            for email in emails
+            if email in state.contact_refusals
+        ]
+        cleared = False
+        if clear:
+            for contact in held:
+                if body.get("all_off") is True and contact["all_off"]:
+                    contact["all_off"] = False
+                    cleared = True
+                if body.get("category") in contact["categories"]:
+                    contact["categories"].discard(body["category"])
+                    cleared = True
+        answer: Dict[str, Any] = {
+            "refused_categories": sorted(
+                {category for contact in held for category in contact["categories"]}
+            ),
+            "all_off": any(contact["all_off"] for contact in held),
+            "suppressed": any(contact["suppressed"] for contact in held),
+            "disabled": any(contact["disabled"] for contact in held),
+        }
+        if clear:
+            answer["cleared"] = cleared
+        self._send_json(200, answer)
 
     # --- contacts/verified: is a verified educator at any of these addresses ---
 
@@ -508,13 +548,25 @@ class MockCmsServer:
         self._state.seed_activity(doc)
 
     def set_contact_refusal(
-        self, address: str, categories=(), *, suppressed: bool = False
+        self,
+        address: str,
+        categories=(),
+        *,
+        suppressed: bool = False,
+        all_off: bool = False,
+        disabled: bool = False,
     ) -> None:
         """The contact holding ``address`` refuses ``categories``."""
         self._state.contact_refusals[address.lower()] = {
             "categories": set(categories),
             "suppressed": suppressed,
+            "all_off": all_off,
+            "disabled": disabled,
         }
+
+    def contact_refusal(self, address: str) -> Dict[str, Any]:
+        """What the contact holding ``address`` refuses now."""
+        return self._state.contact_refusals[address.lower()]
 
     def verify_educator(self, address: str) -> None:
         """A contact at ``address`` is a verified educator."""
