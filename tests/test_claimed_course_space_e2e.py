@@ -27,6 +27,7 @@ from synapse_pangea_chat.public_courses.get_public_courses import (
     extract_l2,
     extract_plan_id,
 )
+from synapse_pangea_chat.xp_values_generated import NEW_COURSE_XP_PER_CAN_DO
 from tests.base_e2e import BaseSynapseE2ETest
 from tests.requested_course import PREPARE_PATH, claimed_course
 from tests.smtp_sink import SmtpSink
@@ -337,9 +338,9 @@ class TestClaimedCourseSpaceE2E(BaseSynapseE2ETest):
         settings = self._state(teacher, room_id, "pangea.course_settings")
         self.assertIs(settings.get("require_analytics_access"), True)
 
-        # A new course asks for 2,000 XP on each Can-Do (admin-dash#569).
+        # A new course asks for the app's XP on each Can-Do (admin-dash#569).
         mode = self._state(teacher, room_id, "pangea.teacher_mode")
-        self.assertEqual(mode["xp_to_complete_objective"], 2000)
+        self.assertEqual(mode["xp_to_complete_objective"], NEW_COURSE_XP_PER_CAN_DO)
 
     async def test_can_do_list_written_at_the_claim_and_absent_when_cms_fails(
         self,
