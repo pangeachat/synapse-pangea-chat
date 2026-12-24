@@ -31,7 +31,6 @@ from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from synapse.types import RoomID
 from synapse.util.async_helpers import Linearizer
 from synapse.util.duration import Duration
 from twisted.web.resource import Resource
@@ -45,6 +44,7 @@ from synapse_pangea_chat.course_default_chats.course_default_chats import (
     wait_out_rate_limits,
 )
 from synapse_pangea_chat.course_member_emails.members import effective_power_levels
+from synapse_pangea_chat.matrix_ids import is_valid_room_id
 from synapse_pangea_chat.public_courses.select_state_sender import (
     select_state_sender,
 )
@@ -601,7 +601,7 @@ class BackfillCourseSessionAdmins(Resource):
 
             body = await extract_body_json(request)
             room_id = body.get("room_id") if isinstance(body, dict) else None
-            if not isinstance(room_id, str) or not _is_valid_room_id(room_id):
+            if not isinstance(room_id, str) or not is_valid_room_id(room_id):
                 respond_with_json(
                     request,
                     400,
@@ -648,12 +648,3 @@ class BackfillCourseSessionAdmins(Resource):
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
-
-
-def _is_valid_room_id(room_id: str) -> bool:
-    try:
-        RoomID.from_string(room_id)
-    # silent-ok: validation only - the caller answers 400 for an invalid id
-    except Exception:
-        return False
-    return True

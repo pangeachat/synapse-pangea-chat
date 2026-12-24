@@ -15,10 +15,11 @@ from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from synapse.types import RoomID, UserID
+from synapse.types import UserID
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.analytics_push_suppression import ANALYTICS_ROOM_TYPE
+from synapse_pangea_chat.matrix_ids import is_valid_room_id
 from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
@@ -69,9 +70,7 @@ class GrantInstructorAnalyticsAccess(Resource):
                 return
 
             mx_course_id = body.get("mx_course_id")
-            if not isinstance(mx_course_id, str) or not self._is_valid_room_id(
-                mx_course_id
-            ):
+            if not isinstance(mx_course_id, str) or not is_valid_room_id(mx_course_id):
                 respond_with_json(
                     request,
                     400,
@@ -81,7 +80,7 @@ class GrantInstructorAnalyticsAccess(Resource):
                 return
 
             mx_analytics_room_id = body.get("mx_analytics_room_id")
-            if not isinstance(mx_analytics_room_id, str) or not self._is_valid_room_id(
+            if not isinstance(mx_analytics_room_id, str) or not is_valid_room_id(
                 mx_analytics_room_id
             ):
                 respond_with_json(
@@ -277,14 +276,6 @@ class GrantInstructorAnalyticsAccess(Resource):
             user_id, room_id
         )
         return membership
-
-    def _is_valid_room_id(self, room_id: str) -> bool:
-        try:
-            RoomID.from_string(room_id)
-        # silent-ok: validation only - the caller answers 400 for an invalid id
-        except Exception:
-            return False
-        return True
 
     def _is_valid_user_id(self, user_id: str) -> bool:
         try:

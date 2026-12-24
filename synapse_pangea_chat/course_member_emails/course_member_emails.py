@@ -32,7 +32,6 @@ from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from synapse.types import RoomID
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.course_member_emails.members import (
@@ -41,6 +40,7 @@ from synapse_pangea_chat.course_member_emails.members import (
     pick_email_per_user,
     visible_member_ids,
 )
+from synapse_pangea_chat.matrix_ids import is_valid_room_id
 from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
 
@@ -98,7 +98,7 @@ class CourseMemberEmails(Resource):
                 return
 
             room_id = body.get("room_id")
-            if not isinstance(room_id, str) or not _is_valid_room_id(room_id):
+            if not isinstance(room_id, str) or not is_valid_room_id(room_id):
                 respond_with_json(
                     request,
                     400,
@@ -213,12 +213,3 @@ class CourseMemberEmails(Resource):
         return pick_email_per_user(
             {"user_id": row[0], "address": row[1], "added_at": row[2]} for row in rows
         )
-
-
-def _is_valid_room_id(room_id: str) -> bool:
-    try:
-        RoomID.from_string(room_id)
-    # silent-ok: validation only - the caller answers 400 for an invalid id
-    except Exception:
-        return False
-    return True

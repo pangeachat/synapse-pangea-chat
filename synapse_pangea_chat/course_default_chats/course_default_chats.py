@@ -38,7 +38,7 @@ from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from synapse.types import RoomID, UserID
+from synapse.types import UserID
 from synapse.util.async_helpers import Linearizer
 from synapse.util.duration import Duration
 from twisted.web.resource import Resource
@@ -53,6 +53,7 @@ from synapse_pangea_chat.announcements_entry import (
 )
 from synapse_pangea_chat.blocked_join_gate import server_initiated_join
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
+from synapse_pangea_chat.matrix_ids import is_valid_room_id
 from synapse_pangea_chat.protected_refusal import control_of
 from synapse_pangea_chat.public_courses.select_state_sender import (
     select_state_sender,
@@ -1070,7 +1071,7 @@ class SyncCourseDefaultChats(Resource):
                     send_cors=True,
                 )
                 return
-            if not isinstance(room_id, str) or not _is_valid_room_id(room_id):
+            if not isinstance(room_id, str) or not is_valid_room_id(room_id):
                 respond_with_json(
                     request,
                     400,
@@ -1177,9 +1178,9 @@ class RecoverCourseDefaultChat(Resource):
             error = None
             if not isinstance(dry_run, bool):
                 error = "'dry_run' must be a boolean"
-            elif not isinstance(chat_id, str) or not _is_valid_room_id(chat_id):
+            elif not isinstance(chat_id, str) or not is_valid_room_id(chat_id):
                 error = "'room_id' must be a valid room ID"
-            elif not isinstance(space_id, str) or not _is_valid_room_id(space_id):
+            elif not isinstance(space_id, str) or not is_valid_room_id(space_id):
                 error = "'space_id' must be a valid room ID"
             elif not isinstance(user_id, str) or not _is_local_user_id(
                 self._api, user_id
@@ -1257,12 +1258,3 @@ def _is_local_user_id(api: ModuleApi, user_id: str) -> bool:
     except Exception:
         return False
     return api.is_mine(user_id)
-
-
-def _is_valid_room_id(room_id: str) -> bool:
-    try:
-        RoomID.from_string(room_id)
-    # silent-ok: validation only - the caller answers 400 for an invalid id
-    except Exception:
-        return False
-    return True

@@ -29,9 +29,9 @@ from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from synapse.types import RoomID
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.matrix_ids import is_valid_room_id
 from synapse_pangea_chat.rate_limit import is_rate_limited
 
 if TYPE_CHECKING:
@@ -84,7 +84,7 @@ class MemberAnalyticsProfiles(Resource):
             # silent-ok: bytes that are not UTF-8 are no room id - answered 400
             except UnicodeDecodeError:
                 room_id = ""
-            if not _is_valid_room_id(room_id):
+            if not is_valid_room_id(room_id):
                 respond_with_json(
                     request,
                     400,
@@ -183,12 +183,3 @@ def analytics_profiles_by_member(
             )
             profiles[user_id] = {}
     return profiles
-
-
-def _is_valid_room_id(room_id: str) -> bool:
-    try:
-        RoomID.from_string(room_id)
-    # silent-ok: validation only - the caller answers 400 for an invalid id
-    except Exception:
-        return False
-    return True

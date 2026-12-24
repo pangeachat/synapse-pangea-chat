@@ -73,6 +73,12 @@ from synapse.storage.engines._base import IsolationLevel
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
+from synapse_pangea_chat.operator_read import (
+    BadRequest,
+    WrongServer,
+    query_arg,
+    query_limit,
+)
 from synapse_pangea_chat.quest_courses.quest_courses import (
     CHANGE_WINDOW,
     ChangePage,
@@ -105,9 +111,6 @@ ROOM_SLOT = "analytics"
 LEARNER_SLOT_PREFIX = "analytics:"
 # The construct types the app's card reads (client ``ConstructTypeEnum``).
 CARD_TYPES = ("vocab", "morph")
-
-DEFAULT_LIMIT = 200
-MAX_LIMIT = 1000
 
 
 # --------------------------------------------------------------------------
@@ -1311,31 +1314,15 @@ def _event(raw: Any) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 
 
-class _BadRequest(Exception):
-    pass
-
-
-class _WrongServer(Exception):
-    pass
-
-
-def _arg(request: SynapseRequest, name: str) -> Optional[str]:
-    args: Dict[bytes, list] = dict(request.args or {})
-    values = args.get(name.encode())
-    if not values:
-        return None
-    return values[0].decode("utf-8", "replace")
-
-
 def _cms_id(request: SynapseRequest, name: str) -> str:
     """The id a delete check asks about. The course list records keep only
     ids shaped like CMS ids, so any other would read as unused there: refused
     rather than counted 0."""
-    value = _arg(request, name)
+    value = query_arg(request, name)
     if not value:
-        raise _BadRequest(f"{name} is required")
+        raise BadRequest(f"{name} is required")
     if not _LISTABLE_ID.fullmatch(value):
-        raise _BadRequest(f"{name} is not a CMS id")
+        raise BadRequest(f"{name} is not a CMS id")
     return value
 
 
@@ -1353,16 +1340,7 @@ def from_after_token(token: Optional[str]) -> str:
             token.encode("ascii"), altchars=b"-_", validate=True
         ).decode("utf-8")
     except (binascii.Error, UnicodeError, ValueError) as e:
-        raise _BadRequest("after must be a next_after this endpoint returned") from e
-
-
-def _limit(request: SynapseRequest) -> int:
-    raw = _arg(request, "limit")
-    if raw is None:
-        return DEFAULT_LIMIT
-    if not (raw.isascii() and raw.isdigit()) or not 1 <= int(raw) <= MAX_LIMIT:
-        raise _BadRequest(f"limit must be an integer from 1 to {MAX_LIMIT}")
-    return int(raw)
+        raise BadRequest("after must be a next_after this endpoint returned") from e
 
 
 class ActivityUsageResource(Resource):
@@ -1414,10 +1392,10 @@ class ActivityUsageResource(Resource):
             body = await getattr(self, "_" + self._mode)(request)
             respond_with_json(request, 200, body, send_cors=True)
         # silent-ok: the caller's malformed request, answered 400 with the reason
-        except _BadRequest as e:
+        except BadRequest as e:
             respond_with_json(request, 400, {"error": str(e)}, send_cors=True)
         # silent-ok: a cursor from another server, refused 409 with the reason
-        except _WrongServer as e:
+        except WrongServer as e:
             logger.warning("activity_usage: %s", e)
             respond_with_json(
                 request,
@@ -1450,18 +1428,18 @@ class ActivityUsageResource(Resource):
         }
 
     async def _changes(self, request: SynapseRequest) -> Dict[str, Any]:
-        raw = _arg(request, "since")
-        limit = _limit(request)
+        raw = query_arg(request, "since")
+        limit = query_limit(request)
         written_up_to = self._store.written_up_to()
         here = self._api.server_name
         if raw is None:
             return {"resync": True, "cursor": format_cursor(here, written_up_to)}
         parsed = parse_cursor(raw)
         if parsed is None:
-            raise _BadRequest("since must be a cursor this endpoint returned")
+            raise BadRequest("since must be a cursor this endpoint returned")
         server_name, since = parsed
         if server_name != here:
-            raise _WrongServer(
+            raise WrongServer(
                 f"since is a cursor from {server_name}, not from this server ({here})"
             )
         lost = since <= written_up_to and await self._store.state_lost_before(since)
@@ -1487,8 +1465,8 @@ class ActivityUsageResource(Resource):
         }
 
     async def _activities(self, request: SynapseRequest) -> Dict[str, Any]:
-        limit = _limit(request)
-        after = from_after_token(_arg(request, "after"))
+        limit = query_limit(request)
+        after = from_after_token(query_arg(request, "after"))
         ids = await self._store.activity_ids(after, limit)
         return {
             "activities": await self._store.totals(listable(ids)),
