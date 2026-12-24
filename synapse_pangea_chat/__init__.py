@@ -744,6 +744,8 @@ class PangeaChat:
                 api,
                 config.analytics_forward,
                 self.student_invitations.course_share,
+                # The bot that creates discussion rooms, as DiscussionRoom has it.
+                config.user_activity_notification_bot_user_id,
             )
         else:
             logger.info(
