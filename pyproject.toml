@@ -1,6 +1,6 @@
 [project]
 name = "synapse_pangea_chat"
-description = "Unified Pangea Chat Synapse modules: public courses, room preview, room code, auto-accept invite, delete room, limit user directory"
+description = "Pangea Chat's server-side features for the Synapse Matrix homeserver"
 readme = "README.md"
 
 dynamic = ["version"]
