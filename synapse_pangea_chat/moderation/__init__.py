@@ -2138,7 +2138,7 @@ class ChatModeration:
         """Did the redaction reach the room? True, False, or None for "we
         could not find out".
 
-        A second reader of the same row as `_is_still_redactable`, and
+        A second reader of the same row as `_redaction_blocker`, and
         deliberately not the same function: the two want OPPOSITE things from
         an unknown. That one skips a redaction it cannot justify; this one
         keeps a claim it cannot justify giving back. One `except` cannot serve
@@ -2168,8 +2168,13 @@ class ChatModeration:
             return None
         return bool(existing.internal_metadata.is_redacted())
 
-    async def _is_still_redactable(self, job: ModerationJob) -> bool:
-        """Re-read the target immediately before sending the redaction.
+    async def _redaction_blocker(self, job: ModerationJob) -> Optional[str]:
+        """Re-read the target immediately before sending the redaction, and say
+        which skip cause, if any, stops it.
+
+        None when the event may be redacted. The cause is what the Safety
+        page's outcome needs: a message somebody already took down is
+        `removed`, and the other two are a redaction that did not happen.
 
         This is what makes the redaction idempotent, and the two guarantees
         are worth separating because only one of them is absolute:
@@ -2195,15 +2200,6 @@ class ChatModeration:
         of an already-redacted event and creates a second redaction event. No
         further content is lost; the damage is noise in the DAG and a second
         notification.
-        """
-        return await self._redaction_blocker(job) is None
-
-    async def _redaction_blocker(self, job: ModerationJob) -> Optional[str]:
-        """`_is_still_redactable`, saying WHICH skip cause stopped it.
-
-        None when the event may be redacted. The cause is what the Safety
-        page's outcome needs: a message somebody already took down is
-        `removed`, and the other two are a redaction that did not happen.
         """
         try:
             store = self._api._hs.get_datastores().main

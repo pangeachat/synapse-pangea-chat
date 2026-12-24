@@ -258,11 +258,6 @@ class DispositionStore:
         metrics.TIER2_DISPOSITION_UNWRITTEN.set(len(self._pending))
         return await self._flush_pending(event_id)
 
-    async def flush_pending(self) -> None:
-        """Write the preserves that have not landed yet, before a redaction
-        decision does anything else. See `_flush_pending`."""
-        await self._flush_pending()
-
     async def _flush_pending(self, event_id: Optional[str] = None) -> bool:
         """Write the preserves that have not landed yet.
 

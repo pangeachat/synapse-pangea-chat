@@ -484,7 +484,7 @@ if __name__ == "__main__":
 
 class TestStudentInvitationCodes(unittest.IsolatedAsyncioTestCase):
     """A student invitation's own code opens its course like the class code, is never spent,
-    and records the join against the invitation (invite-by-email.instructions.md)."""
+    and records the join against the invitation."""
 
     def setUp(self) -> None:
         self.respond = MagicMock()
