@@ -100,7 +100,7 @@ from synapse_pangea_chat.protected_refusal import (
     refusal_body,
 )
 from synapse_pangea_chat.public_courses.get_public_courses import extract_plan_id
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.room_code.instructor_access import course_admins
 from synapse_pangea_chat.room_preview.constants import (
     PANGEA_COURSE_PLAN_STATE_EVENT_TYPE as COURSE_PLAN_EVENT,

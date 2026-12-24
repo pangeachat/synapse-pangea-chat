@@ -119,6 +119,12 @@ class TestUsable(unittest.TestCase):
             ({"text": "{course_title}"}, "no_dashboard_link"),
             ({"html": EMAIL["html"] + "{first_name}"}, "unknown_placeholder"),
             ({"subject": "{cta_url}"}, "link_in_subject"),
+            # The dashboard tour is an image: it has no place outside the HTML.
+            (
+                {"text": EMAIL["text"] + "{dashboard_tour_html}"},
+                "unknown_placeholder",
+            ),
+            ({"subject": "{dashboard_tour_html}"}, "unknown_placeholder"),
             # A caller-rendered email's slot form would leave braces round the link.
             ({"html": '<a href="{{cta_url}}">x</a>'}, "double_braces"),
             ({"text": "Open: {cta_url} }}"}, "double_braces"),
@@ -149,6 +155,29 @@ class TestFill(unittest.TestCase):
             fill('<a href="{cta_url}">{course_title}</a>', values, escape=True),
             '<a href="https://x/?a=1&amp;b=2">A &lt;b&gt; &amp; {cta_url}</a>',
         )
+
+    def test_a_component_goes_in_as_the_modules_own_markup(self) -> None:
+        from synapse_pangea_chat.email_invite.claim_email_copy import (
+            DASHBOARD_TOUR_ALT,
+            DASHBOARD_TOUR_SRC,
+            dashboard_tour_html,
+        )
+
+        tour = dashboard_tour_html("https://x/?a=1&b=2")
+        # The link is escaped once, and the image says what it is without loading.
+        self.assertIn('<a href="https://x/?a=1&amp;b=2">', tour)
+        self.assertIn(f'src="{DASHBOARD_TOUR_SRC}"', tour)
+        self.assertIn(f'alt="{DASHBOARD_TOUR_ALT}"', tour)
+        copy = usable({**EMAIL, "html": EMAIL["html"] + "{dashboard_tour_html}"})
+        filled = fill(
+            copy.html,
+            {"cta_url": "https://x/?a=1&b=2", "course_title": "{dashboard_tour_html}"},
+            escape=True,
+            components={"dashboard_tour_html": tour},
+        )
+        # Markup as written, not escaped; a value that names the component stays text.
+        self.assertEqual(filled.count(tour), 1)
+        self.assertNotIn("&lt;img", filled)
 
     def test_each_call_to_action_becomes_a_button_part(self) -> None:
         html = '<p>a</p>\n<div class="cta-block">\n  <a href="https://x/1">Open <b>it</b></a>\n</div>\n<p>b</p>'

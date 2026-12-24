@@ -106,12 +106,6 @@ class TestDirectPushConfig(unittest.TestCase):
 
 
 class TestDirectPushHelpers(unittest.IsolatedAsyncioTestCase):
-    async def test_extract_body_json_rejects_non_object_json(self):
-        handler = _make_handler()
-        request = SimpleNamespace(content=BytesIO(b"[]"))
-
-        self.assertIsNone(await handler._extract_body_json(request))
-
     async def test_get_pushers_filters_disabled_and_device_id(self):
         handler = _make_handler()
         pushers = [

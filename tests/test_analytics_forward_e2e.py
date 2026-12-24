@@ -10,6 +10,8 @@ What these prove end to end, on Synapse's own tables:
   profiles clean, and an invite left pending is accepted at startup;
 * a consented analytics invite is accepted, and the ingest holds the join's
   position before the invite is released; a co-teacher's invite is not;
+* a discussion room is sent for the course its bot-written mark names, once that
+  course links it, and no other room is sent on the strength of a mark;
 * the head and snapshot endpoints answer only with the shared secret;
 * a safety incident, a DM's included, is pushed whole and its outbox mark
   cleared; a refused one is parked; a restart re-sends what code without the
@@ -25,11 +27,15 @@ from urllib.parse import quote
 import psycopg2
 import requests
 
-from .base_e2e import BaseSynapseE2ETest
+from synapse_pangea_chat.discussion_room.rooms import creation_content
+
+from .base_e2e import SERVER_NAME, BaseSynapseE2ETest
 from .mock_analytics_ingest import MockIngest, held_by_the_ingest
 
 SECRET = "analytics-forward-test-secret-0123456789"
 PROFILE_FIELD = "pangea.analytics_profile"
+DISCUSSION_BOT_LOCALPART = "discussion-bot"
+DISCUSSION_BOT = f"@{DISCUSSION_BOT_LOCALPART}:{SERVER_NAME}"
 
 
 class _ForwardHelpers(BaseSynapseE2ETest):
@@ -254,6 +260,23 @@ class _ForwardHelpers(BaseSynapseE2ETest):
                 return True
         return False
 
+    def _snapshot(self, room_id: str) -> Any:
+        resp = requests.post(
+            f"{self.server_url}/_synapse/client/pangea/v1/analytics_state",
+            json={"room_ids": [room_id], "user_ids": []},
+            headers=self._h(SECRET),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.json()["rooms"][room_id]
+
+    def _sent_from(self, room_id: str) -> List[dict]:
+        return [
+            e
+            for _, body in self.ingest.requests()
+            for e in body["events"]
+            if e["room_id"] == room_id
+        ]
+
     def _assert_no_forwarder_errors(self) -> None:
         failures = [
             line
@@ -369,23 +392,6 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
         self.assertIn(create, sent)
         self.assertIn(join, sent)
         self._assert_no_forwarder_errors()
-
-    def _snapshot(self, room_id: str) -> Any:
-        resp = requests.post(
-            f"{self.server_url}/_synapse/client/pangea/v1/analytics_state",
-            json={"room_ids": [room_id], "user_ids": []},
-            headers=self._h(SECRET),
-        )
-        self.assertEqual(resp.status_code, 200, resp.text)
-        return resp.json()["rooms"][room_id]
-
-    def _sent_from(self, room_id: str) -> List[dict]:
-        return [
-            e
-            for _, body in self.ingest.requests()
-            for e in body["events"]
-            if e["room_id"] == room_id
-        ]
 
     async def test_snapshot_answers_nothing_for_a_room_outside_courses(self) -> None:
         await self._start()
@@ -977,6 +983,98 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
         )
         first = next(b for s, b in self.ingest.requests()[before_crash:] if s == 200)
         self.assertGreaterEqual(first["accept_join_pos"] or 0, join_pos)
+        self._assert_no_forwarder_errors()
+
+
+class TestDiscussionRoomForwardE2E(_ForwardHelpers):
+    """Discussion rooms: the bot creates them and is no member of the course, so
+    the course is found through the mark the bot wrote at creation."""
+
+    def _module_config(self) -> Dict[str, Any]:
+        return {
+            **super()._module_config(),
+            "user_activity_notification_bot_user_id": DISCUSSION_BOT,
+        }
+
+    async def _bot_token(self) -> str:
+        if not self._sql("SELECT 1 FROM users WHERE name = %s", (DISCUSSION_BOT,)):
+            await self.register_user("", "", DISCUSSION_BOT_LOCALPART, "pw", False)
+        return (await self.login_user(DISCUSSION_BOT_LOCALPART, "pw"))[1]
+
+    def _session_room(self, token: str, creation: Dict[str, Any]) -> str:
+        return self._create_room(
+            token, preset="private_chat", creation_content=creation
+        )
+
+    def _list_child(self, token: str, course: str, room_id: str, **content: Any) -> str:
+        """The space side only: a discussion room gets no ``m.space.parent``."""
+        return self._put_state(token, course, "m.space.child", room_id, content)
+
+    def _write_summary(self, token: str, room_id: str) -> str:
+        return self._put_state(
+            token, room_id, "pangea.activity_summary", "en", {"summary": {}}
+        )
+
+    async def _assert_never_sent(self, room_id: str, last_event: str) -> None:
+        self.assertIsNone(self._snapshot(room_id))
+        await self._until(
+            lambda: self._cursor() >= self._pos(last_event), "the cursor past the room"
+        )
+        self.assertEqual(self._sent_from(room_id), [])
+
+    async def test_a_discussion_room_its_course_links_is_sent(self) -> None:
+        await self._start()
+        bot = await self._bot_token()
+        teacher, t_token = await self.new_user("dteacher")
+        course = self._course(t_token, teacher, teacher, "es")
+        room = self._session_room(bot, creation_content(course, "activity-1"))
+        self.assertIsNone(self._snapshot(room))
+
+        self._list_child(t_token, course, room, via=[SERVER_NAME])
+        summary = self._write_summary(bot, room)
+        await self._until(lambda: self._acked_with(summary), "the room, live")
+        snap = self._snapshot(room)
+        self.assertIsNotNone(snap)
+        self.assertIn(summary, [e["event_id"] for e in snap["events"]])
+
+        # The course drops the room: an emptied child is no link.
+        self._list_child(t_token, course, room)
+        self.assertIsNone(self._snapshot(room))
+        self._assert_no_forwarder_errors()
+
+    async def test_a_discussion_room_its_course_does_not_link_is_not_sent(
+        self,
+    ) -> None:
+        await self._start()
+        bot = await self._bot_token()
+        teacher, t_token = await self.new_user("uteacher")
+        course = self._course(t_token, teacher, teacher, "es")
+        other = self._course(t_token, teacher, teacher, "es")
+        # One no course links, and one that only a course it does not name links.
+        unlinked = self._session_room(bot, creation_content(course, "activity-1"))
+        elsewhere = self._session_room(bot, creation_content(course, "activity-1"))
+        self._list_child(t_token, other, elsewhere, via=[SERVER_NAME])
+        for room in (unlinked, elsewhere):
+            await self._assert_never_sent(room, self._write_summary(bot, room))
+        self._assert_no_forwarder_errors()
+
+    async def test_a_link_alone_does_not_send_a_room_without_a_true_mark(self) -> None:
+        await self._start()
+        bot = await self._bot_token()
+        teacher, t_token = await self.new_user("mteacher")
+        _, o_token = await self.new_user("moutsider")
+        course = self._course(t_token, teacher, teacher, "es")
+        marked = creation_content(course, "activity-1")
+        # The bot's, with no mark, and with a mark for another activity; and a
+        # marked room made by someone else, who is not in the course.
+        for token, creation in (
+            (bot, {"type": marked["type"]}),
+            (bot, {**marked, "type": "p.activity.session:activity-2"}),
+            (o_token, marked),
+        ):
+            room = self._session_room(token, creation)
+            self._list_child(t_token, course, room, via=[SERVER_NAME])
+            await self._assert_never_sent(room, self._write_summary(token, room))
         self._assert_no_forwarder_errors()
 
 

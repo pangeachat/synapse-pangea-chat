@@ -37,8 +37,8 @@ from twisted.web.resource import Resource
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
 from synapse_pangea_chat.preview_with_code.get_preview import get_room_preview_for_code
 from synapse_pangea_chat.preview_with_code.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.room_code.code_lookup import rooms_for_code
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 from synapse_pangea_chat.room_code.instructor_access import is_joined_instructor
 from synapse_pangea_chat.sentry_capture import capture_throttled
 

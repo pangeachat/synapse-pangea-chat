@@ -29,6 +29,7 @@ from synapse_pangea_chat.direct_push.types import (
     SendPushRequest,
     SendPushResponse,
 )
+from synapse_pangea_chat.request_body import read_json_object
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -82,7 +83,7 @@ class DirectPush(Resource):
                 )
                 return
 
-            body = await self._extract_body_json(request)
+            body = cast(Optional[SendPushRequest], read_json_object(request))
             if body is None:
                 respond_with_json(
                     request, 400, {"error": "Invalid JSON"}, send_cors=True
@@ -134,23 +135,6 @@ class DirectPush(Resource):
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
-
-    async def _extract_body_json(
-        self, request: SynapseRequest
-    ) -> Optional[SendPushRequest]:
-        try:
-            content = request.content.read()
-            if not content:
-                return cast(SendPushRequest, {})
-            parsed = json.loads(content)
-        # silent-ok: malformed body - the caller answers 400
-        except (json.JSONDecodeError, ValueError):
-            return None
-
-        if not isinstance(parsed, dict):
-            return None
-
-        return cast(SendPushRequest, parsed)
 
     async def _send_push(
         self,
