@@ -9,7 +9,6 @@ ADMIN_ACCESS_CODE_JOIN_RULE_CONTENT_KEY = (
 
 # https://spec.matrix.org/v1.11/client-server-api/#mroommember
 EVENT_TYPE_M_ROOM_MEMBER = "m.room.member"
-ACCESS_CODE_KNOCK_EVENT_CONTENT_KEY = "access_code"  # New knock event content key
 MEMBERSHIP_CONTENT_KEY = "membership"  # existing membership content key
 MEMBERSHIP_KNOCK = "knock"  # existing membership value
 MEMBERSHIP_INVITE = "invite"  # existing membership value
@@ -32,8 +31,4 @@ ERRCODE_INVITE_FAILED = "ORG.PANGEA.INVITE_FAILED"
 
 # https://spec.matrix.org/v1.11/client-server-api/#mroompower_levels
 EVENT_TYPE_M_ROOM_POWER_LEVELS = "m.room.power_levels"
-INVITE_POWER_LEVEL_KEY = "invite"  # existing power level key
-DEFAULT_INVITE_POWER_LEVEL = 0  # existing power level value
-USERS_DEFAULT_POWER_LEVEL_KEY = "users_default"  # existing power level key
-DEFAULT_USERS_DEFAULT_POWER_LEVEL = 0  # existing power level value
 USERS_POWER_LEVEL_KEY = "users"  # existing power level key

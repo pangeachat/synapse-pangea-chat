@@ -262,7 +262,7 @@ class TestClaimedCourseDestinations(unittest.TestCase):
         for kind in ("course", "dashboard"):
             with self.subTest(kind=kind):
                 stored = Destination.parse({"kind": kind}, hosts, claimed_course=True)
-                self.assertEqual(stored.as_request(), {"kind": kind})
+                self.assertEqual(stored, Destination(kind))
                 self.assertEqual(
                     stored.for_course("!new:x").compact(), {"k": kind, "c": "!new:x"}
                 )

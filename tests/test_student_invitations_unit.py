@@ -1,4 +1,4 @@
-"""Student invitation codes (invite-by-email.instructions.md): one code per invited address,
+"""Student invitation codes: one code per invited address,
 never spent, each join through it recorded against the invitation."""
 
 from __future__ import annotations
