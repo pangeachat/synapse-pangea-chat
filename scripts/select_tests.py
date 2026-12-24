@@ -74,7 +74,9 @@ def classes() -> tuple[dict[str, int], list[str]]:
     loader = unittest.TestLoader()
     suite = loader.discover(str(ROOT / "tests"), top_level_dir=str(ROOT))
     if loader.errors:
-        raise SystemExit("Test discovery failed:\n" + "\n".join(loader.errors))
+        raise SystemExit(
+            "Test discovery failed:\n" + "\n".join(map(str, loader.errors))
+        )
     e2e: dict[str, int] = {}
     unit: dict[str, None] = {}
     for case in _cases(suite):

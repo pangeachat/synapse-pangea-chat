@@ -127,7 +127,7 @@ class Destination:
 
     @classmethod
     def stored(cls, data: Dict[str, Any]) -> Destination:
-        """A destination ``parse`` already accepted and ``as_request`` stored, read back
+        """A stored destination ``parse`` already accepted, read back
         without checking it again: an external host removed from the allowlist since
         must retire the link at the click (``destination_url``), not stop the mail."""
         return cls(
@@ -150,15 +150,6 @@ class Destination:
         if self.kind in COURSE_KINDS and not self.course_room_id:
             return replace(self, course_room_id=room_id)
         return self
-
-    def as_request(self) -> Dict[str, str]:
-        """The request form ``parse`` takes, for storing a parsed destination."""
-        result = {"kind": self.kind}
-        for key in ("activity_id", "session_room_id", "course_room_id", "url", "path"):
-            value = getattr(self, key)
-            if value:
-                result[key] = value
-        return result
 
     @classmethod
     def from_ids(cls, data: Dict[str, Any]) -> Destination:

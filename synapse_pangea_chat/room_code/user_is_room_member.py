@@ -5,7 +5,6 @@ from synapse.module_api import ModuleApi
 from synapse_pangea_chat.room_code.constants import (
     EVENT_TYPE_M_ROOM_MEMBER,
     MEMBERSHIP_CONTENT_KEY,
-    MEMBERSHIP_JOIN,
 )
 
 
@@ -28,8 +27,3 @@ async def get_user_room_membership(
         if isinstance(membership, str):
             return membership
     return None
-
-
-async def user_is_room_member(api: ModuleApi, user_id: str, room_id: str) -> bool:
-    membership = await get_user_room_membership(api, user_id, room_id)
-    return membership == MEMBERSHIP_JOIN

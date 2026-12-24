@@ -150,7 +150,7 @@ class TestNoticeScheduleLoad(BaseSynapseE2ETest):
                                 "tool",
                                 "run",
                                 "--from",
-                                "locust==2.42.0",
+                                "locust==2.46.0",
                                 "locust",
                                 "-f",
                                 "tests/load_notice_schedule.py",
