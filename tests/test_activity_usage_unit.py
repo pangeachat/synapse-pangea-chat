@@ -383,6 +383,23 @@ class TestResource(unittest.TestCase):
             code, _ = answer(resource(Never(), "in_use"), request(activity_id=bad))
             self.assertEqual(code, 400, bad)
 
+    def test_a_can_dos_failed_or_malformed_read_never_answers_a_count(self) -> None:
+        class Failing:
+            async def can_do_in_use(self, _can_do: str) -> int:
+                raise RuntimeError("database gone")
+
+        with self.assertLogs(module.logger, "ERROR"):
+            code, body = answer(
+                resource(Failing(), "can_do_in_use"), request(can_do_id="a")
+            )
+        self.assertEqual(code, 500)
+        self.assertNotIn("course_lists", body)
+        for bad in ("", "a b", "x" * 129):
+            code, _ = answer(
+                resource(Failing(), "can_do_in_use"), request(can_do_id=bad)
+            )
+            self.assertEqual(code, 400, bad)
+
     def test_a_cursor_whose_changes_were_lost_starts_over(self) -> None:
         class Lost:
             def written_up_to(self) -> int:
@@ -546,7 +563,7 @@ class FakeTxn:
 
 def catch_up(txn: FakeTxn, upto: int) -> None:
     store = fake_store(FakeDb({}))
-    store._catch_up_txn(txn, upto, lists=True)
+    store._catch_up_txn(txn, upto, module.ACTIVITY_LISTS)
 
 
 class TestCatchUp(unittest.TestCase):
@@ -685,7 +702,7 @@ class TestCourseListCatchUp(unittest.TestCase):
         # Only ``in_use`` needs the lists: a list no read can parse must not
         # hold back the totals.
         txn = FakeTxn(10, list_position=None)
-        fake_store(FakeDb({}))._catch_up_txn(txn, 100, lists=False)
+        fake_store(FakeDb({}))._catch_up_txn(txn, 100, None)
         self.assertEqual(txn.list_inserts(), [])
         self.assertFalse(any("course_list_position" in q for q in txn.sql))
 

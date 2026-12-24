@@ -1,25 +1,29 @@
 """Server-admin reads of how each activity is used, for the CMS: whether any
 session room or course Can-Do list names it (the delete check), and its play
-and completion totals.
+and completion totals; and whether any course names a Can-Do (its delete
+check).
 
 Design: activity-usage.instructions.md.
 
 - ``GET /_synapse/client/pangea/v1/activity_usage/in_use?activity_id=``: how
   many session rooms, and how many course Can-Do lists, name one activity,
   read live.
+- ``GET /_synapse/client/pangea/v1/activity_usage/can_do_in_use?can_do_id=``:
+  how many course Can-Do lists name one Can-Do, read live.
 - ``GET /_synapse/client/pangea/v1/activity_usage/changes?since=``: the whole
   totals of every activity whose sessions changed after a cursor; or
   ``resync`` when there is no cursor or it no longer fits.
 - ``GET /_synapse/client/pangea/v1/activity_usage/activities?after=``: every
   activity's whole totals, paged by activity id, for a start-over.
 
-Every answer holds activity ids, counts, sums and times only: never a Matrix
+Every answer holds activity or Can-Do ids, counts, sums and times only: never a Matrix
 id, a room id, a room name or a message.
 
 A session room everyone has left keeps counting: when the server leaves it,
 the module keeps a copy of its last plan, seats and summaries, and forgets
 the copy only once the room is purged from Synapse's ``rooms`` table. A course
-space keeps the activities of its last Can-Do list and pins the same way.
+space keeps the activities and Can-Dos of its last Can-Do list and pins the
+same way.
 
 PostgreSQL only: the reads use its JSON functions and advisory locks. On
 SQLite they are not registered, and registration logs an error.
@@ -40,6 +44,7 @@ import re
 from dataclasses import dataclass, field
 from typing import (
     Any,
+    Callable,
     Dict,
     FrozenSet,
     Iterable,
@@ -445,8 +450,30 @@ _CREATE_COURSE_LIST_POSITION_SQL = """
         position BIGINT NOT NULL
     )
 """
+# Which Can-Dos the same lists and pins name, kept the same way. Apart from
+# the activities, with its own position: a server that already holds the
+# activity record builds this one whole on its first read, and a reader on
+# older module code, which moves only the activity record's position, never
+# leaves this one's changes unread.
+_CREATE_CAN_DO_LISTS_SQL = """
+    CREATE TABLE IF NOT EXISTS pangea_can_do_course_list (
+        room_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        can_do_id TEXT NOT NULL,
+        PRIMARY KEY (room_id, kind, can_do_id)
+    )
+"""
+_CREATE_CAN_DO_LISTS_INDEX_SQL = """
+    CREATE INDEX IF NOT EXISTS pangea_can_do_course_list_can_do
+    ON pangea_can_do_course_list (can_do_id)
+"""
+_CREATE_CAN_DO_LIST_POSITION_SQL = """
+    CREATE TABLE IF NOT EXISTS pangea_can_do_course_list_position (
+        lock CHAR(1) NOT NULL DEFAULT 'X' UNIQUE CHECK (lock = 'X'),
+        position BIGINT NOT NULL
+    )
+"""
 SESSION_POSITION = "pangea_activity_session_room_position"
-LIST_POSITION = "pangea_activity_course_list_position"
 
 
 def _array(expr: str, key: str) -> str:
@@ -456,7 +483,7 @@ def _array(expr: str, key: str) -> str:
     )
 
 
-def _ids_sql(kind: str) -> str:
+def _activity_ids_sql(kind: str) -> str:
     """The activity ids one state type names, from ``c``, its content as
     ``jsonb``. Read loosely, unlike the app's strict parse
     (client ``CourseMissionsEvent.tryParse``): an id counts wherever it sits
@@ -484,35 +511,82 @@ def _ids_sql(kind: str) -> str:
     )
 
 
+def _can_do_ids_sql(kind: str) -> str:
+    """The Can-Do ids one state type names, read as loosely as
+    ``_activity_ids_sql`` reads activities."""
+    if kind == COURSE_LIST_TYPE:
+        # Each Can-Do shown, and each the teacher removed, which can be put
+        # back.
+        return " UNION ALL ".join(
+            f"SELECT m.value -> 'lo_id' FROM jsonb_array_elements({_array('c', key)}) m"
+            for key in ("missions", "removed_missions")
+        )
+    # Each Can-Do with pins, whatever they hold.
+    pins = "c -> 'pinned_activities_by_objective'"
+    return (
+        f"SELECT to_jsonb(p.key) FROM jsonb_each(CASE WHEN jsonb_typeof({pins}) = "
+        f"'object' THEN {pins} ELSE '{{}}'::jsonb END) p"
+    )
+
+
+@dataclass(frozen=True)
+class ListRecord:
+    """One record of what course lists and pins name: its table, the id
+    column, the table holding its position, and how the ids are read from a
+    state type's content."""
+
+    table: str
+    column: str
+    position: str
+    label: str
+    ids_sql: Callable[[str], str]
+
+
+ACTIVITY_LISTS = ListRecord(
+    table="pangea_activity_course_list",
+    column="activity_id",
+    position="pangea_activity_course_list_position",
+    label="course list",
+    ids_sql=_activity_ids_sql,
+)
+CAN_DO_LISTS = ListRecord(
+    table="pangea_can_do_course_list",
+    column="can_do_id",
+    position="pangea_can_do_course_list_position",
+    label="course list Can-Do",
+    ids_sql=_can_do_ids_sql,
+)
+
+
 # Only ids shaped like CMS ids (``listable``): the CMS asks about no other,
 # and anything else (a long text) could not be indexed. A bounded repeat in a
 # Postgres pattern costs about as much as the rest of the read, so the length
 # is checked apart.
-_LISTABLE_SQL = "x.activity_id ~ '^[A-Za-z0-9_.-]+$' AND length(x.activity_id) <= 128"
+_LISTABLE_SQL = "x.named ~ '^[A-Za-z0-9_.-]+$' AND length(x.named) <= 128"
 
 
 def _insert_list_ids_txn(
-    txn: Any, kind: str, source: str, args: Sequence[Any] = ()
+    txn: Any, record: ListRecord, kind: str, source: str, args: Sequence[Any] = ()
 ) -> None:
     """Insert the ids each ``(room_id, event json text)`` row of ``source``
-    (with its ``args``) names, as ``kind``'s rows."""
+    (with its ``args``) names into ``record``, as ``kind``'s rows."""
     ids = f"""
-        SELECT l.room_id, x.activity_id
+        SELECT l.room_id, x.named
         FROM ({source}) l(room_id, j)
         -- OFFSET 0 keeps each one-row subquery from being inlined, which
         -- would cast the whole event again at every use of its result.
         CROSS JOIN LATERAL (SELECT {_jsonb('l.j')} -> 'content' OFFSET 0) b(c)
-        CROSS JOIN LATERAL ({_ids_sql(kind)}) i(id)
+        CROSS JOIN LATERAL ({record.ids_sql(kind)}) i(id)
         CROSS JOIN LATERAL (
             SELECT CASE WHEN jsonb_typeof(i.id) = 'string' THEN i.id #>> '{{}}' END
             OFFSET 0
-        ) x(activity_id)
+        ) x(named)
         WHERE {_LISTABLE_SQL}
     """
     txn.execute(
         f"""
-        INSERT INTO pangea_activity_course_list (room_id, kind, activity_id)
-        SELECT u.room_id, ?, u.activity_id FROM ({ids}) u
+        INSERT INTO {record.table} (room_id, kind, {record.column})
+        SELECT u.room_id, ?, u.named FROM ({ids}) u
         ON CONFLICT DO NOTHING
         """,
         (kind, *args),
@@ -589,6 +663,9 @@ class ActivityUsageStore:
             txn.execute(_CREATE_COURSE_LISTS_SQL)
             txn.execute(_CREATE_COURSE_LISTS_INDEX_SQL)
             txn.execute(_CREATE_COURSE_LIST_POSITION_SQL)
+            txn.execute(_CREATE_CAN_DO_LISTS_SQL)
+            txn.execute(_CREATE_CAN_DO_LISTS_INDEX_SQL)
+            txn.execute(_CREATE_CAN_DO_LIST_POSITION_SQL)
             if kept_is_new:
                 # A record built before rooms were kept never copied the
                 # rooms left before it: the next catch-up builds it whole.
@@ -597,12 +674,12 @@ class ActivityUsageStore:
         await self._db.runInteraction("activity_usage_create", create)
         self._ready = True
 
-    async def catch_up(self, lists: bool = False) -> None:
-        """Bring the session room record, and with ``lists`` the course list
-        record, up to everything Synapse has written. Every read calls this
+    async def catch_up(self, lists: Optional[ListRecord] = None) -> None:
+        """Bring the session room record, and the course list record named by
+        ``lists``, up to everything Synapse has written. Every read calls this
         first, so a session started or a list edited a moment ago counts. Only
-        ``in_use`` asks for lists, so a list event no read can parse fails
-        that check (closed) without holding back the totals reads."""
+        the delete checks ask for lists, so a list event no read can parse
+        fails those (closed) without holding back the totals reads."""
         await self._ensure()
         upto = self.written_up_to()
         # READ COMMITTED, so each statement after the lock sees what the
@@ -617,18 +694,18 @@ class ActivityUsageStore:
             isolation_level=IsolationLevel.READ_COMMITTED,
         )
 
-    def _catch_up_txn(self, txn: Any, upto: int, lists: bool) -> None:
+    def _catch_up_txn(self, txn: Any, upto: int, lists: Optional[ListRecord]) -> None:
         txn.execute("SELECT pg_advisory_xact_lock(?)", (_CATCH_UP_LOCK_KEY,))
         since = self._resume_txn(txn, SESSION_POSITION, upto, "session room")
         if since is not _CURRENT:
             self._sessions_txn(txn, since, upto)
             self._set_position_txn(txn, SESSION_POSITION, upto)
-        if not lists:
+        if lists is None:
             return
-        since = self._resume_txn(txn, LIST_POSITION, upto, "course list")
+        since = self._resume_txn(txn, lists.position, upto, lists.label)
         if since is not _CURRENT:
-            self._course_lists_txn(txn, since, upto)
-            self._set_position_txn(txn, LIST_POSITION, upto)
+            self._course_lists_txn(txn, lists, since, upto)
+            self._set_position_txn(txn, lists.position, upto)
 
     def _resume_txn(self, txn: Any, table: str, upto: int, record: str) -> Any:
         """Where one record resumes: ``_CURRENT`` when it is caught up, the
@@ -806,8 +883,10 @@ class ActivityUsageStore:
                     fetch=False,
                 )
 
-    def _course_lists_txn(self, txn: Any, since: Optional[int], upto: int) -> None:
-        """Bring the course list rows up to ``upto``: whole when ``since`` is
+    def _course_lists_txn(
+        self, txn: Any, record: ListRecord, since: Optional[int], upto: int
+    ) -> None:
+        """Bring ``record``'s rows up to ``upto``: whole when ``since`` is
         None, else only for the spaces whose list or pins changed after it."""
         for kind in LIST_TYPES:
             if since is None:
@@ -815,7 +894,7 @@ class ActivityUsageStore:
                 # that no longer holds it keeps its rows: they are its last
                 # version's, and a missing row would let a delete through.
                 txn.execute(
-                    "DELETE FROM pangea_activity_course_list c "
+                    f"DELETE FROM {record.table} c "
                     "WHERE c.kind = ? AND EXISTS (SELECT 1 FROM current_state_events "
                     "cse WHERE cse.room_id = c.room_id AND cse.type = ? "
                     "AND cse.state_key = '')",
@@ -823,7 +902,7 @@ class ActivityUsageStore:
                 )
             # Current state may already be past ``upto``, so each space the
             # record shows changing is set from its version as of ``upto``.
-            read = self._list_versions_txn(txn, kind, since, upto)
+            read = self._list_versions_txn(txn, record, kind, since, upto)
             if since is None:
                 # The rest are read from current state once: their last change
                 # is older than the record (so current state is that version),
@@ -833,19 +912,24 @@ class ActivityUsageStore:
                     clause, more = self._in("cse.room_id", sorted(read))
                     source += f" AND NOT ({clause})"
                     args += list(more)
-                _insert_list_ids_txn(txn, kind, source, args)
+                _insert_list_ids_txn(txn, record, kind, source, args)
         if since is None:
             # The reads join ``rooms``, so a purged space's rows already count
-            # for nothing; they hold only activity ids. Sweeping the whole
+            # for nothing; they hold only CMS ids. Sweeping the whole
             # table at every catch-up would cost each list edit a scan of
             # every course's rows, so they are cleared only on a whole build.
             txn.execute(
-                "DELETE FROM pangea_activity_course_list c "
+                f"DELETE FROM {record.table} c "
                 "WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.room_id = c.room_id)"
             )
 
     def _list_versions_txn(
-        self, txn: Any, kind: str, since: Optional[int], upto: int
+        self,
+        txn: Any,
+        record: ListRecord,
+        kind: str,
+        since: Optional[int],
+        upto: int,
     ) -> Set[str]:
         """Set each space whose ``kind`` state changed in the range to the
         ids of its version as of ``upto``: the event its latest change there
@@ -878,12 +962,13 @@ class ActivityUsageStore:
             batch = found[start : start + _KEEP_BATCH]
             clause, args = self._in("room_id", [room for room, _ in batch])
             txn.execute(
-                f"DELETE FROM pangea_activity_course_list WHERE kind = ? AND {clause}",
+                f"DELETE FROM {record.table} WHERE kind = ? AND {clause}",
                 (kind, *args),
             )
             clause, args = self._in("ej.event_id", [e for _, e in batch])
             _insert_list_ids_txn(
                 txn,
+                record,
                 kind,
                 f"SELECT ej.room_id, ej.json FROM event_json ej WHERE {clause}",
                 args,
@@ -891,9 +976,10 @@ class ActivityUsageStore:
         if missing:
             logger.error(
                 "activity_usage: %d %s event(s) could not be read; those "
-                "spaces keep the activities last recorded for them",
+                "spaces keep their last %s record",
                 missing,
                 kind,
+                record.label,
             )
         return {room for room, _ in found}
 
@@ -914,7 +1000,7 @@ class ActivityUsageStore:
         """The session rooms naming the activity now, finished or not; and
         the course spaces whose Can-Do list or pins name it, shown or
         removed."""
-        await self.catch_up(lists=True)
+        await self.catch_up(ACTIVITY_LISTS)
         rows = await self._db.execute(
             "activity_usage_in_use",
             f"""
@@ -934,6 +1020,21 @@ class ActivityUsageStore:
             activity_id,
         )
         return int(rows[0][0]), int(rows[0][1])
+
+    async def can_do_in_use(self, can_do_id: str) -> int:
+        """The course spaces whose Can-Do list or pins name the Can-Do now,
+        shown or removed."""
+        await self.catch_up(CAN_DO_LISTS)
+        rows = await self._db.execute(
+            "activity_usage_can_do_in_use",
+            """
+            SELECT COUNT(DISTINCT c.room_id) FROM pangea_can_do_course_list c
+            INNER JOIN rooms ON rooms.room_id = c.room_id
+            WHERE c.can_do_id = ?
+            """,
+            can_do_id,
+        )
+        return int(rows[0][0])
 
     async def changes(
         self, since: int, upto: int, limit: int
@@ -1226,6 +1327,18 @@ def _arg(request: SynapseRequest, name: str) -> Optional[str]:
     return values[0].decode("utf-8", "replace")
 
 
+def _cms_id(request: SynapseRequest, name: str) -> str:
+    """The id a delete check asks about. The course list records keep only
+    ids shaped like CMS ids, so any other would read as unused there: refused
+    rather than counted 0."""
+    value = _arg(request, name)
+    if not value:
+        raise _BadRequest(f"{name} is required")
+    if not _LISTABLE_ID.fullmatch(value):
+        raise _BadRequest(f"{name} is not a CMS id")
+    return value
+
+
 def after_token(activity_id: str) -> str:
     """The page token: the last id read, encoded so the caller treats it as
     opaque."""
@@ -1321,18 +1434,19 @@ class ActivityUsageResource(Resource):
             )
 
     async def _in_use(self, request: SynapseRequest) -> Dict[str, Any]:
-        activity_id = _arg(request, "activity_id")
-        if not activity_id:
-            raise _BadRequest("activity_id is required")
-        # The course list record keeps only ids shaped like CMS ids, so any
-        # other would read as unused there: refused rather than counted 0.
-        if not _LISTABLE_ID.fullmatch(activity_id):
-            raise _BadRequest("activity_id is not an activity id")
+        activity_id = _cms_id(request, "activity_id")
         session_rooms, course_lists = await self._store.in_use(activity_id)
         return {
             "activity_id": activity_id,
             "session_rooms": session_rooms,
             "course_lists": course_lists,
+        }
+
+    async def _can_do_in_use(self, request: SynapseRequest) -> Dict[str, Any]:
+        can_do_id = _cms_id(request, "can_do_id")
+        return {
+            "can_do_id": can_do_id,
+            "course_lists": await self._store.can_do_in_use(can_do_id),
         }
 
     async def _changes(self, request: SynapseRequest) -> Dict[str, Any]:
@@ -1390,7 +1504,7 @@ def register_activity_usage(api: ModuleApi) -> Optional[ActivityUsageStore]:
             "on this server"
         )
         return None
-    for mode in ("in_use", "changes", "activities"):
+    for mode in ("in_use", "can_do_in_use", "changes", "activities"):
         api.register_web_resource(
             path=PATH + mode, resource=ActivityUsageResource(api, store, mode)
         )
