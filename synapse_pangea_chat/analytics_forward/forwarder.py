@@ -26,6 +26,8 @@ import json
 import logging
 from typing import Any, Awaitable, Callable, List, Optional, Set, Tuple
 
+from synapse.api.errors import LimitExceededError
+
 from synapse_pangea_chat.analytics_forward import metrics
 from synapse_pangea_chat.analytics_forward.config import START_AT_CURRENT
 from synapse_pangea_chat.analytics_forward.consent import COURSE_PLAN_TYPE
@@ -50,6 +52,10 @@ logger = logging.getLogger("synapse.modules.synapse_pangea_chat.analytics_forwar
 PROFILE_CLOCK_GRACE_MS = 2000
 MIN_BACKOFF_SECONDS = 1.0
 MAX_BACKOFF_SECONDS = 60.0
+#: How long an owed join may keep failing before it is reported. A teacher
+#: with many owed joins waits minutes for Synapse's join limit as a matter of
+#: course; one still not made after this long needs a person.
+JOIN_REPORT_AFTER_MS = 15 * 60 * 1000
 #: The pause between reads while events keep arriving, so a busy homeserver
 #: costs a few indexed reads a second rather than one per event.
 BUSY_PAUSE_SECONDS = 0.25
@@ -226,19 +232,26 @@ class Forwarder:
         self._run_in_background(lambda: self.answer(room_id, user_id))
 
     async def answer(self, room_id: str, user_id: str) -> None:
-        """Run the proof and join for one owed invite, retrying failures once
-        per poll until there is an answer. The stream never waits on this."""
+        """Run the proof and join for one owed invite, retrying failures with
+        a growing pause until there is an answer. The stream never waits on
+        this."""
+        failures = 0
+        failing_since_ms = 0
         while True:
             self._seen_again.discard((room_id, user_id))
             try:
                 verdict, position = await self._consent.accept_if_consented(
                     room_id, user_id
                 )
-            except Exception:  # silent-ok: logged, counted, still owed and named
-                logger.exception("analytics forwarder: consented-invite join failed")
+            except Exception as exc:  # silent-ok: still owed; reported if it lasts
                 metrics.CONSENT.labels(verdict="error").inc()
-                await self._sleep(self._poll_ms / 1000)
+                if failures == 0:
+                    failing_since_ms = self._clock_ms()
+                failures += 1
+                wait = self._join_backoff(exc, failures, failing_since_ms)
+                await self._sleep(wait)
                 continue
+            failures = 0
             metrics.CONSENT.labels(verdict=verdict).inc()
             # Every join's position is fenced, even one whose invite is then
             # proven again; fence first, then release (a batch reads both).
@@ -250,6 +263,34 @@ class Forwarder:
         self._owed.discard((room_id, user_id))
         self._rev += 1
         self.wake()
+
+    def _join_backoff(
+        self, exc: Exception, failures: int, failing_since_ms: int
+    ) -> float:
+        """The pause before an owed join is tried again: one poll, doubling to
+        the cap, and never less than Synapse's join limit asks for."""
+        # Type and site, not a traceback: Sentry would ship each frame's
+        # locals, which hold Matrix ids.
+        logger.warning(
+            "analytics forwarder: consented-invite join failed at %s (%s); retrying",
+            error_site(exc),
+            type(exc).__name__,
+        )
+        if self._clock_ms() - failing_since_ms >= JOIN_REPORT_AFTER_MS:
+            # One reason per cause, so that a long rate limit does not
+            # throttle the report of a real fault.
+            cause = "rate_limited" if isinstance(exc, LimitExceededError) else "failed"
+            report_failure(
+                f"analytics_forward.join_{cause}",
+                "a teacher has waited over 15 minutes to be joined to a "
+                "student's analytics room; their Refresh is held until then",
+                exc,
+            )
+        doublings = min(failures - 1, 6)
+        wait = min(MAX_BACKOFF_SECONDS, self._poll_ms / 1000 * 2**doublings)
+        if isinstance(exc, LimitExceededError) and exc.retry_after_ms:
+            wait = max(wait, exc.retry_after_ms / 1000)
+        return wait
 
     # -- the loop -----------------------------------------------------------
 
