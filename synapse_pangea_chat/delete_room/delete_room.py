@@ -26,11 +26,11 @@ from synapse_pangea_chat.delete_room.constants import (
     ROOM_DELETED_REASON,
 )
 from synapse_pangea_chat.delete_room.get_room_members import get_room_members
-from synapse_pangea_chat.delete_room.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.delete_room.user_has_highest_power_level import (
     user_has_highest_power_level,
 )
 from synapse_pangea_chat.joined_via import module_write
+from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
@@ -82,7 +82,7 @@ class DeleteRoom(Resource):
         try:
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("delete_room", requester_id, self._config):
                 respond_with_json(
                     request,
                     429,

@@ -20,7 +20,6 @@ from synapse.module_api import ModuleApi
 from synapse.types import create_requester
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.delete_user.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.delete_user.only_teacher import (
     DELETE_LOCK_KEY,
     DELETE_LOCK_NAME,
@@ -29,6 +28,7 @@ from synapse_pangea_chat.delete_user.only_teacher import (
     OnlyTeacherRefused,
     courses_only_taught_by,
 )
+from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.schema_lock import lock_schema
 
@@ -110,7 +110,7 @@ class DeleteUser(Resource):
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
 
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("delete_user", requester_id, self._config):
                 respond_with_json(
                     request,
                     429,

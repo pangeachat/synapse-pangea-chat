@@ -5,14 +5,11 @@ import unittest
 
 from synapse_pangea_chat import PangeaChat
 from synapse_pangea_chat.config import PangeaChatConfig
-from synapse_pangea_chat.member_analytics_profiles.is_rate_limited import (
-    is_rate_limited,
-    request_log,
-)
 from synapse_pangea_chat.member_analytics_profiles.member_analytics_profiles import (
     ANALYTICS_PROFILE_FIELD,
     analytics_profiles_by_member,
 )
+from synapse_pangea_chat.rate_limit import forget_requests, is_rate_limited
 
 _PROFILE = {"analytics": {"es": {"level": 4, "stars": 12}}}
 
@@ -65,17 +62,23 @@ class TestAnalyticsProfilesByMember(unittest.TestCase):
 
 class TestRateLimit(unittest.TestCase):
     def setUp(self) -> None:
-        request_log.clear()
+        forget_requests()
 
     def test_limit_is_per_caller(self):
         config = PangeaChatConfig(
             member_analytics_profiles_requests_per_burst=2,
             member_analytics_profiles_burst_duration_seconds=60,
         )
-        self.assertFalse(is_rate_limited("@a:home", config))
-        self.assertFalse(is_rate_limited("@a:home", config))
-        self.assertTrue(is_rate_limited("@a:home", config))
-        self.assertFalse(is_rate_limited("@b:home", config))
+        self.assertFalse(
+            is_rate_limited("member_analytics_profiles", "@a:home", config)
+        )
+        self.assertFalse(
+            is_rate_limited("member_analytics_profiles", "@a:home", config)
+        )
+        self.assertTrue(is_rate_limited("member_analytics_profiles", "@a:home", config))
+        self.assertFalse(
+            is_rate_limited("member_analytics_profiles", "@b:home", config)
+        )
 
 
 _BASE_CONFIG = {

@@ -6,6 +6,7 @@ from typing import Any, Union
 import requests
 
 from synapse_pangea_chat.config import PangeaChatConfig
+from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.room_code.constants import (
     ACCESS_CODE_JOIN_RULE_CONTENT_KEY,
     JOIN_RULE_CONTENT_KEY,
@@ -13,7 +14,6 @@ from synapse_pangea_chat.room_code.constants import (
     MEMBERSHIP_CONTENT_KEY,
     MEMBERSHIP_INVITE,
 )
-from synapse_pangea_chat.room_code.is_rate_limited import is_rate_limited
 
 from .base_e2e import BaseSynapseE2ETest
 
@@ -510,11 +510,11 @@ class TestE2E(BaseSynapseE2ETest):
             knock_with_code_burst_duration_seconds=5,
         )
         for _ in range(config.knock_with_code_requests_per_burst):
-            self.assertFalse(is_rate_limited(user_id, config))
+            self.assertFalse(is_rate_limited("knock_with_code", user_id, config))
             await asyncio.sleep(1)
-        self.assertTrue(is_rate_limited(user_id, config))
+        self.assertTrue(is_rate_limited("knock_with_code", user_id, config))
         await asyncio.sleep(config.knock_with_code_burst_duration_seconds + 1)
-        self.assertFalse(is_rate_limited(user_id, config))
+        self.assertFalse(is_rate_limited("knock_with_code", user_id, config))
 
     async def get_room_power_levels(self, room_id: str, access_token: str) -> dict:
         """Get the current power levels state for a room."""

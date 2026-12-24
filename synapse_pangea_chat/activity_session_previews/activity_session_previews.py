@@ -18,7 +18,7 @@ from twisted.web.resource import Resource
 from synapse_pangea_chat.activity_session_previews.get_activity_session_previews import (
     get_activity_session_previews,
 )
-from synapse_pangea_chat.room_preview.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.rate_limit import is_rate_limited
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -57,7 +57,7 @@ class ActivitySessionPreviews(Resource):
         try:
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("room_preview", requester_id, self._config):
                 respond_with_json(
                     request,
                     429,

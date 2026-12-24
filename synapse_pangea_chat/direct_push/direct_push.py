@@ -20,12 +20,12 @@ from twisted.web.http_headers import Headers
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.cms_http import cms_request
-from synapse_pangea_chat.direct_push.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.direct_push.types import (
     DeviceStatus,
     SendPushRequest,
     SendPushResponse,
 )
+from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import read_json_object
 
 if TYPE_CHECKING:
@@ -78,7 +78,7 @@ class DirectPush(Resource):
                 )
                 return
 
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("send_push", requester_id, self._config):
                 respond_with_json(
                     request, 429, {"error": "Rate limited"}, send_cors=True
                 )

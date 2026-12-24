@@ -4,16 +4,13 @@ import unittest
 
 from synapse_pangea_chat import PangeaChat
 from synapse_pangea_chat.config import PangeaChatConfig
-from synapse_pangea_chat.course_member_emails.is_rate_limited import (
-    is_rate_limited,
-    request_log,
-)
 from synapse_pangea_chat.course_member_emails.members import (
     COURSE_ADMIN_POWER_LEVEL,
     effective_power_levels,
     pick_email_per_user,
     visible_member_ids,
 )
+from synapse_pangea_chat.rate_limit import forget_requests, is_rate_limited
 
 
 def _is_mine(user_id: str) -> bool:
@@ -109,17 +106,17 @@ class TestPickEmailPerUser(unittest.TestCase):
 
 class TestRateLimit(unittest.TestCase):
     def setUp(self) -> None:
-        request_log.clear()
+        forget_requests()
 
     def test_limit_is_per_caller(self):
         config = PangeaChatConfig(
             course_member_emails_requests_per_burst=2,
             course_member_emails_burst_duration_seconds=60,
         )
-        self.assertFalse(is_rate_limited("@a:home", config))
-        self.assertFalse(is_rate_limited("@a:home", config))
-        self.assertTrue(is_rate_limited("@a:home", config))
-        self.assertFalse(is_rate_limited("@b:home", config))
+        self.assertFalse(is_rate_limited("course_member_emails", "@a:home", config))
+        self.assertFalse(is_rate_limited("course_member_emails", "@a:home", config))
+        self.assertTrue(is_rate_limited("course_member_emails", "@a:home", config))
+        self.assertFalse(is_rate_limited("course_member_emails", "@b:home", config))
 
 
 _BASE_CONFIG = {

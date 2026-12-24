@@ -12,8 +12,8 @@ from synapse_pangea_chat.notice_delivery.delivery_log import (
     DeliveryLog,
     DeliveryLogError,
 )
-from synapse_pangea_chat.notice_delivery.rate_limit import AdminRateLimiter
 from synapse_pangea_chat.notice_delivery.request import NoticeRequest
+from synapse_pangea_chat.rate_limit import AdminRateLimiter
 from tests.test_notice_delivery_unit import USER, _api, _config, _direct_push
 
 from . import notice_cms_stub
@@ -118,7 +118,7 @@ class TestContentValidation(unittest.TestCase):
     def test_admin_burst_and_refill(self):
         limiter = AdminRateLimiter(600, 100)
         with patch(
-            "synapse_pangea_chat.notice_delivery.rate_limit.time.monotonic",
+            "synapse_pangea_chat.rate_limit.time.monotonic",
             return_value=10,
         ):
             self.assertTrue(
@@ -127,7 +127,7 @@ class TestContentValidation(unittest.TestCase):
             self.assertTrue(limiter.is_rate_limited("operator"))
             self.assertFalse(limiter.is_rate_limited("other"))
         with patch(
-            "synapse_pangea_chat.notice_delivery.rate_limit.time.monotonic",
+            "synapse_pangea_chat.rate_limit.time.monotonic",
             return_value=11,
         ):
             self.assertTrue(

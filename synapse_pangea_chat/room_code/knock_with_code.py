@@ -27,7 +27,7 @@ Bearer auth. Body ``{"access_code": "<7 chars>"}``. Answers:
   as "code not found" (issue #197).
 - 503 ``ORG.PANGEA.CLAIM_RECOVERY_REQUIRED``: a requested course's claim
   could not complete; the reservation stays with the winning account.
-- 429: rate limited (``is_rate_limited``).
+- 429: rate limited per account (``knock_with_code_requests_per_burst``).
 
 Order matters: a private claim or an admin code is processed before the
 "already a member" shortcut, so a member can still be made an admin.
@@ -93,6 +93,7 @@ from synapse_pangea_chat.protected_refusal import (
     control_of,
     refusal_body,
 )
+from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.room_code.code_index import RoomCodeMatch
 from synapse_pangea_chat.room_code.code_lookup import rooms_for_code
@@ -103,7 +104,6 @@ from synapse_pangea_chat.room_code.get_inviter_user import (
 )
 from synapse_pangea_chat.room_code.instructor_access import is_joined_instructor
 from synapse_pangea_chat.room_code.invite_user_to_room import invite_user_to_room
-from synapse_pangea_chat.room_code.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.room_code.user_is_room_member import (
     get_user_room_membership,
 )
@@ -176,7 +176,7 @@ class KnockWithCode(Resource):
         try:
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("knock_with_code", requester_id, self._config):
                 respond_with_json(
                     request,
                     429,

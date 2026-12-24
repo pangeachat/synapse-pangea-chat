@@ -7,16 +7,14 @@ from synapse_pangea_chat.config import PangeaChatConfig
 from synapse_pangea_chat.find_user_by_email.find_user_by_email import (
     MAX_EMAIL_ADDRESS_LENGTH,
     normalise_address,
-)
-from synapse_pangea_chat.find_user_by_email.is_rate_limited import (
-    is_rate_limited,
-    request_log,
+    over_limit,
 )
 from synapse_pangea_chat.find_user_by_email.lookup import (
     EMAIL_MEDIUM,
     MAX_RESULTS,
     find_users_by_email_db,
 )
+from synapse_pangea_chat.rate_limit import forget_requests
 
 
 class TestNormaliseAddress(unittest.TestCase):
@@ -114,8 +112,8 @@ class TestFindUsersByEmailDb(unittest.IsolatedAsyncioTestCase):
 
 class TestIsRateLimited(unittest.TestCase):
     def setUp(self) -> None:
-        request_log.clear()
-        self.addCleanup(request_log.clear)
+        forget_requests()
+        self.addCleanup(forget_requests)
 
     def test_allows_up_to_the_burst_then_blocks(self):
         config = PangeaChatConfig(
@@ -125,8 +123,8 @@ class TestIsRateLimited(unittest.TestCase):
         caller = "@admin:my.domain.name"
 
         for _ in range(3):
-            self.assertFalse(is_rate_limited(caller, config))
-        self.assertTrue(is_rate_limited(caller, config))
+            self.assertFalse(over_limit(caller, config))
+        self.assertTrue(over_limit(caller, config))
 
     def test_limit_is_per_caller(self):
         config = PangeaChatConfig(
@@ -134,9 +132,9 @@ class TestIsRateLimited(unittest.TestCase):
             find_user_by_email_burst_duration_seconds=60,
         )
 
-        self.assertFalse(is_rate_limited("@admin_a:my.domain.name", config))
-        self.assertFalse(is_rate_limited("@admin_b:my.domain.name", config))
-        self.assertTrue(is_rate_limited("@admin_a:my.domain.name", config))
+        self.assertFalse(over_limit("@admin_a:my.domain.name", config))
+        self.assertFalse(over_limit("@admin_b:my.domain.name", config))
+        self.assertTrue(over_limit("@admin_a:my.domain.name", config))
 
     def test_an_exempt_caller_is_never_limited_and_no_one_else_is_exempt(self):
         config = PangeaChatConfig(
@@ -146,12 +144,12 @@ class TestIsRateLimited(unittest.TestCase):
         )
 
         for _ in range(50):
-            self.assertFalse(is_rate_limited("@bot:my.domain.name", config))
-        self.assertFalse(is_rate_limited("@admin:my.domain.name", config))
-        self.assertTrue(is_rate_limited("@admin:my.domain.name", config))
+            self.assertFalse(over_limit("@bot:my.domain.name", config))
+        self.assertFalse(over_limit("@admin:my.domain.name", config))
+        self.assertTrue(over_limit("@admin:my.domain.name", config))
         # exact IDs only: a lookalike on another server is limited as usual
-        self.assertFalse(is_rate_limited("@bot:other.name", config))
-        self.assertTrue(is_rate_limited("@bot:other.name", config))
+        self.assertFalse(over_limit("@bot:other.name", config))
+        self.assertTrue(over_limit("@bot:other.name", config))
 
 
 class TestExemptConfig(unittest.TestCase):

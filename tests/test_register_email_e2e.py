@@ -7,10 +7,7 @@ from typing import Any, List, Optional, cast
 import requests
 
 from synapse_pangea_chat.config import PangeaChatConfig
-from synapse_pangea_chat.register_email.is_rate_limited import (
-    is_rate_limited,
-    request_log,
-)
+from synapse_pangea_chat.rate_limit import forget_requests, is_rate_limited
 
 from .base_e2e import BaseSynapseE2ETest
 
@@ -646,7 +643,7 @@ class TestRegisterEmailRateLimit(BaseSynapseE2ETest):
     def setUp(self):
         super().setUp()
         # Clear rate limit state between tests
-        request_log.clear()
+        forget_requests()
 
     async def test_rate_limit_unit(self) -> None:
         """Unit test: IP-based rate limiter blocks after burst limit."""
@@ -656,8 +653,8 @@ class TestRegisterEmailRateLimit(BaseSynapseE2ETest):
             register_email_burst_duration_seconds=5,
         )
         for _ in range(config.register_email_requests_per_burst):
-            self.assertFalse(is_rate_limited(ip, config))
-        self.assertTrue(is_rate_limited(ip, config))
+            self.assertFalse(is_rate_limited("register_email", ip, config))
+        self.assertTrue(is_rate_limited("register_email", ip, config))
 
     async def test_rate_limit_window_expiry(self) -> None:
         """Unit test: Rate limit resets after burst duration."""
@@ -667,11 +664,11 @@ class TestRegisterEmailRateLimit(BaseSynapseE2ETest):
             register_email_burst_duration_seconds=2,
         )
         for _ in range(config.register_email_requests_per_burst):
-            self.assertFalse(is_rate_limited(ip, config))
-        self.assertTrue(is_rate_limited(ip, config))
+            self.assertFalse(is_rate_limited("register_email", ip, config))
+        self.assertTrue(is_rate_limited("register_email", ip, config))
 
         await asyncio.sleep(config.register_email_burst_duration_seconds + 1)
-        self.assertFalse(is_rate_limited(ip, config))
+        self.assertFalse(is_rate_limited("register_email", ip, config))
 
     async def test_rate_limit_different_ips(self) -> None:
         """Unit test: Different IPs have independent rate limit buckets."""
@@ -679,10 +676,10 @@ class TestRegisterEmailRateLimit(BaseSynapseE2ETest):
             register_email_requests_per_burst=1,
             register_email_burst_duration_seconds=60,
         )
-        self.assertFalse(is_rate_limited("10.0.0.1", config))
-        self.assertTrue(is_rate_limited("10.0.0.1", config))
+        self.assertFalse(is_rate_limited("register_email", "10.0.0.1", config))
+        self.assertTrue(is_rate_limited("register_email", "10.0.0.1", config))
         # Different IP is not rate limited
-        self.assertFalse(is_rate_limited("10.0.0.2", config))
+        self.assertFalse(is_rate_limited("register_email", "10.0.0.2", config))
 
     async def test_rate_limit_e2e(self) -> None:
         """E2E: Endpoint returns 429 after exceeding rate limit."""

@@ -656,7 +656,7 @@ synapse_pangea_chat/
 ├── config.py                    # Unified PangeaChatConfig
 ├── public_courses.py            # Public courses endpoint
 ├── get_public_courses.py        # Public courses query logic
-├── is_rate_limited.py           # Public courses rate limiter
+├── rate_limit.py                # The rate limiters every endpoint shares
 ├── types.py                     # Shared types
 ├── room_preview/                # Room preview module
 ├── room_code/                   # Room code module

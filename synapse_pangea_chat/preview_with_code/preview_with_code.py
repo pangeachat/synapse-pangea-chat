@@ -36,7 +36,7 @@ from twisted.web.resource import Resource
 
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
 from synapse_pangea_chat.preview_with_code.get_preview import get_room_preview_for_code
-from synapse_pangea_chat.preview_with_code.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.room_code.code_lookup import rooms_for_code
 from synapse_pangea_chat.room_code.instructor_access import is_joined_instructor
@@ -81,7 +81,7 @@ class PreviewWithCode(Resource):
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
 
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("preview_with_code", requester_id, self._config):
                 respond_with_json(
                     request,
                     429,

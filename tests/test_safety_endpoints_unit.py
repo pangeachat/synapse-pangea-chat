@@ -31,6 +31,7 @@ from synapse_pangea_chat.moderation.incidents import (
     SOURCE_REPORT,
     IncidentStore,
 )
+from synapse_pangea_chat.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.safety_incidents.handlers import (
     FORBIDDEN_READ,
     ReadHandler,
@@ -38,7 +39,6 @@ from synapse_pangea_chat.safety_incidents.handlers import (
 )
 from synapse_pangea_chat.safety_incidents.resources import (
     SafetyReport,
-    SlidingWindowLimit,
 )
 from synapse_pangea_chat.safety_incidents.startup import (
     STATEMENTS as STARTUP_STATEMENTS,
@@ -529,16 +529,6 @@ class TestReadIsCourseAdminsOnly(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 400, value)
 
 
-class TestRateLimit(unittest.TestCase):
-    def test_sliding_window(self) -> None:
-        limit = SlidingWindowLimit(2, 60)
-        self.assertFalse(limit.is_limited("@a:x", now=0))
-        self.assertFalse(limit.is_limited("@a:x", now=1))
-        self.assertTrue(limit.is_limited("@a:x", now=2))
-        self.assertFalse(limit.is_limited("@b:x", now=2), "callers share a budget")
-        self.assertFalse(limit.is_limited("@a:x", now=62))
-
-
 class TestConfig(unittest.TestCase):
     def test_defaults_and_validation(self) -> None:
         required = {"cms_base_url": "http://cms.invalid", "cms_service_api_key": "k"}
@@ -584,7 +574,11 @@ class TestReportNeverLogsTextOrReason(ReportCase):
         homeserver = SimpleNamespace(
             get_auth=lambda: SimpleNamespace(get_user_by_req=_auth)
         )
-        resource = SafetyReport(homeserver, self.handler, SlidingWindowLimit(100, 60))
+        resource = SafetyReport(
+            homeserver,
+            self.handler,
+            SlidingWindowRateLimiter(requests_per_burst=100, burst_duration_seconds=60),
+        )
         request = SimpleNamespace(content=io.BytesIO(body), args={})
 
         def _respond(_request: Any, status: int, payload: Any, send_cors: bool) -> None:

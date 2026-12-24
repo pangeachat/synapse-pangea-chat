@@ -15,7 +15,6 @@ from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from synapse.types import RoomID
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.analytics_push_suppression import (
@@ -28,6 +27,7 @@ from synapse_pangea_chat.blocked_join_gate import (
     set_membership,
 )
 from synapse_pangea_chat.joined_via import VIA_CLAIM
+from synapse_pangea_chat.matrix_ids import is_valid_room_id
 from synapse_pangea_chat.protected_refusal import (
     CONTROL_BY_FIELD,
     CONTROL_FIELD,
@@ -86,7 +86,7 @@ class AssignRoomMembership(Resource):
                 return
 
             room_id = body.get("room_id")
-            if not isinstance(room_id, str) or not self._is_valid_room_id(room_id):
+            if not isinstance(room_id, str) or not is_valid_room_id(room_id):
                 respond_with_json(
                     request,
                     400,
@@ -205,14 +205,6 @@ class AssignRoomMembership(Resource):
             via=via,
             ratelimit=ratelimit,
         )
-
-    def _is_valid_room_id(self, room_id: str) -> bool:
-        try:
-            RoomID.from_string(room_id)
-        # silent-ok: validation only - the caller answers 400 for an invalid id
-        except Exception:
-            return False
-        return True
 
     def _extract_user_ids(self, body: Any) -> list[str] | None:
         user_ids = body.get("user_ids")

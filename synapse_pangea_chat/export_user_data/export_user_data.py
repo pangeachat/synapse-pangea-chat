@@ -31,7 +31,7 @@ from twisted.web.resource import Resource
 from zope.interface import implementer
 
 from synapse_pangea_chat.cms_http import cms_request, service_headers
-from synapse_pangea_chat.export_user_data.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.scheduled_announcements.store import (
     ScheduledAnnouncementStore,
@@ -209,7 +209,7 @@ class ExportUserData(Resource):
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
 
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("export_user_data", requester_id, self._config):
                 respond_with_json(
                     request,
                     429,

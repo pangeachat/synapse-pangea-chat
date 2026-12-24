@@ -21,11 +21,8 @@ from synapse_pangea_chat.public_courses.get_public_courses import (
     InvalidCatalogParamError,
     get_public_courses,
 )
-from synapse_pangea_chat.public_courses.is_rate_limited import (
-    RateLimitError,
-    is_rate_limited,
-)
 from synapse_pangea_chat.public_courses.types import CourseFilters
+from synapse_pangea_chat.rate_limit import is_rate_limited
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.public_courses")
 
@@ -56,7 +53,14 @@ class PublicCourses(Resource):
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
 
-            is_rate_limited(requester_id, self._config)
+            if is_rate_limited("public_courses", requester_id, self._config):
+                respond_with_json(
+                    request,
+                    429,
+                    {"error": "Rate limited"},
+                    send_cors=True,
+                )
+                return
 
             control = await self.browse_refusal(requester_id)
             if control is not None:
@@ -140,14 +144,6 @@ class PublicCourses(Resource):
                 request,
                 200,
                 public_courses,
-                send_cors=True,
-            )
-        # silent-ok: rate limit answered 429 - the intended result
-        except RateLimitError:
-            respond_with_json(
-                request,
-                429,
-                {"error": "Rate limited"},
                 send_cors=True,
             )
         # silent-ok: the caller's bad cursor or filter, answered 400 (comment below)
