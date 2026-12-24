@@ -10,9 +10,8 @@ only key that signs them is this module's. So an admin asks for the link: the sa
 
 from __future__ import annotations
 
-import json
 import logging
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict
 
 from synapse.api.errors import (
     AuthError,
@@ -36,6 +35,7 @@ from synapse_pangea_chat.notice_delivery.common import (
 )
 from synapse_pangea_chat.notice_delivery.rate_limit import AdminRateLimiter
 from synapse_pangea_chat.notice_delivery.tokens import MILLISECONDS_PER_DAY, sign_token
+from synapse_pangea_chat.request_body import read_json_object
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -75,7 +75,7 @@ class MintUnsubscribeLink(Resource):
                     request, 429, {"error": "Rate limited"}, send_cors=True
                 )
                 return
-            body = self._parse_body(request)
+            body = read_json_object(request)
             user_id = body.get("user_id") if body is not None else None
             category = body.get("category") if body is not None else None
             if (
@@ -151,13 +151,3 @@ class MintUnsubscribeLink(Resource):
             ttl_ms=ttl_ms,
         )
         return 200, {"url": unsubscribe_url(base, token), "expires_at": now + ttl_ms}
-
-    @staticmethod
-    def _parse_body(request: SynapseRequest) -> Optional[Dict[str, Any]]:
-        try:
-            content = request.content.read()
-            parsed = json.loads(content) if content else {}
-        # silent-ok: malformed body - the caller answers 400
-        except (json.JSONDecodeError, ValueError):
-            return None
-        return parsed if isinstance(parsed, dict) else None

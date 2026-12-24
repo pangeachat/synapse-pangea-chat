@@ -57,7 +57,7 @@ from synapse_pangea_chat.protected_refusal import control_of
 from synapse_pangea_chat.public_courses.select_state_sender import (
     select_state_sender,
 )
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.room_code.get_inviter_user import (
     get_inviter_user,
     persist_without_auth_checks,

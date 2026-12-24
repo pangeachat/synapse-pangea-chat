@@ -30,8 +30,8 @@ from twisted.web.iweb import IBodyProducer
 from twisted.web.resource import Resource
 from zope.interface import implementer
 
-from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.export_user_data.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.scheduled_announcements.store import (
     ScheduledAnnouncementStore,
     announcement_view,

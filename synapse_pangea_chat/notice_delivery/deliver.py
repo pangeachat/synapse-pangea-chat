@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-import json
 import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, cast
@@ -69,6 +68,7 @@ from synapse_pangea_chat.notice_delivery.transport_claim import (
     PHASE_PENDING,
     TransportClaims,
 )
+from synapse_pangea_chat.request_body import read_json_object
 from synapse_pangea_chat.sentry_capture import capture_exception, capture_throttled
 
 if TYPE_CHECKING:
@@ -189,7 +189,7 @@ class DeliverNotice(Resource):
                 respond_with_json(request, 200, response, send_cors=True)
                 return
 
-            body = self._parse_body(request)
+            body = read_json_object(request)
             if body is None:
                 respond_with_json(
                     request, 400, {"error": "Invalid JSON"}, send_cors=True
@@ -233,16 +233,6 @@ class DeliverNotice(Resource):
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
-
-    @staticmethod
-    def _parse_body(request: SynapseRequest) -> Optional[Dict[str, Any]]:
-        try:
-            content = request.content.read()
-            parsed = json.loads(content) if content else {}
-        # silent-ok: malformed body - the caller answers 400
-        except (json.JSONDecodeError, ValueError):
-            return None
-        return parsed if isinstance(parsed, dict) else None
 
     @staticmethod
     def _validate(

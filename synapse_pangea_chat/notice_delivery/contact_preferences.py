@@ -49,7 +49,7 @@ from synapse_pangea_chat.notice_delivery.contact_refusal import (
     ContactRefusalUnavailable,
 )
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.sentry_capture import capture_message
 
 if TYPE_CHECKING:

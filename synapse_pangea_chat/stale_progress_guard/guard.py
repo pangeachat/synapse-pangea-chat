@@ -55,7 +55,7 @@ from twisted.web.resource import Resource
 from synapse_pangea_chat.migrate_course_can_dos.migrate_course_can_dos import (
     parse_can_do_map,
 )
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.sentry_capture import capture_exception
 from synapse_pangea_chat.stale_progress_guard.correct import (
     COURSE_MISSIONS,

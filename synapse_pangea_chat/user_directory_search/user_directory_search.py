@@ -9,7 +9,6 @@ LIMIT is applied *after* filtering rather than before.
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
@@ -26,6 +25,7 @@ from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.user_directory_search.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.user_directory_search.search_users import search_users_db
 
@@ -75,8 +75,8 @@ class UserDirectorySearch(Resource):
                 )
                 return
 
-            body = self._extract_body(request)
-            if body is None:
+            body = await extract_body_json(request)
+            if not isinstance(body, dict):
                 respond_with_json(
                     request,
                     400,
@@ -152,24 +152,3 @@ class UserDirectorySearch(Resource):
                 {"error": "Internal server error"},
                 send_cors=True,
             )
-
-    # ── Helpers ──────────────────────────────────────────────────────
-
-    @staticmethod
-    def _extract_body(request: SynapseRequest) -> dict | None:
-        content_type = request.getHeader("Content-Type")
-        if content_type is None:
-            return None
-        if not content_type.lower().strip().startswith("application/json"):
-            return None
-        try:
-            if request.content is None:
-                return None
-            raw = request.content.read()
-            parsed = json.loads(raw.decode("utf-8"))
-            if not isinstance(parsed, dict):
-                return None
-            return parsed
-        # silent-ok: any failure reading or parsing the body - the caller answers 400
-        except Exception:
-            return None

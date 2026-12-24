@@ -93,9 +93,9 @@ from synapse_pangea_chat.protected_refusal import (
     control_of,
     refusal_body,
 )
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.room_code.code_index import RoomCodeMatch
 from synapse_pangea_chat.room_code.code_lookup import rooms_for_code
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 from synapse_pangea_chat.room_code.get_inviter_user import (
     get_inviter_user,
     promote_user_to_admin,

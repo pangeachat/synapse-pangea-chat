@@ -9,9 +9,8 @@ first-time recipient. The bot calls this once per person per process.
 
 from __future__ import annotations
 
-import json
 import logging
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict
 
 from synapse.api.errors import (
     AuthError,
@@ -27,6 +26,7 @@ from twisted.web.resource import Resource
 
 from synapse_pangea_chat.notice_delivery.push_rule import ensure_bot_notice_push_rule
 from synapse_pangea_chat.notice_delivery.rate_limit import AdminRateLimiter
+from synapse_pangea_chat.request_body import read_json_object
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -64,7 +64,7 @@ class PrepareNotice(Resource):
                     request, 429, {"error": "Rate limited"}, send_cors=True
                 )
                 return
-            body = self._parse_body(request)
+            body = read_json_object(request)
             user_id = body.get("user_id") if body is not None else None
             if not isinstance(user_id, str) or not user_id.startswith("@"):
                 respond_with_json(
@@ -86,16 +86,6 @@ class PrepareNotice(Resource):
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
-
-    @staticmethod
-    def _parse_body(request: SynapseRequest) -> Optional[Dict[str, Any]]:
-        try:
-            content = request.content.read()
-            parsed = json.loads(content) if content else {}
-        # silent-ok: malformed body - the caller answers 400
-        except (json.JSONDecodeError, ValueError):
-            return None
-        return parsed if isinstance(parsed, dict) else None
 
     async def prepare(self, user_id: str) -> Dict[str, Any]:
         installed = False
