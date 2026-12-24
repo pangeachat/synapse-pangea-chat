@@ -337,10 +337,6 @@ async def wait_out_rate_limits(
     raise LimitExceededError(limiter_name=name, retry_after_ms=None)
 
 
-def _capture_exception(e: Exception) -> None:
-    capture_exception(e)
-
-
 class CourseDefaultChats:
     """The rule's hook and sync. One instance per Synapse process; the hook
     is registered only in the one that runs background tasks."""
@@ -425,7 +421,7 @@ class CourseDefaultChats:
                 event.room_id,
                 exc_info=True,
             )
-            _capture_exception(e)
+            capture_exception(e)
 
     def _in_background(
         self, what: str, func: Callable[..., Awaitable[Any]], *args: Any
@@ -990,7 +986,7 @@ class CourseDefaultChats:
         key = f"{chat_id}:{reason}"
         if apply and key not in self._reported_no_admin:
             self._reported_no_admin.add(key)
-            _capture_exception(NoChatAdminError(f"{chat_id}: {reason}"))
+            capture_exception(NoChatAdminError(f"{chat_id}: {reason}"))
 
     def _record_failure(
         self, report: ChatSyncReport, user_id: str, e: Exception, step: str
@@ -1019,7 +1015,7 @@ class CourseDefaultChats:
             report.chat_id,
             e,
         )
-        _capture_exception(e)
+        capture_exception(e)
         report.failed.append(
             {"user_id": user_id, "step": step, "error": f"{type(e).__name__}: {e}"}
         )
@@ -1130,7 +1126,7 @@ class SyncCourseDefaultChats(Resource):
             )
         except Exception as e:
             logger.warning("Error syncing course default chats", exc_info=True)
-            _capture_exception(e)
+            capture_exception(e)
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
@@ -1245,7 +1241,7 @@ class RecoverCourseDefaultChat(Resource):
             )
         except Exception as e:
             logger.warning("Error recovering a course default chat", exc_info=True)
-            _capture_exception(e)
+            capture_exception(e)
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )

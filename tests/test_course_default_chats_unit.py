@@ -264,7 +264,7 @@ class TestJoinRefusedByAControl(unittest.IsolatedAsyncioTestCase):
         with (
             patch(f"{MODULE}.server_initiated_join", AsyncMock(side_effect=join_error)),
             patch(f"{MODULE}.get_inviter_user", AsyncMock(return_value=inviter)),
-            patch(f"{MODULE}._capture_exception") as captured,
+            patch(f"{MODULE}.capture_exception") as captured,
         ):
             await syncer._join_member(CHAT, STUDENT, _admitting_chat(), report, True)
         return syncer, report, captured
@@ -324,7 +324,7 @@ class TestJoinRefusedByAControl(unittest.IsolatedAsyncioTestCase):
     async def test_a_power_change_refused_by_a_control_is_not_reported(self):
         syncer = _syncer()
         report = cdc.ChatSyncReport(chat_id=CHAT)
-        with patch(f"{MODULE}._capture_exception") as captured:
+        with patch(f"{MODULE}.capture_exception") as captured:
             syncer._record_failure(report, CO_TEACHER, _control_refusal(), "demote")
         captured.assert_not_called()
         self.assertEqual(report.failed, [])

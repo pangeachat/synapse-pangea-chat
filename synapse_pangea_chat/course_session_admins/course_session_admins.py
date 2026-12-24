@@ -54,11 +54,7 @@ from synapse_pangea_chat.room_code.instructor_access import (
     course_admins,
     is_joined_instructor,
 )
-
-try:
-    import sentry_sdk  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - sentry is optional at runtime
-    sentry_sdk = None
+from synapse_pangea_chat.sentry_capture import capture_exception
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.course_session_admins")
 
@@ -177,12 +173,6 @@ def mute_rule_conditions(room_id: str) -> List[Dict[str, str]]:
     return [{"kind": "event_match", "key": "room_id", "pattern": room_id}]
 
 
-def _capture_exception(e: Exception) -> None:
-    # Background work never reaches Synapse's request-level Sentry capture.
-    if sentry_sdk is not None:
-        sentry_sdk.capture_exception(e)
-
-
 class CourseSessionAdmins:
     """The hook and the joins. One instance per Synapse process."""
 
@@ -251,7 +241,7 @@ class CourseSessionAdmins:
                 event.room_id,
                 exc_info=True,
             )
-            _capture_exception(e)
+            capture_exception(e)
 
     async def join_admins(self, space_id: str, session_id: str) -> List[str]:
         """Join every admin of the course ``space_id`` to ``session_id`` when it
@@ -279,7 +269,7 @@ class CourseSessionAdmins:
                     session_id,
                     e,
                 )
-                _capture_exception(e)
+                capture_exception(e)
                 continue
             try:
                 await self._raise_to_invite_level(space_id, session_id, user_id)
@@ -291,7 +281,7 @@ class CourseSessionAdmins:
                     session_id,
                     e,
                 )
-                _capture_exception(e)
+                capture_exception(e)
         logger.info(
             "course_session_admins %s linked into %s: joined %s",
             session_id,
@@ -357,7 +347,7 @@ class CourseSessionAdmins:
                     space_id,
                     e,
                 )
-                _capture_exception(e)
+                capture_exception(e)
             logger.info(
                 "course_session_admins backfill of %s: %d/%d sessions, %d joins",
                 space_id,
@@ -644,7 +634,7 @@ class BackfillCourseSessionAdmins(Resource):
             )
         except Exception as e:
             logger.warning("Error backfilling course session admins", exc_info=True)
-            _capture_exception(e)
+            capture_exception(e)
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )

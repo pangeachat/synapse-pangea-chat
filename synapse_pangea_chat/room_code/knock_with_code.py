@@ -65,22 +65,6 @@ from synapse_pangea_chat.email_invite.course_claims import (
     CourseClaimStore,
 )
 from synapse_pangea_chat.email_invite.course_invitations import invitation_kind
-from synapse_pangea_chat.room_code.burn_admin_code import burn_admin_code
-from synapse_pangea_chat.room_code.constants import (
-    ERRCODE_BANNED_FROM_ROOM,
-    ERRCODE_CODE_NOT_FOUND,
-    ERRCODE_INVITE_FAILED,
-    MEMBERSHIP_BAN,
-    MEMBERSHIP_INVITE,
-    MEMBERSHIP_JOIN,
-)
-
-try:
-    import sentry_sdk  # type: ignore[import-not-found]
-# silent-ok: sentry-sdk is an optional Synapse extra; without it captures are no-ops (below)
-except ImportError:
-    # Sentry is an optional Synapse extra; without it captures are no-ops.
-    sentry_sdk = None
 from synapse_pangea_chat.joined_via import (
     VIA_CODE,
     VIA_INSTRUCTOR,
@@ -95,8 +79,17 @@ from synapse_pangea_chat.protected_refusal import (
 )
 from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
+from synapse_pangea_chat.room_code.burn_admin_code import burn_admin_code
 from synapse_pangea_chat.room_code.code_index import RoomCodeMatch
 from synapse_pangea_chat.room_code.code_lookup import rooms_for_code
+from synapse_pangea_chat.room_code.constants import (
+    ERRCODE_BANNED_FROM_ROOM,
+    ERRCODE_CODE_NOT_FOUND,
+    ERRCODE_INVITE_FAILED,
+    MEMBERSHIP_BAN,
+    MEMBERSHIP_INVITE,
+    MEMBERSHIP_JOIN,
+)
 from synapse_pangea_chat.room_code.get_inviter_user import (
     get_inviter_user,
     promote_user_to_admin,
@@ -107,6 +100,7 @@ from synapse_pangea_chat.room_code.invite_user_to_room import invite_user_to_roo
 from synapse_pangea_chat.room_code.user_is_room_member import (
     get_user_room_membership,
 )
+from synapse_pangea_chat.sentry_capture import capture_exception
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.room_code.knock_with_code"
@@ -116,14 +110,6 @@ logger = logging.getLogger(
 class ClaimPromotionFailed(Exception):
     """The claimer of a requested course could not be promoted; the claim is
     held for them and the admin code left unburned, so they can retry."""
-
-
-def _capture_exception(e: Exception) -> None:
-    # respond_with_json paths never propagate to Synapse's request-level
-    # Sentry capture, so failures this handler absorbs must be captured
-    # explicitly or they are invisible (issue #197).
-    if sentry_sdk is not None:
-        sentry_sdk.capture_exception(e)
 
 
 class KnockWithCode(Resource):
@@ -490,7 +476,7 @@ class KnockWithCode(Resource):
                     logger.warning(
                         f"Error sending knock with code to {match.room_id}: {e}"
                     )
-                    _capture_exception(e)
+                    capture_exception(e)
             if banned_rooms and not invited_rooms and not already_joined_rooms:
                 # The code was valid but every matched room has banned the
                 # user — a distinct failure, not a nonexistent code.
@@ -606,11 +592,11 @@ class KnockWithCode(Resource):
 
         except SynapseError as e:
             if e.code >= 500:
-                _capture_exception(e)
+                capture_exception(e)
             respond_with_json(request, e.code, e.error_dict(None), send_cors=True)
         except Exception as e:
             logger.warning(f"Error processing request: {e}")
-            _capture_exception(e)
+            capture_exception(e)
             respond_with_json(
                 request,
                 500,

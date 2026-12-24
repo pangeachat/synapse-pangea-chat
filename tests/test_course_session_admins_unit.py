@@ -378,7 +378,7 @@ class TestJoinAdminsRaisesEachJoinedAdmin(unittest.TestCase):
         module._raise_to_invite_level = AsyncMock(side_effect=RuntimeError("nope"))
         capture = Mock()
         with (
-            patch.object(course_session_admins, "_capture_exception", capture),
+            patch.object(course_session_admins, "capture_exception", capture),
             self.assertLogs(course_session_admins.logger, "WARNING") as logs,
         ):
             joined = asyncio.run(module.join_admins(SPACE, ROOM))
