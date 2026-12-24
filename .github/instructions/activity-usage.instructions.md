@@ -1,17 +1,17 @@
 ---
 applyTo: "synapse_pangea_chat/activity_usage/**"
-description: "The three reads that tell the CMS how each activity is used: whether any session room or course Can-Do list names it, and its play and completion totals across every session on the server."
+description: "The four reads that tell the CMS how activities and Can-Dos are used: whether any session room or course Can-Do list names an activity, whether any course names a Can-Do, and each activity's play and completion totals across every session on the server."
 ---
 
 # Activity usage (Synapse)
 
 ## Purpose
 
-Before deleting an activity, the CMS must know whether any session or any course's Can-Do list still names it. To rank activities on the CMS Review page, the team needs to know how often learners play and finish each one, and how they do. This module gives the CMS three reads over every session room on the server, with or without a course link. How the CMS uses them is the CMS [activity usage](https://github.com/pangeachat/cms/blob/main/.github/instructions/activity-usage.instructions.md) doc.
+Before deleting an activity, the CMS must know whether any session or any course's Can-Do list still names it. Before deleting a Can-Do, it must know whether any course still names it. To rank activities on the CMS Review page, the team needs to know how often learners play and finish each one, and how they do. This module gives the CMS four reads over every session room on the server, with or without a course link. How the CMS uses them is the CMS [activity usage](https://github.com/pangeachat/cms/blob/main/.github/instructions/activity-usage.instructions.md) doc.
 
 ## Who may call
 
-Only a server admin may call these reads, because they read rooms the caller is not in. They return activity ids, counts, sums and times. They never return a Matrix id, a room id, a room name or a message. The bot is never counted as a learner.
+Only a server admin may call these reads, because they read rooms the caller is not in. They return activity and Can-Do ids, counts, sums and times. They never return a Matrix id, a room id, a room name or a message. The bot is never counted as a learner.
 
 ## What is counted
 
@@ -34,9 +34,13 @@ This read takes one activity id and returns two counts. The CMS delete check cal
 
 It answers from the server's current state, so a session started or a list edited a minute ago counts. A failed read says so, and the CMS then refuses the delete.
 
-## Finding an activity's rooms
+## Read by Can-Do: is it in use?
 
-Synapse cannot find rooms by the activity their plan or Can-Do list names, so the module keeps its own list. Before every read, it updates the list from Synapse's record of state changes. When that record no longer reaches back far enough, it rebuilds the list from every room's plan and every course's Can-Do list.
+This read takes one Can-Do's CMS id and returns how many course spaces name it: shown in the Can-Do list, removed by the teacher (who can put it back), or holding pinned activities. It follows the same rules as the course lists above, and the CMS refuses the delete when the read fails.
+
+## Finding the rooms
+
+Synapse cannot find rooms by the activity or Can-Do their plan or Can-Do list names, so the module keeps its own list. Before every read, it updates the list from Synapse's record of state changes. When that record no longer reaches back far enough, it rebuilds the list from every room's plan and every course's Can-Do list.
 
 ## Read of changes since a cursor: the totals
 
