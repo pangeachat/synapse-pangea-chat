@@ -87,6 +87,12 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         self.assertEqual(body["activity_id"], activity)
         return body
 
+    def can_do_lists(self, token: str, can_do: str) -> int:
+        body = self.ok(self.call("can_do_in_use", token, {"can_do_id": can_do}))
+        self.assertEqual(set(body), {"can_do_id", "course_lists"}, body)
+        self.assertEqual(body["can_do_id"], can_do)
+        return body["course_lists"]
+
     def full_read(self, token: str) -> Dict[str, Dict[str, Any]]:
         found: Dict[str, Dict[str, Any]] = {}
         after: Optional[str] = None
@@ -242,8 +248,8 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
     async def test_only_a_server_admin_may_read(self) -> None:
         await self.setup_server()
         _, user = await self.new_user("user")
-        for path in ("in_use", "changes", "activities"):
-            params = {"activity_id": "a"}
+        for path in ("in_use", "can_do_in_use", "changes", "activities"):
+            params = {"activity_id": "a", "can_do_id": "a"}
             self.assertEqual(self.call(path, None, params).status_code, 401, path)
             refused = self.call(path, user, params)
             self.assertEqual(refused.status_code, 403, (path, refused.text))
@@ -829,6 +835,92 @@ class TestActivityUsageE2E(BaseSynapseE2ETest):
         self.assertEqual(self.course_lists(admin, pinned), 1)
         self.put(teacher, space, COURSE_LIST, "", {})
         self.assertEqual(self.course_lists(admin, pinned), 0)
+
+    async def test_a_can_do_counts_in_lists_shown_or_removed_and_in_pins(
+        self,
+    ) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        shown, removed, pinned, added = (
+            f"{k}-{self.tag}" for k in ("shown", "removed", "pinned", "added")
+        )
+        for can_do in (shown, removed, pinned, added):
+            self.assertEqual(self.can_do_lists(admin, can_do), 0)
+        # A Can-Do with no activities at all still counts.
+        content = course_list(
+            {"lo_id": shown, "activity_ids": []},
+            removed=[{"lo_id": removed, "activity_ids": [], "shown_count": 0}],
+        )
+        space = self.course_space(teacher, content)
+        self.course_space(teacher, content)
+        self.put(
+            teacher,
+            space,
+            "pangea.teacher_mode",
+            "",
+            {"enabled": True, "pinned_activities_by_objective": {pinned: [], shown: 3}},
+        )
+        # Named in one space's list and its pins, it is still one space.
+        self.assertEqual(self.can_do_lists(admin, shown), 2)
+        self.assertEqual(self.can_do_lists(admin, removed), 2)
+        self.assertEqual(self.can_do_lists(admin, pinned), 1)
+        # An edit a moment ago counts; what it dropped no longer does.
+        self.put(
+            teacher,
+            space,
+            COURSE_LIST,
+            "",
+            course_list({"lo_id": added, "activity_ids": []}, revision=2),
+        )
+        self.assertEqual(self.can_do_lists(admin, added), 1)
+        self.assertEqual(self.can_do_lists(admin, removed), 1)
+        # A malformed list still counts the Can-Dos in its shape.
+        self.put(
+            teacher,
+            space,
+            COURSE_LIST,
+            "",
+            {"version": 9, "missions": ["junk", {"lo_id": 4}, {"lo_id": removed}]},
+        )
+        self.assertEqual(self.can_do_lists(admin, removed), 2)
+        self.assertEqual(self.can_do_lists(admin, added), 0)
+        self.assertEqual(self.module_errors(), [])
+
+    async def test_a_can_do_in_a_space_everyone_left_counts_until_purged(
+        self,
+    ) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        can_do = f"left-can-do-{self.tag}"
+        space = self.course_space(
+            teacher, course_list({"lo_id": can_do, "activity_ids": []})
+        )
+        self.leave(teacher, space)
+        self.assertEqual(self.can_do_lists(admin, can_do), 1)
+        self.purge(admin, space)
+        self.assertEqual(self.can_do_lists(admin, can_do), 0)
+
+    async def test_a_server_with_only_the_activity_record_builds_the_can_dos(
+        self,
+    ) -> None:
+        await self.setup_server()
+        _, admin = await self.new_user("admin", admin=True)
+        _, teacher = await self.new_user("teacher")
+        can_do, activity = f"upgrade-{self.tag}", f"upgrade-activity-{self.tag}"
+        self.can_do_lists(admin, can_do)  # makes the tables
+        # As on the first read after an upgrade: the activity record exists,
+        # the Can-Do record has never been built.
+        with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM pangea_can_do_course_list")
+            cur.execute("DELETE FROM pangea_can_do_course_list_position")
+        self.course_space(
+            teacher, course_list({"lo_id": can_do, "activity_ids": [activity]})
+        )
+        # The activity read moves only its own position.
+        self.assertEqual(self.course_lists(admin, activity), 1)
+        self.assertEqual(self.can_do_lists(admin, can_do), 1)
 
     async def test_escapes_postgres_refuses_are_rewritten_and_no_other(
         self,
