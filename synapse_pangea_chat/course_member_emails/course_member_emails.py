@@ -35,13 +35,13 @@ from synapse.module_api import ModuleApi
 from synapse.types import RoomID
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.course_member_emails.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.course_member_emails.members import (
     COURSE_ADMIN_POWER_LEVEL,
     effective_power_levels,
     pick_email_per_user,
     visible_member_ids,
 )
+from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
@@ -78,7 +78,7 @@ class CourseMemberEmails(Resource):
             requester = await self._auth.get_user_by_req(request)
             caller_id = requester.user.to_string()
 
-            if is_rate_limited(caller_id, self._config):
+            if is_rate_limited("course_member_emails", caller_id, self._config):
                 respond_with_json(
                     request,
                     429,

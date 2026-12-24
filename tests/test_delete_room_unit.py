@@ -4,16 +4,16 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from synapse_pangea_chat import rate_limit
 from synapse_pangea_chat.config import PangeaChatConfig
-from synapse_pangea_chat.delete_room import is_rate_limited as rate_limit_module
 from synapse_pangea_chat.delete_room.cleanup_space_relationships import (
     cleanup_space_relationships,
 )
 from synapse_pangea_chat.delete_room.delete_room import DeleteRoom
-from synapse_pangea_chat.delete_room.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.delete_room.user_has_highest_power_level import (
     user_has_highest_power_level,
 )
+from synapse_pangea_chat.rate_limit import is_rate_limited
 
 USER = "@teacher:my.domain.name"
 OTHER = "@student:my.domain.name"
@@ -180,7 +180,7 @@ class TestLeavesThatFail(unittest.IsolatedAsyncioTestCase):
     async def delete(self, failures: dict[str, int]) -> list[str]:
         """Delete the room, with each of ``failures`` failing to leave that
         many times. Everyone who left, in order."""
-        rate_limit_module.request_log.clear()
+        rate_limit.forget_requests()
         self.tries: list[str] = []
         left: list[str] = []
 
@@ -245,31 +245,31 @@ class TestLeavesThatFail(unittest.IsolatedAsyncioTestCase):
 
 class TestIsRateLimited(unittest.TestCase):
     def setUp(self):
-        rate_limit_module.request_log.clear()
+        rate_limit.forget_requests()
         self.config = PangeaChatConfig(
             delete_room_requests_per_burst=3,
             delete_room_burst_duration_seconds=60,
         )
 
     def test_allows_up_to_burst_then_limits(self):
-        with patch.object(rate_limit_module.time, "time", return_value=1000.0):
+        with patch.object(rate_limit.time, "time", return_value=1000.0):
             for _ in range(3):
-                self.assertFalse(is_rate_limited(USER, self.config))
-            self.assertTrue(is_rate_limited(USER, self.config))
+                self.assertFalse(is_rate_limited("delete_room", USER, self.config))
+            self.assertTrue(is_rate_limited("delete_room", USER, self.config))
 
     def test_limit_is_per_user(self):
-        with patch.object(rate_limit_module.time, "time", return_value=1000.0):
+        with patch.object(rate_limit.time, "time", return_value=1000.0):
             for _ in range(3):
-                is_rate_limited(USER, self.config)
-            self.assertFalse(is_rate_limited(OTHER, self.config))
+                is_rate_limited("delete_room", USER, self.config)
+            self.assertFalse(is_rate_limited("delete_room", OTHER, self.config))
 
     def test_window_expiry_allows_again(self):
-        with patch.object(rate_limit_module.time, "time", return_value=1000.0):
+        with patch.object(rate_limit.time, "time", return_value=1000.0):
             for _ in range(3):
-                is_rate_limited(USER, self.config)
-            self.assertTrue(is_rate_limited(USER, self.config))
-        with patch.object(rate_limit_module.time, "time", return_value=1061.0):
-            self.assertFalse(is_rate_limited(USER, self.config))
+                is_rate_limited("delete_room", USER, self.config)
+            self.assertTrue(is_rate_limited("delete_room", USER, self.config))
+        with patch.object(rate_limit.time, "time", return_value=1061.0):
+            self.assertFalse(is_rate_limited("delete_room", USER, self.config))
 
 
 if __name__ == "__main__":

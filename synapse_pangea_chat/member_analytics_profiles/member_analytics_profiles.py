@@ -32,9 +32,7 @@ from synapse.module_api import ModuleApi
 from synapse.types import RoomID
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.member_analytics_profiles.is_rate_limited import (
-    is_rate_limited,
-)
+from synapse_pangea_chat.rate_limit import is_rate_limited
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -71,7 +69,7 @@ class MemberAnalyticsProfiles(Resource):
             requester = await self._auth.get_user_by_req(request)
             caller_id = requester.user.to_string()
 
-            if is_rate_limited(caller_id, self._config):
+            if is_rate_limited("member_analytics_profiles", caller_id, self._config):
                 respond_with_json(
                     request,
                     429,

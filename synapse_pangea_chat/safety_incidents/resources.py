@@ -7,8 +7,7 @@ helper, because that helper logs the raw body when it is not valid JSON - and
 a report's body carries the reporter's reason.
 """
 
-import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 from synapse.api.errors import (
     AuthError,
@@ -24,6 +23,7 @@ from twisted.web.resource import Resource
 
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
 from synapse_pangea_chat.moderation.log_safety import error_site, scrubbing_logger
+from synapse_pangea_chat.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.request_body import read_json
 from synapse_pangea_chat.safety_incidents.handlers import ReadHandler, ReportHandler
 
@@ -40,31 +40,10 @@ _INTERNAL = {"error": "Internal server error", "errcode": "M_UNKNOWN"}
 _MAX_BODY_BYTES = 64 * 1024
 
 
-class SlidingWindowLimit:
-    """At most `limit` calls per caller in any `window_seconds`."""
-
-    def __init__(self, limit: int, window_seconds: int) -> None:
-        self._limit = max(1, limit)
-        self._window = max(1, window_seconds)
-        self._log: Dict[str, List[float]] = {}
-
-    def is_limited(self, caller_id: str, now: Optional[float] = None) -> bool:
-        current = time.time() if now is None else now
-        recent = [
-            t for t in self._log.get(caller_id, []) if current - t <= self._window
-        ]
-        if len(recent) >= self._limit:
-            self._log[caller_id] = recent
-            return True
-        recent.append(current)
-        self._log[caller_id] = recent
-        return False
-
-
 class _Base(Resource):
     isLeaf = True
 
-    def __init__(self, homeserver: Any, limit: SlidingWindowLimit) -> None:
+    def __init__(self, homeserver: Any, limit: SlidingWindowRateLimiter) -> None:
         super().__init__()
         self._hs = homeserver
         self._auth = homeserver.get_auth()
@@ -94,7 +73,7 @@ class SafetyReport(_Base):
     """`POST /_synapse/client/pangea/v1/report`."""
 
     def __init__(
-        self, homeserver: Any, handler: ReportHandler, limit: SlidingWindowLimit
+        self, homeserver: Any, handler: ReportHandler, limit: SlidingWindowRateLimiter
     ) -> None:
         super().__init__(homeserver, limit)
         self._handler = handler
@@ -108,7 +87,7 @@ class SafetyReport(_Base):
             requester = await self._requester(request)
             if requester is None:
                 return
-            if self._limit.is_limited(requester.user.to_string()):
+            if self._limit.is_rate_limited(requester.user.to_string()):
                 respond_with_json(request, 429, _RATE_LIMITED, send_cors=True)
                 return
             status, payload = await self._handler.report(
@@ -126,7 +105,7 @@ class SafetyIncidents(_Base):
     """`GET /_synapse/client/pangea/v1/safety_incidents?space_id=`."""
 
     def __init__(
-        self, homeserver: Any, handler: ReadHandler, limit: SlidingWindowLimit
+        self, homeserver: Any, handler: ReadHandler, limit: SlidingWindowRateLimiter
     ) -> None:
         super().__init__(homeserver, limit)
         self._handler = handler
@@ -141,7 +120,7 @@ class SafetyIncidents(_Base):
             if requester is None:
                 return
             caller_id = requester.user.to_string()
-            if self._limit.is_limited(caller_id):
+            if self._limit.is_rate_limited(caller_id):
                 respond_with_json(request, 429, _RATE_LIMITED, send_cors=True)
                 return
             values = request.args.get(b"space_id") or []

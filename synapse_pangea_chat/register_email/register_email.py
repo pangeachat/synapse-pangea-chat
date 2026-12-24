@@ -26,7 +26,7 @@ from synapse_pangea_chat.name_checks.hook import (
     NameRefusedError,
 )
 from synapse_pangea_chat.name_checks.signup import username_refused
-from synapse_pangea_chat.register_email.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import read_json
 
 logger = logging.getLogger(
@@ -115,7 +115,7 @@ class RegisterEmailRequestToken(Resource):
 
             # --- Rate limit by IP (unauthenticated endpoint) ---
             ip = request.getClientAddress().host
-            if is_rate_limited(ip, self._config):
+            if is_rate_limited("register_email", ip, self._config):
                 respond_with_json(
                     request,
                     429,

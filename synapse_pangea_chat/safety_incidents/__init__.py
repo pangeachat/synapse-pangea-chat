@@ -14,11 +14,11 @@ from synapse.module_api import ModuleApi
 from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.moderation.incidents import IncidentStore
 from synapse_pangea_chat.moderation.recorder import ManagingCourses
+from synapse_pangea_chat.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.safety_incidents.handlers import ReadHandler, ReportHandler
 from synapse_pangea_chat.safety_incidents.resources import (
     SafetyIncidents,
     SafetyReport,
-    SlidingWindowLimit,
 )
 from synapse_pangea_chat.safety_incidents.startup import SafetyIncidentsStartup
 
@@ -44,9 +44,9 @@ def register_safety_incidents(
             ReportHandler(
                 homeserver, store, courses, managing_courses=managing_courses
             ),
-            SlidingWindowLimit(
-                config.safety_report_requests_per_burst,
-                config.safety_report_burst_duration_seconds,
+            SlidingWindowRateLimiter(
+                requests_per_burst=config.safety_report_requests_per_burst,
+                burst_duration_seconds=config.safety_report_burst_duration_seconds,
             ),
         ),
     )
@@ -55,9 +55,9 @@ def register_safety_incidents(
         resource=SafetyIncidents(
             homeserver,
             ReadHandler(homeserver, store),
-            SlidingWindowLimit(
-                config.safety_incidents_requests_per_burst,
-                config.safety_incidents_burst_duration_seconds,
+            SlidingWindowRateLimiter(
+                requests_per_burst=config.safety_incidents_requests_per_burst,
+                burst_duration_seconds=config.safety_incidents_burst_duration_seconds,
             ),
         ),
     )

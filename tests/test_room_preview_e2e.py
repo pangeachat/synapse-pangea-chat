@@ -8,7 +8,7 @@ import psycopg2
 import requests
 
 from synapse_pangea_chat.public_courses import _cache
-from synapse_pangea_chat.public_courses import request_log as rate_limit_log
+from synapse_pangea_chat.rate_limit import forget_requests
 
 from .base_e2e import BaseSynapseE2ETest
 
@@ -1742,7 +1742,7 @@ class TestRoomPreviewWithCourseList(RoomPreviewEndpointMixin, BaseSynapseE2ETest
 class TestPublicCourses(BaseSynapseE2ETest):
     async def test_public_courses_endpoint_returns_public_course(self):
         _cache.clear()
-        rate_limit_log.clear()
+        forget_requests()
 
         await self.homeserver(synapse_config_overrides=ROOMDIRECTORY_CONFIG)
 
@@ -1892,7 +1892,7 @@ class TestPublicCourses(BaseSynapseE2ETest):
     async def test_public_courses_endpoint_includes_course_id(self):
         """Test that the public courses endpoint includes course_id from pangea.course_plan content.uuid"""
         _cache.clear()
-        rate_limit_log.clear()
+        forget_requests()
 
         await self.homeserver(synapse_config_overrides=ROOMDIRECTORY_CONFIG)
 
@@ -2020,7 +2020,7 @@ class TestPublicCourses(BaseSynapseE2ETest):
         unfiltered result.
         """
         _cache.clear()
-        rate_limit_log.clear()
+        forget_requests()
 
         await self.homeserver(synapse_config_overrides=ROOMDIRECTORY_CONFIG)
 
@@ -2125,7 +2125,7 @@ class TestPublicCourses(BaseSynapseE2ETest):
         (name, topic, course_id, etc.) still work.
         """
         _cache.clear()
-        rate_limit_log.clear()
+        forget_requests()
 
         await self.homeserver(synapse_config_overrides=ROOMDIRECTORY_CONFIG)
 

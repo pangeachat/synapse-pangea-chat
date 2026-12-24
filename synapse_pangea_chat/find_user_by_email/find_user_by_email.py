@@ -28,8 +28,8 @@ from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.find_user_by_email.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.find_user_by_email.lookup import find_users_by_email_db
+from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
@@ -63,6 +63,14 @@ def normalise_address(raw: object) -> Optional[str]:
     return address
 
 
+def over_limit(user_id: str, config: PangeaChatConfig) -> bool:
+    # An exempt caller is named exactly in config; the endpoint's server-admin
+    # check still applies to it.
+    if user_id in config.find_user_by_email_rate_limit_exempt_user_ids:
+        return False
+    return is_rate_limited("find_user_by_email", user_id, config)
+
+
 class FindUserByEmail(Resource):
     isLeaf = True
 
@@ -82,7 +90,7 @@ class FindUserByEmail(Resource):
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
 
-            if is_rate_limited(requester_id, self._config):
+            if over_limit(requester_id, self._config):
                 respond_with_json(
                     request, 429, {"error": "Rate limited"}, send_cors=True
                 )
