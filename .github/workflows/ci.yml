@@ -7,6 +7,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run it replaces. Every other run
+# gets a group of its own, because a shared group also drops waiting runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check-code-style:
     name: Check code style
