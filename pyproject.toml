@@ -70,7 +70,7 @@ synapse_pangea_chat = [
 [tool.setuptools_scm]
 
 [tool.mypy]
-files = ["synapse_pangea_chat", "tests"]
+files = ["synapse_pangea_chat", "tests", "scripts"]
 disable_error_code = ["import-untyped", "no-untyped-call", "attr-defined"]
 strict = false
 
