@@ -521,11 +521,15 @@ class CourseShare:
         requester = create_requester(
             room.student, authenticated_entity=self._api.server_name
         )
+        # The room's newest event, named here: left out, Synapse looks it up
+        # through a method only the main process's store has, and both the
+        # follower and the analytics forwarder run on a worker.
+        newest = (await self._main.get_prev_events_for_room(room.room_id))[0]
         with module_write():
             await self._events.create_and_send_new_client_events(
                 requester,
                 room.room_id,
-                None,
+                newest,
                 [
                     {
                         "type": COURSE_SHARE,
