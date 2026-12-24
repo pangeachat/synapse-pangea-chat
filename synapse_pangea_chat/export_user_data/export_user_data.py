@@ -30,6 +30,7 @@ from twisted.web.iweb import IBodyProducer
 from twisted.web.resource import Resource
 from zope.interface import implementer
 
+from synapse_pangea_chat.cms_http import cms_request, service_headers
 from synapse_pangea_chat.export_user_data.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.scheduled_announcements.store import (
@@ -46,6 +47,10 @@ logger = logging.getLogger("synapse.module.synapse_pangea_chat.export_user_data"
 SCHEDULE_TABLE = "pangea_export_user_data_schedule"
 VALID_ACTIONS = {"schedule", "cancel", "force", "status"}
 CMS_AUTH_COLLECTION = "service-users"
+CMS_MAX_BODY_BYTES = 1_000_000
+CMS_BODY_TIMEOUT_SECONDS = 30
+# Generous: an export carries the person's uploaded media.
+CMS_UPLOAD_TIMEOUT_SECONDS = 600
 
 # A scheduled export is retried at most this many times before the schedule
 # is dropped as terminally failed.
@@ -434,27 +439,12 @@ class ExportUserData(Resource):
     async def _upload_to_cms(self, user_id: str, zip_bytes: bytes) -> None:
         cms_base_url = self._config.cms_base_url
         cms_api_key = self._config.cms_service_api_key
-        cms_record_id: str | None = None
         try:
-            cms_record_id = await self._cms_create_export_record(
+            await self._cms_create_export_record(
                 user_id, zip_bytes, cms_base_url, cms_api_key
             )
         except Exception as e:
             logger.warning("CMS upload failed for %s: %s", user_id, e)
-            if cms_record_id:
-                try:
-                    await self._cms_update_export_status(
-                        cms_record_id,
-                        "failed",
-                        cms_base_url,
-                        cms_api_key,
-                        error=f"Export failed for {user_id}",
-                    )
-                except Exception as cms_err:
-                    logger.warning(
-                        "Failed to update CMS export status to failed: %s",
-                        cms_err,
-                    )
 
     async def _build_export_zip(
         self, user_id: str, export_data: Dict[str, Any]
@@ -510,10 +500,12 @@ class ExportUserData(Resource):
         cms_base_url: str,
         cms_api_key: str,
     ) -> str:
-        from twisted.internet import reactor
         from twisted.web.client import Agent, readBody
         from twisted.web.http_headers import Headers
 
+        reactor = self._api._hs.get_reactor()
+        # Not the shared client: it gives up 60 seconds after the request starts,
+        # and a large export may take longer to send.
         agent = Agent(reactor)
         cms_matrix_user_id = await self._cms_resolve_matrix_user_id(
             user_id, cms_base_url, cms_api_key
@@ -541,29 +533,30 @@ class ExportUserData(Resource):
             ],
         )
 
+        sending = agent.request(
+            b"POST",
+            f"{cms_base_url}/api/user-exports".encode("utf-8"),
+            Headers(
+                {
+                    b"Content-Type": [
+                        f"multipart/form-data; boundary={boundary.decode()}".encode(
+                            "utf-8"
+                        )
+                    ],
+                    b"Authorization": [
+                        f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode("utf-8")
+                    ],
+                }
+            ),
+            cast(IBodyProducer, _BytesProducer(multipart_body)),
+        )
         response = await make_deferred_yieldable(
-            agent.request(
-                b"POST",
-                f"{cms_base_url}/api/user-exports".encode("utf-8"),
-                Headers(
-                    {
-                        b"Content-Type": [
-                            f"multipart/form-data; boundary={boundary.decode()}".encode(
-                                "utf-8"
-                            )
-                        ],
-                        b"Authorization": [
-                            f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode(
-                                "utf-8"
-                            )
-                        ],
-                    }
-                ),
-                cast(IBodyProducer, _BytesProducer(multipart_body)),
-            )
+            sending.addTimeout(CMS_UPLOAD_TIMEOUT_SECONDS, reactor)
         )
 
-        resp_body = await make_deferred_yieldable(readBody(response))
+        resp_body = await make_deferred_yieldable(
+            readBody(response).addTimeout(CMS_BODY_TIMEOUT_SECONDS, reactor)
+        )
         if response.code >= 400:
             raise RuntimeError(
                 f"CMS create export record failed ({response.code}): "
@@ -617,37 +610,19 @@ class ExportUserData(Resource):
     async def _cms_resolve_matrix_user_id(
         self, user_id: str, cms_base_url: str, cms_api_key: str
     ) -> str:
-        from twisted.internet import reactor
-        from twisted.web.client import Agent, readBody
-        from twisted.web.http_headers import Headers
-
-        agent = Agent(reactor)
-        encoded_user_id = quote(user_id, safe="")
-
-        response = await make_deferred_yieldable(
-            agent.request(
-                b"GET",
-                (
-                    f"{cms_base_url}/api/matrix-users"
-                    f"?where[username][equals]={encoded_user_id}&limit=1"
-                ).encode("utf-8"),
-                Headers(
-                    {
-                        b"Authorization": [
-                            f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode(
-                                "utf-8"
-                            )
-                        ],
-                    }
-                ),
-                None,
-            )
+        code, resp_body = await cms_request(
+            self._api.http_client,
+            "GET",
+            f"{cms_base_url}/api/matrix-users"
+            f"?where[username][equals]={quote(user_id, safe='')}&limit=1",
+            service_headers(cms_api_key),
+            max_bytes=CMS_MAX_BODY_BYTES,
+            timeout_seconds=CMS_BODY_TIMEOUT_SECONDS,
+            reactor=self._api._hs.get_reactor(),
         )
-
-        resp_body = await make_deferred_yieldable(readBody(response))
-        if response.code >= 400:
+        if code >= 400:
             raise RuntimeError(
-                f"CMS matrix-user lookup failed ({response.code}): "
+                f"CMS matrix-user lookup failed ({code}): "
                 f"{resp_body.decode('utf-8', errors='replace')}"
             )
 
@@ -663,49 +638,6 @@ class ExportUserData(Resource):
             )
 
         return matrix_user_id
-
-    async def _cms_update_export_status(
-        self,
-        record_id: str,
-        status: str,
-        cms_base_url: str,
-        cms_api_key: str,
-        error: str | None = None,
-    ) -> None:
-        from twisted.internet import reactor
-        from twisted.web.client import Agent, readBody
-        from twisted.web.http_headers import Headers
-
-        agent = Agent(reactor)
-        payload: Dict[str, Any] = {"status": status}
-        if error is not None:
-            payload["error"] = error
-        body_bytes = json.dumps(payload).encode("utf-8")
-
-        response = await make_deferred_yieldable(
-            agent.request(
-                b"PATCH",
-                f"{cms_base_url}/api/user-exports/{record_id}".encode("utf-8"),
-                Headers(
-                    {
-                        b"Content-Type": [b"application/json"],
-                        b"Authorization": [
-                            f"{CMS_AUTH_COLLECTION} API-Key {cms_api_key}".encode(
-                                "utf-8"
-                            )
-                        ],
-                    }
-                ),
-                cast(IBodyProducer, _BytesProducer(body_bytes)),
-            )
-        )
-
-        resp_body = await make_deferred_yieldable(readBody(response))
-        if response.code >= 400:
-            raise RuntimeError(
-                f"CMS update export status failed ({response.code}): "
-                f"{resp_body.decode('utf-8', errors='replace')}"
-            )
 
     # ---- Schedule table operations ----
 

@@ -1,6 +1,6 @@
 """One way to call the Payload CMS from the module: the service-users API key,
 a bounded body, and an optional timeout. Callers keep their own error types
-and decide what a status code means."""
+and decide what a status code means. `direct_push` calls Sygnal through it too."""
 
 from __future__ import annotations
 

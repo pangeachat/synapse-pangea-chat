@@ -1,8 +1,12 @@
 import unittest
+import unittest.mock
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from synapse.api.errors import StoreError
+from twisted.internet import defer
+from twisted.internet.task import Clock
 from twisted.web.iweb import IBodyProducer
 from zope.interface.verify import verifyObject
 
@@ -320,6 +324,31 @@ class TestProcessScheduledExportsRetries(unittest.IsolatedAsyncioTestCase):
         await handler._process_scheduled_exports()
 
         self.assertEqual(handler._export_user_now.await_count, 2)
+
+
+class TestCmsUploadDeadline(unittest.TestCase):
+    def test_a_cms_that_never_answers_ends_the_upload(self):
+        clock = Clock()
+        resource = ExportUserData.__new__(ExportUserData)
+        resource._api = MagicMock()
+        resource._api._hs.get_reactor.return_value = clock
+        resource._cms_resolve_matrix_user_id = AsyncMock(return_value="1")
+        agent = MagicMock()
+        agent.request.return_value = defer.Deferred()
+        failures: list[Any] = []
+
+        with unittest.mock.patch("twisted.web.client.Agent", return_value=agent):
+            upload = defer.ensureDeferred(
+                resource._cms_create_export_record(
+                    "@a:test", b"zip", "http://cms.test", "key"
+                )
+            )
+            upload.addErrback(failures.append)
+            clock.advance(export_module.CMS_UPLOAD_TIMEOUT_SECONDS - 1)
+            self.assertEqual(failures, [])
+            clock.advance(2)
+
+        self.assertIsInstance(failures[0].value, defer.TimeoutError)
 
 
 class TestBytesProducerContract(unittest.TestCase):
