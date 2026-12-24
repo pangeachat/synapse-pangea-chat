@@ -11,6 +11,9 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
 from unittest import mock
 
 from synapse.api.errors import Codes, SynapseError
+from synapse.app.generic_worker import GenericWorkerStore
+from synapse.handlers import message
+from synapse.handlers.message import EventCreationHandler
 
 from synapse_pangea_chat.course_share.follower import (
     CourseShareFollower,
@@ -186,6 +189,70 @@ class TestWritingARecord(unittest.IsolatedAsyncioTestCase):
         self.managing = {COURSE}
         await self.share.graduated(COURSE, STUDENT, 10)
         self.assertEqual(self.records[COURSE], Share(MANAGED))
+
+
+class TestSendingFromAWorker(unittest.IsolatedAsyncioTestCase):
+    """The follower and the analytics forwarder write records on a background
+    worker. Its store lacks some of what the main process's has, and the E2E
+    tests run one process, so here Synapse's own send runs on a stand-in that
+    has the methods of the real worker store and no others."""
+
+    async def test_the_records_are_sent_after_the_newest_event(self) -> None:
+        store = mock.MagicMock(spec=GenericWorkerStore)
+        # Newest first, as Synapse answers.
+        store.get_prev_events_for_room.return_value = ["$newest", "$older"]
+        events: Any = EventCreationHandler.__new__(EventCreationHandler)
+        events.store = store
+        events.hs = mock.MagicMock()
+        events._storage_controllers = mock.MagicMock()
+        state = events._storage_controllers.state
+        state.get_state_group_for_events = mock.AsyncMock(
+            side_effect=lambda event_ids: dict.fromkeys(event_ids, 1)
+        )
+        state.get_state_ids_for_group = mock.AsyncMock(return_value={})
+        sent: List[Tuple[str, Any, List[str]]] = []
+
+        async def create_event(**made: Any) -> Tuple[Any, Any]:
+            fields = made["event_dict"]
+            sent.append(
+                (fields["state_key"], fields["content"], made["prev_event_ids"])
+            )
+            return (
+                SimpleNamespace(
+                    event_id=f"$sent{len(sent)}",
+                    depth=len(sent),
+                    type=fields["type"],
+                    state_key=fields["state_key"],
+                    is_state=lambda: True,
+                ),
+                None,
+            )
+
+        events.create_event = create_event
+        events.handle_new_client_event = mock.AsyncMock()
+
+        share: Any = CourseShare.__new__(CourseShare)
+        share._api = SimpleNamespace(server_name="hs")
+        share._main, share._events = store, events
+        with mock.patch.object(
+            message.UnpersistedEventContext,
+            "batch_persist_unpersisted_contexts",
+            mock.AsyncMock(return_value=[]),
+        ):
+            await share._send(
+                StudentRoom(ROOM, STUDENT, True, "es", {}),
+                {COURSE: Share(ALLOWED), OTHER_COURSE: ENDED},
+            )
+
+        # One batch, each after the one before it.
+        self.assertEqual(
+            sent,
+            [
+                (COURSE, {"by": "allowed"}, ["$newest"]),
+                (OTHER_COURSE, {}, ["$sent1"]),
+            ],
+        )
+        events.handle_new_client_event.assert_awaited_once()
 
 
 class TestAReturningAdmin(unittest.IsolatedAsyncioTestCase):
