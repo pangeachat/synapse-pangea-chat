@@ -16,7 +16,6 @@ or an exception's message.
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import secrets
@@ -49,6 +48,7 @@ from twisted.internet.error import ConnectError, DNSLookupError
 from twisted.mail.smtp import SMTPClientError, SMTPConnectError, SMTPDeliveryError
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat import request_body
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.protected_refusal import refusal_body
 from synapse_pangea_chat.sentry_capture import capture_throttled
@@ -760,14 +760,7 @@ async def guarded(name: str, call: Callable[[], Awaitable[Result]]) -> Result:
 
 def read_json(request: SynapseRequest) -> Any:
     """The body as JSON, or None. Never logs it: it carries addresses."""
-    try:
-        raw = request.content.read(_MAX_BODY_BYTES + 1)
-        if len(raw) > _MAX_BODY_BYTES:
-            return None
-        return json.loads(raw.decode("utf-8"))
-    # silent-ok: an unreadable body is answered 400, and must not reach a log
-    except Exception:
-        return None
+    return request_body.read_json(request, _MAX_BODY_BYTES)
 
 
 def _read_query(request: SynapseRequest) -> Dict[str, Any]:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import random
 from typing import TYPE_CHECKING, Optional
@@ -28,6 +27,7 @@ from synapse_pangea_chat.name_checks.hook import (
 )
 from synapse_pangea_chat.name_checks.signup import username_refused
 from synapse_pangea_chat.register_email.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.request_body import read_json
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.register_email.register_email"
@@ -80,7 +80,7 @@ class RegisterEmailRequestToken(Resource):
 
     async def _async_render_POST(self, request: SynapseRequest):
         try:
-            body = self._extract_body_json(request)
+            body = read_json(request)
             if not isinstance(body, dict):
                 respond_with_json(
                     request,
@@ -299,11 +299,3 @@ class RegisterEmailRequestToken(Resource):
                 {"errcode": "M_UNKNOWN", "error": "Internal server error"},
                 send_cors=True,
             )
-
-    def _extract_body_json(self, request: SynapseRequest):
-        try:
-            body = request.content.read()
-            return json.loads(body.decode("utf-8"))
-        # silent-ok: any failure reading or parsing the body - the caller answers 400
-        except Exception:
-            return None

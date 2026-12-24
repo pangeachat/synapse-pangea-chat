@@ -49,7 +49,7 @@ from synapse_pangea_chat.public_courses.select_state_sender import (
     select_state_sender,
 )
 from synapse_pangea_chat.push_rules_writer import push_rules_writer, writes_push_rules
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.room_code.instructor_access import (
     course_admins,
     is_joined_instructor,

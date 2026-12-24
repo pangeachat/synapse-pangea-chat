@@ -94,7 +94,7 @@ from synapse_pangea_chat.migrate_course_can_dos.migrate_course_can_dos import (
     parse_can_do_map,
 )
 from synapse_pangea_chat.migrate_course_can_dos.report import report, report_failure
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.request_body import extract_body_json
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.migrate_course_can_dos.course_progress"

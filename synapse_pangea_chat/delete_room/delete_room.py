@@ -25,13 +25,13 @@ from synapse_pangea_chat.delete_room.constants import (
     ROOM_DELETED_CONTENT_KEY,
     ROOM_DELETED_REASON,
 )
-from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.delete_room.get_room_members import get_room_members
 from synapse_pangea_chat.delete_room.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.delete_room.user_has_highest_power_level import (
     user_has_highest_power_level,
 )
 from synapse_pangea_chat.joined_via import module_write
+from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig

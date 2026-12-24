@@ -39,7 +39,7 @@ from twisted.web.resource import Resource
 from synapse_pangea_chat.email_pushers import remove_email_pushers
 from synapse_pangea_chat.find_user_by_email.find_user_by_email import normalise_address
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig

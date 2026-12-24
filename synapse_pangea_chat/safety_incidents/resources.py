@@ -7,7 +7,6 @@ helper, because that helper logs the raw body when it is not valid JSON - and
 a report's body carries the reporter's reason.
 """
 
-import json
 import time
 from typing import Any, Dict, List, Optional
 
@@ -25,6 +24,7 @@ from twisted.web.resource import Resource
 
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
 from synapse_pangea_chat.moderation.log_safety import error_site, scrubbing_logger
+from synapse_pangea_chat.request_body import read_json
 from synapse_pangea_chat.safety_incidents.handlers import ReadHandler, ReportHandler
 
 logger = scrubbing_logger(
@@ -59,23 +59,6 @@ class SlidingWindowLimit:
         recent.append(current)
         self._log[caller_id] = recent
         return False
-
-
-def _read_json(request: SynapseRequest) -> Any:
-    """The body as JSON, or None. Never logs it.
-
-    Parsed here rather than through Synapse's servlet helper, which logs a
-    malformed body - and a report's body carries the reporter's reason.
-    """
-    try:
-        raw = request.content.read(_MAX_BODY_BYTES + 1)
-        if len(raw) > _MAX_BODY_BYTES:
-            return None
-        return json.loads(raw.decode("utf-8"))
-    # silent-ok: an unreadable body is answered 400 by the caller, and its
-    # content is the one thing that must not reach a log.
-    except Exception:
-        return None
 
 
 class _Base(Resource):
@@ -129,7 +112,7 @@ class SafetyReport(_Base):
                 respond_with_json(request, 429, _RATE_LIMITED, send_cors=True)
                 return
             status, payload = await self._handler.report(
-                requester.user, _read_json(request)
+                requester.user, read_json(request, _MAX_BODY_BYTES)
             )
             if status == 200:
                 logger.info("safety report recorded as %s", payload["incident_id"])

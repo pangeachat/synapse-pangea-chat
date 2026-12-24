@@ -105,7 +105,7 @@ from synapse_pangea_chat.email_invite.course_missions import (
     COURSE_MISSIONS_STATE_EVENT_TYPE,
 )
 from synapse_pangea_chat.migrate_course_can_dos.report import report, report_failure
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.room_code.instructor_access import (
     joined_local_instructors,
     user_power,

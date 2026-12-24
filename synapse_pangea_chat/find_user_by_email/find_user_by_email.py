@@ -30,7 +30,7 @@ from twisted.web.resource import Resource
 
 from synapse_pangea_chat.find_user_by_email.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.find_user_by_email.lookup import find_users_by_email_db
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig

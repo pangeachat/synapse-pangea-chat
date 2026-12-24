@@ -20,7 +20,6 @@ from synapse.module_api import ModuleApi
 from synapse.types import create_requester
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.delete_user.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.delete_user.only_teacher import (
     DELETE_LOCK_KEY,
@@ -30,6 +29,7 @@ from synapse_pangea_chat.delete_user.only_teacher import (
     OnlyTeacherRefused,
     courses_only_taught_by,
 )
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.schema_lock import lock_schema
 
 if TYPE_CHECKING:

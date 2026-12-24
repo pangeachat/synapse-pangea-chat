@@ -35,7 +35,7 @@ from synapse_pangea_chat.protected_refusal import (
     control_by,
     control_of,
 )
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
