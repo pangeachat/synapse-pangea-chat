@@ -33,8 +33,7 @@ def _make_handler() -> ExportUserData:
     clock.time_msec.return_value = 1_000_000
     api._hs.get_clock.return_value = clock
     handler = ExportUserData(api, PangeaChatConfig(), MagicMock())
-    handler._ensure_schedule_table = AsyncMock()  # type: ignore[method-assign]
-    handler._upsert_schedule = AsyncMock()  # type: ignore[method-assign]
+    handler._schedule = AsyncMock()
     handler._export_user_now = AsyncMock()  # type: ignore[method-assign]
     return handler
 
@@ -246,38 +245,38 @@ class TestMultipartCmsUploadContract(unittest.TestCase):
 class TestProcessScheduledExportsRetries(unittest.IsolatedAsyncioTestCase):
     async def test_success_does_not_reschedule(self):
         handler = _make_handler()
-        handler._claim_due_schedules = AsyncMock(return_value=[_schedule()])
+        handler._schedule.claim_due = AsyncMock(return_value=[_schedule()])
 
         await handler._process_scheduled_exports()
 
         handler._export_user_now.assert_awaited_once()
-        handler._upsert_schedule.assert_not_awaited()
+        handler._schedule.upsert.assert_not_awaited()
 
     async def test_transient_failure_reschedules_with_incremented_attempts(self):
         handler = _make_handler()
-        handler._claim_due_schedules = AsyncMock(return_value=[_schedule(attempts=1)])
+        handler._schedule.claim_due = AsyncMock(return_value=[_schedule(attempts=1)])
         handler._export_user_now = AsyncMock(side_effect=RuntimeError("boom"))
 
         await handler._process_scheduled_exports()
 
-        handler._upsert_schedule.assert_awaited_once()
-        kwargs = handler._upsert_schedule.await_args.kwargs
+        handler._schedule.upsert.assert_awaited_once()
+        kwargs = handler._schedule.upsert.await_args.kwargs
         self.assertEqual(kwargs["user_id"], "@ghost:my.domain.name")
         self.assertEqual(kwargs["attempts"], 2)
 
     async def test_transient_failure_preserves_original_requester(self):
         handler = _make_handler()
-        handler._claim_due_schedules = AsyncMock(return_value=[_schedule()])
+        handler._schedule.claim_due = AsyncMock(return_value=[_schedule()])
         handler._export_user_now = AsyncMock(side_effect=RuntimeError("boom"))
 
         await handler._process_scheduled_exports()
 
-        kwargs = handler._upsert_schedule.await_args.kwargs
+        kwargs = handler._schedule.upsert.await_args.kwargs
         self.assertEqual(kwargs["requested_by"], "@requester:my.domain.name")
 
     async def test_transient_failure_stops_after_max_attempts(self):
         handler = _make_handler()
-        handler._claim_due_schedules = AsyncMock(
+        handler._schedule.claim_due = AsyncMock(
             return_value=[_schedule(attempts=MAX_SCHEDULE_ATTEMPTS - 1)]
         )
         handler._export_user_now = AsyncMock(side_effect=RuntimeError("boom"))
@@ -285,13 +284,13 @@ class TestProcessScheduledExportsRetries(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(LOGGER_NAME, level="ERROR") as logs:
             await handler._process_scheduled_exports()
 
-        handler._upsert_schedule.assert_not_awaited()
+        handler._schedule.upsert.assert_not_awaited()
         self.assertTrue(any("giving up" in line for line in logs.output))
         self.assertTrue(any("@ghost:my.domain.name" in line for line in logs.output))
 
     async def test_user_not_found_fails_terminally_on_first_attempt(self):
         handler = _make_handler()
-        handler._claim_due_schedules = AsyncMock(return_value=[_schedule(attempts=0)])
+        handler._schedule.claim_due = AsyncMock(return_value=[_schedule(attempts=0)])
         handler._export_user_now = AsyncMock(
             side_effect=StoreError(404, "No row found (users)")
         )
@@ -299,26 +298,26 @@ class TestProcessScheduledExportsRetries(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(LOGGER_NAME, level="ERROR") as logs:
             await handler._process_scheduled_exports()
 
-        handler._upsert_schedule.assert_not_awaited()
+        handler._schedule.upsert.assert_not_awaited()
         self.assertTrue(any("giving up" in line for line in logs.output))
 
     async def test_missing_attempts_defaults_to_zero(self):
         handler = _make_handler()
         schedule = _schedule()
         del schedule["attempts"]
-        handler._claim_due_schedules = AsyncMock(return_value=[schedule])
+        handler._schedule.claim_due = AsyncMock(return_value=[schedule])
         handler._export_user_now = AsyncMock(side_effect=RuntimeError("boom"))
 
         await handler._process_scheduled_exports()
 
-        kwargs = handler._upsert_schedule.await_args.kwargs
+        kwargs = handler._schedule.upsert.await_args.kwargs
         self.assertEqual(kwargs["attempts"], 1)
 
     async def test_failure_on_one_schedule_does_not_block_others(self):
         handler = _make_handler()
         failing = _schedule(user_id="@ghost:my.domain.name")
         succeeding = _schedule(user_id="@alive:my.domain.name")
-        handler._claim_due_schedules = AsyncMock(return_value=[failing, succeeding])
+        handler._schedule.claim_due = AsyncMock(return_value=[failing, succeeding])
         handler._export_user_now = AsyncMock(side_effect=[RuntimeError("boom"), None])
 
         await handler._process_scheduled_exports()

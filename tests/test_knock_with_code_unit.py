@@ -237,7 +237,7 @@ class TestKnockWithCodeResponses(unittest.IsolatedAsyncioTestCase):
                 f"{LOOKUP}.get_rooms_with_access_code", AsyncMock(return_value=matches)
             ),
             patch(f"{MODULE}.invite_user_to_room", AsyncMock(side_effect=refusal)),
-            patch(f"{MODULE}._capture_exception") as capture,
+            patch(f"{MODULE}.capture_exception") as capture,
         ):
             await _handler()._async_render_POST(MagicMock())
         status, body = self._response()

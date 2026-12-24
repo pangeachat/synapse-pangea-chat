@@ -30,7 +30,7 @@ from synapse_pangea_chat.delete_user.only_teacher import (
 )
 from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
-from synapse_pangea_chat.schema_lock import lock_schema
+from synapse_pangea_chat.user_schedule import UserScheduleStore
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -41,7 +41,6 @@ _RUN_AS_BG_SUPPORTS_SERVER_NAME = (
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.delete_user")
 
-SCHEDULE_TABLE = "pangea_delete_user_schedule"
 VALID_ACTIONS = {"schedule", "cancel", "force"}
 
 # A scheduled delete is retried at most this many times before the schedule
@@ -84,7 +83,9 @@ class DeleteUser(Resource):
             self._api._hs.get_deactivate_account_handler()
         )
         self._worker_locks = self._api._hs.get_worker_locks_handler()
-        self._schedule_table_ready = False
+        self._schedule = UserScheduleStore(
+            self._datastores.main.db_pool, self._clock, "pangea_delete_user"
+        )
 
         self._clock.looping_call(
             cast(Any, run_as_background_process),
@@ -172,14 +173,14 @@ class DeleteUser(Resource):
                 )
                 return
 
-            await self._ensure_schedule_table()
+            await self._schedule.ensure_table()
 
             if action == "schedule":
                 now_ms = self._clock.time_msec()
                 execute_at_ms = (
                     now_ms + self._config.delete_user_schedule_delay_seconds * 1000
                 )
-                await self._upsert_schedule(
+                await self._schedule.upsert(
                     user_id=target_user_id,
                     execute_at_ms=execute_at_ms,
                     requested_by=requester_id,
@@ -199,7 +200,7 @@ class DeleteUser(Resource):
                 return
 
             if action == "cancel":
-                canceled = await self._delete_schedule(target_user_id)
+                canceled = await self._schedule.delete(target_user_id)
                 respond_with_json(
                     request,
                     200,
@@ -217,7 +218,7 @@ class DeleteUser(Resource):
                 )
                 return
 
-            schedule = await self._get_schedule(target_user_id)
+            schedule = await self._schedule.get(target_user_id)
             if schedule is None:
                 respond_with_json(
                     request,
@@ -235,7 +236,7 @@ class DeleteUser(Resource):
             except OnlyTeacherRefused as refusal:
                 # Refused for good: drop the schedule, so the delete the
                 # caller was told did not happen cannot run later.
-                await self._delete_schedule(target_user_id)
+                await self._schedule.delete(target_user_id)
                 logger.info("Refused delete: %s", refusal)
                 respond_with_json(
                     request,
@@ -244,7 +245,7 @@ class DeleteUser(Resource):
                     send_cors=True,
                 )
                 return
-            await self._delete_schedule(target_user_id)
+            await self._schedule.delete(target_user_id)
 
             respond_with_json(
                 request,
@@ -326,146 +327,10 @@ class DeleteUser(Resource):
             "deleted_threepids": len(threepids),
         }
 
-    async def _ensure_schedule_table(self) -> None:
-        if self._schedule_table_ready:
-            return
-
-        def _create_table(txn: Any) -> None:
-            lock_schema(txn)
-            txn.execute(f"""
-                CREATE TABLE IF NOT EXISTS {SCHEDULE_TABLE} (
-                    user_id TEXT PRIMARY KEY,
-                    execute_at_ms BIGINT NOT NULL,
-                    requested_at_ms BIGINT NOT NULL,
-                    requested_by TEXT NOT NULL,
-                    requested_by_admin BOOLEAN NOT NULL DEFAULT FALSE,
-                    attempts INTEGER NOT NULL DEFAULT 0
-                )
-                """)
-            # Migrate pre-existing installs that created the table without
-            # the attempts column.
-            txn.execute(f"""
-                ALTER TABLE {SCHEDULE_TABLE}
-                ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0
-                """)
-            txn.execute(f"""
-                CREATE INDEX IF NOT EXISTS {SCHEDULE_TABLE}_execute_at_idx
-                ON {SCHEDULE_TABLE}(execute_at_ms)
-                """)
-
-        await self._datastores.main.db_pool.runInteraction(
-            "pangea_delete_user_create_schedule_table",
-            _create_table,
-        )
-        self._schedule_table_ready = True
-
-    async def _upsert_schedule(
-        self,
-        user_id: str,
-        execute_at_ms: int,
-        requested_by: str,
-        requested_by_admin: bool,
-        attempts: int = 0,
-    ) -> None:
-        def _upsert(txn: Any) -> None:
-            txn.execute(
-                f"""
-                INSERT INTO {SCHEDULE_TABLE}
-                    (user_id, execute_at_ms, requested_at_ms, requested_by,
-                     requested_by_admin, attempts)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT (user_id)
-                DO UPDATE SET
-                    execute_at_ms = EXCLUDED.execute_at_ms,
-                    requested_at_ms = EXCLUDED.requested_at_ms,
-                    requested_by = EXCLUDED.requested_by,
-                    requested_by_admin = EXCLUDED.requested_by_admin,
-                    attempts = EXCLUDED.attempts
-                """,
-                (
-                    user_id,
-                    execute_at_ms,
-                    self._clock.time_msec(),
-                    requested_by,
-                    requested_by_admin,
-                    attempts,
-                ),
-            )
-
-        await self._datastores.main.db_pool.runInteraction(
-            "pangea_delete_user_upsert_schedule",
-            _upsert,
-        )
-
-    async def _delete_schedule(self, user_id: str) -> bool:
-        def _delete(txn: Any) -> bool:
-            txn.execute(
-                f"DELETE FROM {SCHEDULE_TABLE} WHERE user_id = ?",
-                (user_id,),
-            )
-            return bool(txn.rowcount)
-
-        return await self._datastores.main.db_pool.runInteraction(
-            "pangea_delete_user_delete_schedule",
-            _delete,
-        )
-
-    async def _get_schedule(self, user_id: str) -> Dict[str, Any] | None:
-        def _get(txn: Any) -> Dict[str, Any] | None:
-            txn.execute(
-                f"""
-                SELECT user_id, execute_at_ms, requested_at_ms, requested_by, requested_by_admin
-                FROM {SCHEDULE_TABLE}
-                WHERE user_id = ?
-                """,
-                (user_id,),
-            )
-            row = txn.fetchone()
-            if row is None:
-                return None
-            return {
-                "user_id": row[0],
-                "execute_at_ms": row[1],
-                "requested_at_ms": row[2],
-                "requested_by": row[3],
-                "requested_by_admin": row[4],
-            }
-
-        return await self._datastores.main.db_pool.runInteraction(
-            "pangea_delete_user_get_schedule",
-            _get,
-        )
-
-    async def _claim_due_schedules(self, now_ms: int) -> list[Dict[str, Any]]:
-        def _claim(txn: Any) -> list[Dict[str, Any]]:
-            txn.execute(
-                f"""
-                DELETE FROM {SCHEDULE_TABLE}
-                WHERE execute_at_ms <= ?
-                RETURNING user_id, requested_by, requested_by_admin, attempts
-                """,
-                (now_ms,),
-            )
-            rows = txn.fetchall()
-            return [
-                {
-                    "user_id": row[0],
-                    "requested_by": row[1],
-                    "requested_by_admin": bool(row[2]),
-                    "attempts": int(row[3] or 0),
-                }
-                for row in rows
-            ]
-
-        return await self._datastores.main.db_pool.runInteraction(
-            "pangea_delete_user_claim_due_schedules",
-            _claim,
-        )
-
     async def _process_scheduled_deletes(self) -> None:
-        await self._ensure_schedule_table()
+        await self._schedule.ensure_table()
         now_ms = self._clock.time_msec()
-        due_schedules = await self._claim_due_schedules(now_ms)
+        due_schedules = await self._schedule.claim_due(now_ms)
 
         for schedule in due_schedules:
             user_id = schedule["user_id"]
@@ -510,7 +375,7 @@ class DeleteUser(Resource):
                     self._clock.time_msec()
                     + self._config.delete_user_processor_interval_seconds * 1000
                 )
-                await self._upsert_schedule(
+                await self._schedule.upsert(
                     user_id=user_id,
                     execute_at_ms=retry_at_ms,
                     requested_by=schedule.get("requested_by") or user_id,

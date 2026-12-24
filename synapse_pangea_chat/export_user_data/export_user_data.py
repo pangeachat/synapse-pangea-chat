@@ -37,14 +37,13 @@ from synapse_pangea_chat.scheduled_announcements.store import (
     ScheduledAnnouncementStore,
     announcement_view,
 )
-from synapse_pangea_chat.schema_lock import lock_schema
+from synapse_pangea_chat.user_schedule import UserScheduleStore
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.export_user_data")
 
-SCHEDULE_TABLE = "pangea_export_user_data_schedule"
 VALID_ACTIONS = {"schedule", "cancel", "force", "status"}
 CMS_AUTH_COLLECTION = "service-users"
 CMS_MAX_BODY_BYTES = 1_000_000
@@ -170,7 +169,9 @@ class ExportUserData(Resource):
         self._clock = self._api._hs.get_clock()
         self._datastores = self._api._hs.get_datastores()
         self._admin_handler = self._api._hs.get_admin_handler()
-        self._schedule_table_ready = False
+        self._schedule = UserScheduleStore(
+            self._datastores.main.db_pool, self._clock, "pangea_export_user_data"
+        )
 
         # Build MediaFilePaths directly instead of instantiating the full
         # MediaRepository. In a workers deployment the main process sets
@@ -271,12 +272,12 @@ class ExportUserData(Resource):
                 )
                 return
 
-            await self._ensure_schedule_table()
+            await self._schedule.ensure_table()
 
             if action == "schedule":
                 now_ms = self._clock.time_msec()
                 # Export starts immediately (no delay like delete)
-                await self._upsert_schedule(
+                await self._schedule.upsert(
                     user_id=target_user_id,
                     execute_at_ms=now_ms,
                     requested_by=requester_id,
@@ -295,7 +296,7 @@ class ExportUserData(Resource):
                 return
 
             if action == "cancel":
-                canceled = await self._delete_schedule(target_user_id)
+                canceled = await self._schedule.delete(target_user_id)
                 respond_with_json(
                     request,
                     200,
@@ -314,7 +315,7 @@ class ExportUserData(Resource):
                 return
 
             if action == "status":
-                schedule = await self._get_schedule(target_user_id)
+                schedule = await self._schedule.get(target_user_id)
                 respond_with_json(
                     request,
                     200,
@@ -338,7 +339,7 @@ class ExportUserData(Resource):
                 )
                 return
 
-            schedule = await self._get_schedule(target_user_id)
+            schedule = await self._schedule.get(target_user_id)
             if schedule is None:
                 respond_with_json(
                     request,
@@ -349,7 +350,7 @@ class ExportUserData(Resource):
                 return
 
             await self._export_user_now(target_user_id)
-            await self._delete_schedule(target_user_id)
+            await self._schedule.delete(target_user_id)
 
             respond_with_json(
                 request,
@@ -639,148 +640,10 @@ class ExportUserData(Resource):
 
         return matrix_user_id
 
-    # ---- Schedule table operations ----
-
-    async def _ensure_schedule_table(self) -> None:
-        if self._schedule_table_ready:
-            return
-
-        def _create_table(txn: Any) -> None:
-            lock_schema(txn)
-            txn.execute(f"""
-                CREATE TABLE IF NOT EXISTS {SCHEDULE_TABLE} (
-                    user_id TEXT PRIMARY KEY,
-                    execute_at_ms BIGINT NOT NULL,
-                    requested_at_ms BIGINT NOT NULL,
-                    requested_by TEXT NOT NULL,
-                    requested_by_admin BOOLEAN NOT NULL DEFAULT FALSE,
-                    attempts INTEGER NOT NULL DEFAULT 0
-                )
-                """)
-            # Migrate pre-existing installs that created the table without
-            # the attempts column.
-            txn.execute(f"""
-                ALTER TABLE {SCHEDULE_TABLE}
-                ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0
-                """)
-            txn.execute(f"""
-                CREATE INDEX IF NOT EXISTS {SCHEDULE_TABLE}_execute_at_idx
-                ON {SCHEDULE_TABLE}(execute_at_ms)
-                """)
-
-        await self._datastores.main.db_pool.runInteraction(
-            "pangea_export_user_data_create_schedule_table",
-            _create_table,
-        )
-        self._schedule_table_ready = True
-
-    async def _upsert_schedule(
-        self,
-        user_id: str,
-        execute_at_ms: int,
-        requested_by: str,
-        requested_by_admin: bool,
-        attempts: int = 0,
-    ) -> None:
-        def _upsert(txn: Any) -> None:
-            txn.execute(
-                f"""
-                INSERT INTO {SCHEDULE_TABLE}
-                    (user_id, execute_at_ms, requested_at_ms, requested_by,
-                     requested_by_admin, attempts)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (user_id)
-                DO UPDATE SET
-                    execute_at_ms = EXCLUDED.execute_at_ms,
-                    requested_at_ms = EXCLUDED.requested_at_ms,
-                    requested_by = EXCLUDED.requested_by,
-                    requested_by_admin = EXCLUDED.requested_by_admin,
-                    attempts = EXCLUDED.attempts
-                """,
-                (
-                    user_id,
-                    execute_at_ms,
-                    self._clock.time_msec(),
-                    requested_by,
-                    requested_by_admin,
-                    attempts,
-                ),
-            )
-
-        await self._datastores.main.db_pool.runInteraction(
-            "pangea_export_user_data_upsert_schedule",
-            _upsert,
-        )
-
-    async def _delete_schedule(self, user_id: str) -> bool:
-        def _delete(txn: Any) -> bool:
-            txn.execute(
-                f"DELETE FROM {SCHEDULE_TABLE} WHERE user_id = %s",
-                (user_id,),
-            )
-            return bool(txn.rowcount)
-
-        return await self._datastores.main.db_pool.runInteraction(
-            "pangea_export_user_data_delete_schedule",
-            _delete,
-        )
-
-    async def _get_schedule(self, user_id: str) -> Dict[str, Any] | None:
-        def _get(txn: Any) -> Dict[str, Any] | None:
-            txn.execute(
-                f"""
-                SELECT user_id, execute_at_ms, requested_at_ms, requested_by, requested_by_admin
-                FROM {SCHEDULE_TABLE}
-                WHERE user_id = %s
-                """,
-                (user_id,),
-            )
-            row = txn.fetchone()
-            if row is None:
-                return None
-            return {
-                "user_id": row[0],
-                "execute_at_ms": row[1],
-                "requested_at_ms": row[2],
-                "requested_by": row[3],
-                "requested_by_admin": row[4],
-            }
-
-        return await self._datastores.main.db_pool.runInteraction(
-            "pangea_export_user_data_get_schedule",
-            _get,
-        )
-
-    async def _claim_due_schedules(self, now_ms: int) -> list[Dict[str, Any]]:
-        def _claim(txn: Any) -> list[Dict[str, Any]]:
-            txn.execute(
-                f"""
-                DELETE FROM {SCHEDULE_TABLE}
-                WHERE execute_at_ms <= %s
-                RETURNING user_id, requested_by, requested_by_admin, attempts
-                """,
-                (now_ms,),
-            )
-            rows = txn.fetchall()
-            return [
-                {
-                    "user_id": row[0],
-                    "requested_by": row[1],
-                    "requested_by_admin": bool(row[2]),
-                    "attempts": int(row[3] or 0),
-                }
-                for row in rows
-            ]
-
-        return await self._datastores.main.db_pool.runInteraction(
-            "pangea_export_user_data_claim_due_schedules",
-            _claim,
-        )
-
     async def _process_scheduled_exports(self) -> None:
-        await self._ensure_schedule_table()
+        await self._schedule.ensure_table()
         now_ms = self._clock.time_msec()
-        due_schedules = await self._claim_due_schedules(now_ms)
+        due_schedules = await self._schedule.claim_due(now_ms)
 
         for schedule in due_schedules:
             user_id = schedule["user_id"]
@@ -817,7 +680,7 @@ class ExportUserData(Resource):
                     self._clock.time_msec()
                     + self._config.export_user_data_processor_interval_seconds * 1000
                 )
-                await self._upsert_schedule(
+                await self._schedule.upsert(
                     user_id=user_id,
                     execute_at_ms=retry_at_ms,
                     requested_by=schedule.get("requested_by") or user_id,

@@ -27,12 +27,19 @@ jobs:
           python-version: "3.10"
 
       - name: Install Bandit
-        run: pip install bandit
+        # Pinned: the baseline matches on the text of each finding.
+        run: pip install bandit==1.9.4
 
       - name: Run Bandit
         id: bandit
         continue-on-error: true
-        run: bandit -r synapse_pangea_chat/ -ll -ii 2>&1 | tee bandit-output.txt
+        # bash runs with pipefail, so the scan's exit code is not lost to tee.
+        # The baseline holds the findings read and judged false alarms; Bandit
+        # matches them by file and kind, so another of the same kind in the
+        # same file is not reported. To renew it, run this command without -b
+        # and with: -f json -o .github/bandit-baseline.json
+        shell: bash
+        run: bandit -r synapse_pangea_chat/ -ll -ii -b .github/bandit-baseline.json 2>&1 | tee bandit-output.txt
 
       - name: Create or update issue for findings
         if: steps.bandit.outcome == 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
