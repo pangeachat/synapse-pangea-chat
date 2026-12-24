@@ -148,9 +148,9 @@ class TestClaimEmailTemplates(unittest.TestCase):
                 self.assertIn("Get ready for class", out)
                 self.assertIn("Excellent! Spanish 1 is now yours.", out)
                 self.assertIn("Add students", out)
-                self.assertIn("(Optional) Review the Pangea Chat safety features", out)
-                self.assertIn("(Optional) Tweak your curriculum", out)
-                self.assertIn("(Optional) Buy student seats to Pangea Pro", out)
+                self.assertIn("Review the Pangea Chat safety features", out)
+                self.assertIn("Tweak your curriculum", out)
+                self.assertIn("Buy student seats to Pangea Pro", out)
                 self.assertIn("https://hs.example/n?t=dash", out)
                 self.assertIn("https://hs.example/n?t=help", out)
                 self.assertNotIn("cid:", out)
@@ -345,6 +345,13 @@ class TestClaimedEmail(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://hs.example/n?t=dash", html)
         self.assertIn("https://hs.example/n?t=help", html)
         self.assertIn("Spanish 1 &lt;A&amp;B&gt; is now yours", html)
+        # The module's own email carries the tour too, above the button.
+        self.assertIn('alt="A tour of the educator dashboard', html)
+        self.assertLess(
+            html.index("dashboard-tour.gif"), html.index('cta-button" href')
+        )
+        plain = message.get_payload()[0].get_payload(decode=True).decode()
+        self.assertNotIn("dashboard-tour", plain)
 
     async def test_the_cms_copy_is_filled_escaped_and_laid_out_in_the_brand_email(
         self,
@@ -354,7 +361,7 @@ class TestClaimedEmail(unittest.IsolatedAsyncioTestCase):
         message = await self._send_claimed(
             ClaimCopy(
                 subject="Get set, {course_title}",
-                html='<p>Welcome to <b>{course_title}</b>.</p>\n<div class="cta-block"><a href="{cta_url}">Open dashboard</a></div>\n<p><a href="{cta2_url}">Book a call</a></p>',
+                html='<p>Welcome to <b>{course_title}</b>.</p>\n{dashboard_tour_html}\n<div class="cta-block"><a href="{cta_url}">Open dashboard</a></div>\n<p><a href="{cta2_url}">Book a call</a></p>',
                 text="Welcome to {course_title}.\n\nOpen dashboard: {cta_url}\nCall: {cta2_url}",
             ),
             cta_url="https://hs.example/n?t=a&b=1",
@@ -378,6 +385,13 @@ class TestClaimedEmail(unittest.IsolatedAsyncioTestCase):
         self.assertIn('<a href="https://hs.example/n?t=help">Book a call</a>', html)
         self.assertIn("<title>Get set, Spanish 1 &lt;A&amp;B&gt;</title>", html)
         self.assertIn("Pangea Chat", html)
+        # The dashboard tour is the module's markup, linked to the dashboard.
+        self.assertIn(
+            '<a href="https://hs.example/n?t=a&amp;b=1"><img src="https://assets.pangea.chat/email/dashboard-tour.gif"',
+            html,
+        )
+        self.assertNotIn("dashboard-tour", plain)
+        self.assertNotIn("{d", html + plain)
         self.assertNotIn("{c", html + plain)
         self.assertIsNone(message["List-Unsubscribe"])
 
