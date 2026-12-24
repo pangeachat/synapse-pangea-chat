@@ -54,7 +54,6 @@ serialisation error that `runInteraction` retries, and SQLite has one writer.
 
 import hashlib
 import json
-import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import attr
@@ -81,7 +80,6 @@ ACTION_REPORTED = "reported"
 
 #: Whether a redaction was attempted and how it ended, independent of the
 #: action. NULL (None here) means never attempted.
-OUTCOME_PENDING = "pending"
 OUTCOME_REMOVED = "removed"
 OUTCOME_FAILED = "failed"
 OUTCOME_SKIPPED = "skipped"
@@ -90,9 +88,7 @@ OUTCOME_UNKNOWN = "unknown"
 #: The outcomes an actual attempt produces. `skipped` is not one of them: it
 #: says a redaction was decided and then not sent, so it fills an empty
 #: outcome and never overwrites what an earlier attempt established.
-_ATTEMPT_OUTCOMES = frozenset(
-    {OUTCOME_PENDING, OUTCOME_REMOVED, OUTCOME_FAILED, OUTCOME_UNKNOWN}
-)
+_ATTEMPT_OUTCOMES = frozenset({OUTCOME_REMOVED, OUTCOME_FAILED, OUTCOME_UNKNOWN})
 
 #: A Tier 2 action only ever moves UP this order. A later, milder verdict on
 #: the same message cannot make it look less serious than it was, and a
@@ -167,15 +163,6 @@ class Incident:
     #: `moderation.room_names`.
     room_members: Optional[Tuple[str, ...]] = None
     room_member_count: Optional[int] = None
-    #: Which redaction attempt owns `outcome`. Internal: it is what stops a
-    #: delayed result from one attempt overwriting a later attempt's. Minted
-    #: by `new_attempt_id`, so it also says which process started it.
-    attempt_id: Optional[str] = None
-    #: What the row said before the current attempt began, so an attempt that
-    #: is then not sent - declined, or abandoned at a cancellation - puts it
-    #: back, ownership included. Internal.
-    prior_outcome: Optional[str] = None
-    prior_attempt_id: Optional[str] = None
     #: The stream position the incident's courses are read at, when they are
     #: still to be resolved. In memory only; never stored.
     as_of: Optional[int] = attr.ib(default=None, eq=False)
@@ -210,20 +197,6 @@ class Incident:
             "created_ms": self.created_ms,
             "updated_ms": self.updated_ms,
         }
-
-
-#: This process's mark on the attempts it starts. The startup sweep settles a
-#: `pending` row only when another process started its attempt: an attempt
-#: this process started is live, and its own result is on its way.
-BOOT_TOKEN = uuid.uuid4().hex
-
-
-def new_attempt_id() -> str:
-    return f"{BOOT_TOKEN}:{uuid.uuid4().hex}"
-
-
-def started_by_this_process(attempt_id: Optional[str]) -> bool:
-    return attempt_id is not None and attempt_id.startswith(f"{BOOT_TOKEN}:")
 
 
 def merge_outcome(existing: Optional[str], new: Optional[str]) -> Optional[str]:
@@ -285,18 +258,10 @@ def merge_incident(existing: Incident, new: Incident) -> Incident:
         if existing.room_members is not None
         else (new.room_members, new.room_member_count)
     )
-    attempt = (existing.attempt_id, existing.prior_outcome, existing.prior_attempt_id)
-    if new.outcome == OUTCOME_PENDING and outcome == OUTCOME_PENDING:
-        # A new attempt begins and owns the outcome from here on; what the row
-        # said before it is kept, to be put back if the attempt is not sent.
-        attempt = (new.attempt_id, existing.outcome, existing.attempt_id)
     return attr.evolve(
         existing,
         action=merge_action(existing.action, new.action),
         outcome=outcome,
-        attempt_id=attempt[0],
-        prior_outcome=attempt[1],
-        prior_attempt_id=attempt[2],
         categories=tuple(categories),
         self_harm=existing.self_harm or new.self_harm,
         top_score=_max_score(existing.top_score, new.top_score),
@@ -327,6 +292,8 @@ def next_updated_ms(previous: int, now_ms: int) -> int:
 # DOUBLE PRECISION rather than REAL for the score: on Postgres REAL is a
 # four-byte float, which stores 0.9 as 0.899999976 - and the Safety page
 # labels a score of 0.9 or more High.
+# `attempt_id`, `prior_outcome` and `prior_attempt_id` are no longer read or
+# written; they stay because existing tables have them.
 _CREATE_INCIDENTS_SQL = """
     CREATE TABLE IF NOT EXISTS pangea_safety_incidents (
         incident_id TEXT PRIMARY KEY,
@@ -396,8 +363,7 @@ _CREATE_OUTBOX_INDEX_SQL = """
 _SELECT_ONE_SQL = """
     SELECT incident_id, source, action, outcome, subject_id, reporter_id,
         room_id, event_id, course_ids, categories, self_harm, rule, top_score,
-        text, reason, created_ms, updated_ms, attempt_id, prior_outcome,
-        prior_attempt_id, room_name, room_members, room_member_count
+        text, reason, created_ms, updated_ms, room_name, room_members, room_member_count
     FROM pangea_safety_incidents
     WHERE incident_id = ?
 """
@@ -406,9 +372,9 @@ _INSERT_SQL = """
     INSERT INTO pangea_safety_incidents
         (incident_id, source, action, outcome, subject_id, reporter_id,
         room_id, event_id, course_ids, categories, self_harm, rule, top_score,
-        text, reason, created_ms, updated_ms, attempt_id, prior_outcome,
-        prior_attempt_id, room_name, room_members, room_member_count)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        text, reason, created_ms, updated_ms, room_name, room_members,
+        room_member_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (incident_id) DO NOTHING
 """
 
@@ -421,8 +387,7 @@ _INSERT_COURSE_SQL = """
 _UPDATE_SQL = """
     UPDATE pangea_safety_incidents
     SET action = ?, outcome = ?, categories = ?, self_harm = ?, rule = ?,
-        top_score = ?, text = ?, updated_ms = ?, attempt_id = ?,
-        prior_outcome = ?, prior_attempt_id = ?, room_name = ?,
+        top_score = ?, text = ?, updated_ms = ?, room_name = ?,
         room_members = ?, room_member_count = ?
     WHERE incident_id = ?
 """
@@ -431,18 +396,13 @@ _SELECT_FOR_COURSE_SQL = """
     SELECT i.incident_id, i.source, i.action, i.outcome, i.subject_id,
         i.reporter_id, i.room_id, i.event_id, i.course_ids, i.categories,
         i.self_harm, i.rule, i.top_score, i.text, i.reason, i.created_ms,
-        i.updated_ms, i.attempt_id, i.prior_outcome, i.prior_attempt_id,
+        i.updated_ms,
         i.room_name, i.room_members, i.room_member_count
     FROM pangea_safety_incidents AS i
     INNER JOIN pangea_safety_incident_courses AS c
         ON c.incident_id = i.incident_id
     WHERE c.course_id = ?
     ORDER BY i.created_ms, i.incident_id
-"""
-
-_SELECT_PENDING_SQL = """
-    SELECT incident_id, event_id, attempt_id FROM pangea_safety_incidents
-    WHERE outcome = ?
 """
 
 _SELECT_META_SQL = """
@@ -478,7 +438,7 @@ _SELECT_OUTBOX_SQL = """
         i.incident_id, i.source, i.action, i.outcome, i.subject_id,
         i.reporter_id, i.room_id, i.event_id, i.course_ids, i.categories,
         i.self_harm, i.rule, i.top_score, i.text, i.reason, i.created_ms,
-        i.updated_ms, i.attempt_id, i.prior_outcome, i.prior_attempt_id,
+        i.updated_ms,
         i.room_name, i.room_members, i.room_member_count
     FROM pangea_safety_incident_outbox AS o
     LEFT JOIN pangea_safety_incidents AS i ON i.incident_id = o.incident_id
@@ -535,7 +495,6 @@ STATEMENTS = CREATE_STATEMENTS + (
     _INSERT_COURSE_SQL,
     _UPDATE_SQL,
     _SELECT_FOR_COURSE_SQL,
-    _SELECT_PENDING_SQL,
     _SELECT_META_SQL,
     _INSERT_META_SQL,
     _MARK_OUTBOX_SQL,
@@ -565,12 +524,9 @@ def _row_to_incident(row: Sequence[Any]) -> Incident:
         reason=row[14],
         created_ms=int(row[15]),
         updated_ms=int(row[16]),
-        attempt_id=row[17],
-        prior_outcome=row[18],
-        prior_attempt_id=row[19],
-        room_name=row[20],
-        room_members=None if row[21] is None else tuple(json.loads(row[21])),
-        room_member_count=None if row[22] is None else int(row[22]),
+        room_name=row[17],
+        room_members=None if row[18] is None else tuple(json.loads(row[18])),
+        room_member_count=None if row[19] is None else int(row[19]),
     )
 
 
@@ -593,9 +549,6 @@ def _insert_args(incident: Incident) -> Tuple[Any, ...]:
         nul_safe(incident.reason),
         incident.created_ms,
         incident.updated_ms,
-        incident.attempt_id,
-        incident.prior_outcome,
-        incident.prior_attempt_id,
         nul_safe(incident.room_name),
         _members_json(incident),
         incident.room_member_count,
@@ -682,67 +635,6 @@ class IncidentStore:
             "pangea_safety_incidents_upsert_verdict", _upsert
         )
 
-    async def set_outcome(
-        self,
-        incident_id: str,
-        outcome: str,
-        *,
-        attempt_id: Optional[str] = None,
-        only_if: Optional[str] = None,
-    ) -> bool:
-        """Record how a redaction attempt ended.
-
-        `removed` is final and is never replaced. `attempt_id` scopes the
-        write to the attempt that still owns the row, and `only_if` to an
-        outcome the row still has - which is what the startup sweep needs to
-        settle a crashed attempt without touching a live one.
-
-        Returns whether the row changed.
-        """
-        await self.ensure_table()
-        now_ms = self.now_ms()
-
-        def _set(txn: Any) -> bool:
-            txn.execute(_SELECT_ONE_SQL, (incident_id,))
-            row = txn.fetchone()
-            if row is None:
-                return False
-            existing = _row_to_incident(row)
-            if attempt_id is not None and existing.attempt_id != attempt_id:
-                if (
-                    existing.prior_attempt_id == attempt_id
-                    and existing.prior_outcome != OUTCOME_REMOVED
-                ):
-                    # The owner a provisional attempt suspended: its result
-                    # is what that attempt puts back if it is abandoned, so it
-                    # is kept there rather than lost.
-                    _write_update(
-                        txn,
-                        attr.evolve(existing, prior_outcome=outcome),
-                        next_updated_ms(existing.updated_ms, now_ms),
-                    )
-                    return True
-                # A later attempt owns the outcome now; this result is stale.
-                return False
-            if only_if is not None and existing.outcome != only_if:
-                return False
-            if existing.outcome == OUTCOME_REMOVED or existing.outcome == outcome:
-                return False
-            # The attempt has a result, so there is nothing left to put back:
-            # the suspended owner's record goes, and its late result is stale.
-            _write_update(
-                txn,
-                attr.evolve(
-                    existing, outcome=outcome, prior_outcome=None, prior_attempt_id=None
-                ),
-                next_updated_ms(existing.updated_ms, now_ms),
-            )
-            return True
-
-        return await self._pool().runInteraction(
-            "pangea_safety_incidents_set_outcome", _set
-        )
-
     # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------
@@ -768,56 +660,6 @@ class IncidentStore:
 
         return await self._pool().runInteraction(
             "pangea_safety_incidents_for_course", _select
-        )
-
-    async def abandon_attempt(self, incident_id: str, attempt_id: str) -> bool:
-        """An attempt that will not send: put back what the row said before
-        it began - the earlier attempt's outcome AND its ownership, so that
-        attempt's own late result can still land - or `skipped` when there
-        was nothing. A no-op once another attempt owns the row, or once it
-        says `removed`. Returns whether the row changed."""
-        await self.ensure_table()
-        now_ms = self.now_ms()
-
-        def _abandon(txn: Any) -> bool:
-            txn.execute(_SELECT_ONE_SQL, (incident_id,))
-            row = txn.fetchone()
-            if row is None:
-                return False
-            existing = _row_to_incident(row)
-            if existing.attempt_id != attempt_id:
-                return False
-            if existing.outcome == OUTCOME_REMOVED:
-                return False
-            restored = attr.evolve(
-                existing,
-                outcome=(
-                    existing.prior_outcome
-                    if existing.prior_outcome is not None
-                    else OUTCOME_SKIPPED
-                ),
-                attempt_id=existing.prior_attempt_id,
-                prior_outcome=None,
-                prior_attempt_id=None,
-            )
-            _write_update(txn, restored, next_updated_ms(existing.updated_ms, now_ms))
-            return True
-
-        return await self._pool().runInteraction(
-            "pangea_safety_incidents_abandon_attempt", _abandon
-        )
-
-    async def pending(self) -> List[Tuple[str, Optional[str], Optional[str]]]:
-        """`(incident_id, event_id, attempt_id)` of every row left
-        `pending`."""
-        await self.ensure_table()
-
-        def _select(txn: Any) -> List[Tuple[str, Optional[str], Optional[str]]]:
-            txn.execute(_SELECT_PENDING_SQL, (OUTCOME_PENDING,))
-            return [(row[0], row[1], row[2]) for row in txn.fetchall()]
-
-        return await self._pool().runInteraction(
-            "pangea_safety_incidents_pending", _select
         )
 
     async def is_done(self, name: str) -> bool:
@@ -995,9 +837,6 @@ def _write_update(txn: Any, incident: Incident, updated_ms: int) -> None:
             incident.top_score,
             nul_safe(incident.text),
             updated_ms,
-            incident.attempt_id,
-            incident.prior_outcome,
-            incident.prior_attempt_id,
             nul_safe(incident.room_name),
             _members_json(incident),
             incident.room_member_count,

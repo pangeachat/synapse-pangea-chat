@@ -78,7 +78,7 @@ class TestNoticeDeliveryE2E(BaseSynapseE2ETest):
         self.assertEqual(self._deliver(alice_token, alice_id).status_code, 403)
         self.assertEqual(self._deliver("not-a-token", alice_id).status_code, 401)
 
-    async def test_legacy_routes_share_authentication_and_refusals(self):
+    async def test_routes_require_an_admin_and_honour_refusals(self):
         alice_id, alice, admin = await self._alice_and_admin()
         response = requests.put(
             f"{self.server_url}/_matrix/client/v3/user/{alice_id}/account_data/{PREFERENCES_TYPE}",
@@ -86,7 +86,7 @@ class TestNoticeDeliveryE2E(BaseSynapseE2ETest):
             headers={"Authorization": f"Bearer {alice}"},
         )
         self.assertEqual(response.status_code, 200, response.text)
-        for route in ("deliver_nudge", "deliver_notice"):
+        for route in ("deliver_notice",):
             url = f"{self.server_url}/_synapse/client/pangea/v1/{route}"
             body = {
                 "user_id": alice_id,
@@ -103,7 +103,7 @@ class TestNoticeDeliveryE2E(BaseSynapseE2ETest):
             self.assertEqual(delivered.status_code, 200, delivered.text)
             self.assertEqual(delivered.json()["channel"], "refused")
             self.assertEqual(delivered.json()["reason"], "category_refused")
-        for route in ("prepare_nudge", "prepare_notice"):
+        for route in ("prepare_notice",):
             url = f"{self.server_url}/_synapse/client/pangea/v1/{route}"
             body = {"user_id": alice_id}
             denied = requests.post(

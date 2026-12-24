@@ -32,8 +32,8 @@ def register_safety_incidents(
     api: ModuleApi, config: Any, managing_courses: Optional[ManagingCourses] = None
 ) -> None:
     """Register both endpoints, and - on the background-tasks instance - the
-    one-time backfill and the startup sweep. ``managing_courses`` also sends a
-    report about a managed student to their Protected courses."""
+    one-time backfill. ``managing_courses`` also sends a report about a
+    managed student to their Protected courses."""
     homeserver = api._hs
     store = IncidentStore(homeserver)
     courses = ChatCourses.from_homeserver(homeserver)
