@@ -1,8 +1,13 @@
+import io
+import json
+import os
+import tempfile
 import unittest
 import unittest.mock
+import zipfile
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from synapse.api.errors import StoreError
 from twisted.internet import defer
@@ -360,3 +365,116 @@ class TestBytesProducerContract(unittest.TestCase):
         finished = producer.startProducing(consumer)
         consumer.write.assert_called_once_with(body)
         self.assertTrue(finished.called)
+
+
+class TestMediaInExport(unittest.IsolatedAsyncioTestCase):
+    """The export carries the person's files, and says which it could not read."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.store = os.path.join(self.dir, "real-store")
+
+    def _handler(self) -> ExportUserData:
+        """A handler on a process that does not load the media repository, as
+        Synapse's main process does not when a worker serves media."""
+        config_file = os.path.join(self.dir, "homeserver.yaml")
+        with open(config_file, "w") as f:
+            json.dump(
+                {
+                    "server_name": "my.domain.name",
+                    "report_stats": False,
+                    "enable_media_repo": False,
+                    "media_store_path": self.store,
+                },
+                f,
+            )
+        api = MagicMock()
+        api._hs.hostname = "my.domain.name"
+        api._hs.config.media = SimpleNamespace(can_load_media_repo=False)
+        api._hs.config.config_files = [config_file]
+
+        async def defer_to_thread(f: Any, *args: Any) -> Any:
+            return f(*args)
+
+        api.defer_to_thread = defer_to_thread
+        return ExportUserData(api, PangeaChatConfig(), MagicMock())
+
+    def _media(self, handler: ExportUserData, **lengths: Any) -> dict:
+        """Media rows with these recorded lengths; None is an upload never sent."""
+        handler._datastores.main.get_local_media = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda media_id: SimpleNamespace(
+                media_type="image/png",
+                upload_name=None,
+                media_length=lengths[media_id],
+            )
+        )
+        return {"media_ids": [{"media_id": m, "metadata": {}} for m in lengths]}
+
+    def _write_file(self, media_id: str, body: bytes) -> None:
+        path = os.path.join(
+            self.store, "local_content", media_id[:2], media_id[2:4], media_id[4:]
+        )
+        os.makedirs(os.path.dirname(path))
+        with open(path, "wb") as f:
+            f.write(body)
+
+    async def test_files_are_read_from_the_configured_store(self) -> None:
+        self._write_file("aabbcc", b"picture")
+        handler = self._handler()
+        with patch.object(export_module, "capture_message") as capture:
+            zipped = await handler._build_export_zip(
+                "@a:my.domain.name", self._media(handler, aabbcc=7)
+            )
+        with zipfile.ZipFile(io.BytesIO(zipped)) as zf:
+            self.assertEqual(zf.read("media/aabbcc/file.png"), b"picture")
+            data = json.loads(zf.read("user_data.json"))
+        self.assertEqual(data["media_not_included"], [])
+        capture.assert_not_called()
+
+    async def test_a_missing_file_is_listed_and_reported(self) -> None:
+        self._write_file("aabbcc", b"picture")
+        handler = self._handler()
+        with (
+            patch.object(export_module, "capture_message") as capture,
+            self.assertLogs(LOGGER_NAME, "WARNING"),
+        ):
+            zipped = await handler._build_export_zip(
+                "@a:my.domain.name", self._media(handler, aabbcc=7, ddeeff=9)
+            )
+        with zipfile.ZipFile(io.BytesIO(zipped)) as zf:
+            self.assertEqual(zf.read("media/aabbcc/file.png"), b"picture")
+            data = json.loads(zf.read("user_data.json"))
+        self.assertEqual(data["media_not_included"], ["ddeeff"])
+        capture.assert_called_once()
+        self.assertEqual(
+            capture.call_args.kwargs["context"], {"missing": 1, "media": 2}
+        )
+        # No user id or media id in the report.
+        self.assertNotIn("@a:", str(capture.call_args))
+        self.assertNotIn("ddeeff", str(capture.call_args))
+
+    async def test_an_upload_never_sent_is_not_a_missing_file(self) -> None:
+        handler = self._handler()
+        with patch.object(export_module, "capture_message") as capture:
+            zipped = await handler._build_export_zip(
+                "@a:my.domain.name", self._media(handler, ddeeff=None)
+            )
+        with zipfile.ZipFile(io.BytesIO(zipped)) as zf:
+            data = json.loads(zf.read("user_data.json"))
+        self.assertEqual(data["media_not_included"], [])
+        capture.assert_not_called()
+
+    async def test_a_failed_cms_upload_is_reported_without_the_user(self) -> None:
+        handler = self._handler()
+        handler._cms_create_export_record = AsyncMock(  # type: ignore[method-assign]
+            side_effect=RuntimeError("no user @a:my.domain.name")
+        )
+        with (
+            patch.object(export_module, "capture_message") as capture,
+            self.assertLogs(LOGGER_NAME, "WARNING"),
+        ):
+            await handler._upload_to_cms("@a:my.domain.name", b"zip")
+        capture.assert_called_once()
+        self.assertNotIn("@a:", str(capture.call_args))

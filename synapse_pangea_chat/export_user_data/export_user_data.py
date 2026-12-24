@@ -16,6 +16,7 @@ from synapse.api.errors import (
     MissingClientTokenError,
     SynapseError,
 )
+from synapse.config._base import read_config_files
 from synapse.events import EventBase
 from synapse.handlers.admin import ExfiltrationWriter
 from synapse.http import server
@@ -37,6 +38,7 @@ from synapse_pangea_chat.scheduled_announcements.store import (
     ScheduledAnnouncementStore,
     announcement_view,
 )
+from synapse_pangea_chat.sentry_capture import capture_message
 from synapse_pangea_chat.user_schedule import UserScheduleStore
 
 if TYPE_CHECKING:
@@ -173,18 +175,9 @@ class ExportUserData(Resource):
             self._datastores.main.db_pool, self._clock, "pangea_export_user_data"
         )
 
-        # Build MediaFilePaths directly instead of instantiating the full
-        # MediaRepository. In a workers deployment the main process sets
-        # enable_media_repo=false, which means ContentRepositoryConfig
-        # skips parsing media attributes (max_upload_size, etc.), causing
-        # MediaRepository.__init__ to crash.  We only need the filepath
-        # helper to locate local media files on disk.
-        media_config = self._api._hs.config.media
-        if hasattr(media_config, "media_store_path"):
-            media_store_path = media_config.media_store_path
-        else:
-            media_store_path = os.path.abspath("media_store")
-        self._filepaths = MediaFilePaths(media_store_path)
+        # MediaRepository itself cannot be built on a process that does not
+        # serve media; the filepath helper is all an export needs.
+        self._filepaths = MediaFilePaths(_media_store_path(self._api._hs.config))
 
         self._clock.looping_call(
             cast(Any, run_as_background_process),
@@ -446,51 +439,58 @@ class ExportUserData(Resource):
             )
         except Exception as e:
             logger.warning("CMS upload failed for %s: %s", user_id, e)
+            # The person receives nothing. The error's own text can name them,
+            # so only its type is sent.
+            capture_message(
+                "Data export could not be stored in the CMS",
+                level="error",
+                tags={"reason": "export_cms_upload_failed"},
+                context={"error": type(e).__name__, "zip_bytes": len(zip_bytes)},
+                without_breadcrumbs=True,
+            )
 
     async def _build_export_zip(
         self, user_id: str, export_data: Dict[str, Any]
     ) -> bytes:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            # Write the main JSON data
-            zf.writestr(
-                "user_data.json",
-                json.dumps(export_data, default=str, indent=2),
+        """The export as a ZIP: ``user_data.json`` and the person's files. A file
+        that cannot be read is listed in the JSON's ``media_not_included``."""
+        media_entries = export_data.get("media_ids", [])
+        files: list[tuple[str, str, str]] = []
+        not_included: list[str] = []
+        for media_entry in media_entries:
+            media_id = media_entry["media_id"]
+            try:
+                media_info = await self._datastores.main.get_local_media(media_id)
+                path = self._filepaths.local_media_filepath(media_id)
+            except Exception as e:
+                logger.warning("Failed to look up media %s: %s", media_id, e)
+                not_included.append(media_id)
+                continue
+            # No row: deleted since the list was read. No length: an upload that
+            # was reserved but never sent. Neither has a file.
+            if media_info is None or media_info.media_length is None:
+                continue
+            name = media_info.upload_name or "file" + _media_type_to_ext(
+                media_info.media_type or "application/octet-stream"
             )
+            files.append((media_id, path, f"media/{media_id}/{name}"))
 
-            # Fetch and include media binaries
-            for media_entry in export_data.get("media_ids", []):
-                media_id = media_entry["media_id"]
-                try:
-                    media_info = await self._datastores.main.get_local_media(media_id)
-                    if media_info is None:
-                        continue
+        # Off the reactor: reading and compressing a person's files can take
+        # seconds, and this process serves everyone.
+        zip_bytes, unreadable = await self._api.defer_to_thread(
+            _write_export_zip, export_data, files, not_included
+        )
 
-                    file_path = self._filepaths.local_media_filepath(media_id)
-                    try:
-                        with open(file_path, "rb") as f:
-                            media_bytes = f.read()
-                    except FileNotFoundError:
-                        logger.warning(
-                            "Media file not found on disk for %s: %s",
-                            media_id,
-                            file_path,
-                        )
-                        continue
-
-                    # Use media type to determine extension
-                    media_type = media_info.media_type or "application/octet-stream"
-                    ext = _media_type_to_ext(media_type)
-                    upload_name = media_info.upload_name
-                    if upload_name:
-                        filename = f"media/{media_id}/{upload_name}"
-                    else:
-                        filename = f"media/{media_id}/file{ext}"
-                    zf.writestr(filename, media_bytes)
-                except Exception as e:
-                    logger.warning("Failed to include media %s: %s", media_id, e)
-
-        return buf.getvalue()
+        missing = len(not_included) + unreadable
+        if missing:
+            capture_message(
+                "Data export is missing media files",
+                level="error",
+                tags={"reason": "export_media_missing"},
+                context={"missing": missing, "media": len(media_entries)},
+                without_breadcrumbs=True,
+            )
+        return zip_bytes
 
     # ---- CMS API helpers ----
 
@@ -687,6 +687,47 @@ class ExportUserData(Resource):
                     requested_by_admin=bool(schedule["requested_by_admin"]),
                     attempts=attempts,
                 )
+
+
+def _media_store_path(config: Any) -> str:
+    """Where Synapse keeps uploaded files. A process that does not serve media
+    (the main process, when a worker does) skips its media settings, so there
+    the path is read from the config files, with Synapse's own default."""
+    path = getattr(config.media, "media_store_path", None)
+    if path is None:
+        path = read_config_files(config.config_files).get(
+            "media_store_path", "media_store"
+        )
+    return os.path.abspath(path)
+
+
+def _write_export_zip(
+    export_data: Dict[str, Any],
+    files: Sequence[tuple[str, str, str]],
+    not_included: Sequence[str],
+) -> tuple[bytes, int]:
+    """The ZIP, and how many of ``files`` (media id, path on disk, name in the
+    ZIP) could not be added. Runs in a thread."""
+    unreadable: list[str] = []
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for media_id, path, name in files:
+            try:
+                with open(path, "rb") as f:
+                    zf.writestr(name, f.read())
+            # One bad file must not cost the person the rest of the export.
+            except Exception as e:
+                logger.warning("Media file %s could not be added: %s", media_id, e)
+                unreadable.append(media_id)
+        zf.writestr(
+            "user_data.json",
+            json.dumps(
+                {**export_data, "media_not_included": [*not_included, *unreadable]},
+                default=str,
+                indent=2,
+            ),
+        )
+    return buf.getvalue(), len(unreadable)
 
 
 def _now_iso() -> str:
