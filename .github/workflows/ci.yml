@@ -73,10 +73,7 @@ jobs:
           python-version: "3.13"
           cache: "pip"
       - name: Install package with dev extras
-        run: |
-          python -m pip install -e ".[dev]"
-          # synapse 1.124.0 still imports pkg_resources, dropped in setuptools 81
-          python -m pip install "setuptools<81"
+        run: python -m pip install -e ".[dev]"
       - name: Run unit tests
         # Every class that does not boot a homeserver: about 1,150 tests in
         # well under a minute. scripts/select_tests.py decides which is which;
@@ -101,9 +98,7 @@ jobs:
           python-version: "3.13"
           cache: "pip"
       - name: Install package with dev extras
-        run: |
-          python -m pip install -e ".[dev]"
-          python -m pip install "setuptools<81"
+        run: python -m pip install -e ".[dev]"
       - name: Run this shard's E2E classes
         # The tests of each E2E class share one real Synapse, and the classes of
         # a job share one throwaway PostgreSQL (tests/base_e2e.py). Shards are

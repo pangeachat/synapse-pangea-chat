@@ -5,15 +5,14 @@ double.
 On test doubles, because the choice is what decides whether these tests can
 fail at all. An unrestricted `MagicMock` accepts every call, so a test written
 against one asserts that our code called SOMETHING, not that it called the
-thing correctly: reverting `_background_process_args` to the 1.124 shape left
-`test_plain_room_dispatches` green while, under the real runner on 1.159, the
+thing correctly: leaving the server name out of `background_process_args` left
+`test_plain_room_dispatches` green while, under the real runner, the
 event was passed where the callable belongs and Tier 2 never ran. That is the
 production bug this chunk exists to fix, and the test could not see it.
 
 So: `create_autospec` for `ModuleApi`, and `_BackgroundProcessDouble` for
 `run_as_background_process` — the latter binds against the INSTALLED Synapse's
-signature and then does what the real runner does with the result, which is the
-only way a test on one pin can be right about both.
+signature and then does what the real runner does with the result.
 """
 
 import asyncio
@@ -47,7 +46,6 @@ from synapse_pangea_chat.moderation import (
     MATCHER_MAX_CHARS,
     UNKNOWN_CATEGORY,
     ChatModeration,
-    _background_process_args,
     _displayed_reading,
     _displayed_text,
     _normalize_category,
@@ -67,6 +65,7 @@ from synapse_pangea_chat.moderation.choreo_client import (
     moderate_text,
     moderate_texts,
 )
+from synapse_pangea_chat.moderation.compat import background_process_args
 from synapse_pangea_chat.moderation.dispatch import ModerationJob
 from synapse_pangea_chat.moderation.disposition import (
     DISPOSITION_TABLE,
@@ -287,7 +286,7 @@ class TestBackgroundProcessDouble(unittest.IsolatedAsyncioTestCase):
             seen["flag"] = flag
 
         double = _BackgroundProcessDouble()
-        args = _background_process_args(
+        args = background_process_args(
             SimpleNamespace(hostname="example.org"), "desc", job
         )
         double(*args, 1, flag=True)
@@ -299,27 +298,18 @@ class TestBackgroundProcessDouble(unittest.IsolatedAsyncioTestCase):
             return None
 
         double = _BackgroundProcessDouble()
-        args = _background_process_args(
+        args = background_process_args(
             SimpleNamespace(hostname="example.org"), "desc", job
         )
         with self.assertRaises(TypeError):
             double(*args, 1, unsupported=True)
 
     def test_it_rejects_the_wrong_call_shape(self) -> None:
-        """Asserted on whichever Synapse is installed, never skipped.
-
-        On 1.159 the 1.124 shape puts the event where the callable belongs -
-        the production bug this chunk fixes. On 1.124 the 1.159 shape does the
-        same thing in the other direction. A test that asserts only under one
-        `if` proves nothing on the other pin.
-        """
+        """Leaving out the server name puts the event where the callable
+        belongs, which is the production bug this double exists to catch."""
         double = _BackgroundProcessDouble()
-        if "server_name" in double.signature.parameters:
-            wrong_shape: Tuple[Any, ...] = ("desc", _event("hi"), "text")
-        else:
-            wrong_shape = ("desc", "example.org", _event("hi"), "text")
         with self.assertRaises(TypeError):
-            double(*wrong_shape)
+            double("desc", _event("hi"), "text")
 
     def test_it_records_a_call_it_then_rejects(self) -> None:
         """`started` holds only the calls that ran, so a skip assertion written
@@ -1407,29 +1397,6 @@ class TestTier2RefusesToRunThroughAProxy(unittest.TestCase):
         )
         self.assertTrue(_bypasses_proxy(with_config, "choreo.example.org"))
         self.assertFalse(_bypasses_proxy(with_config, "elsewhere.example.org"))
-
-    def test_the_older_synapse_pin_keeps_its_no_proxy(self) -> None:
-        """Synapse 1.124's agent holds a bare `no_proxy` string and passes
-        `{"no": self.no_proxy}`; 1.159 holds a `proxy_config` object. Reading
-        only the newer shape refused startup on a 1.124 deployment that had
-        done exactly what the error message asks for, and COMPAT.yml declares
-        both pins supported."""
-        from synapse_pangea_chat.moderation.choreo_client import _bypasses_proxy
-
-        legacy = SimpleNamespace(
-            http_proxy_endpoint=None,
-            https_proxy_endpoint=object(),
-            no_proxy="choreo.example.org",
-        )
-        self.assertTrue(_bypasses_proxy(legacy, "choreo.example.org"))
-        self.assertFalse(_bypasses_proxy(legacy, "elsewhere.example.org"))
-        api = module_api_double(http_client=SimpleNamespace(agent=legacy))
-        module = ChatModeration(
-            api,
-            _tier2_config(moderation_choreo_base_url="https://choreo.example.org"),
-        )
-        self.addCleanup(_stop_tier2, module)
-        self.assertIsNotNone(module._dispatcher)
 
     def test_tier_1_only_deployments_are_unaffected(self) -> None:
         """The leak is Tier 2's transport. A homeserver running the pre-filter
