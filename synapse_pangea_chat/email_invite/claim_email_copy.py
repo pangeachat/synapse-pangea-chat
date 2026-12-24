@@ -9,7 +9,10 @@ at that moment, whenever its course was delivered.
 The copy's placeholders are the engagement copy library's own form, a name in
 single braces: ``{course_title}``, ``{cta_url}`` (the course on the dashboard)
 and ``{cta2_url}`` (the Teacher Support calendar). The module fills them and
-decides where the links go; the copy decides the words.
+decides where the links go; the copy decides the words. ``{dashboard_tour_html}``
+is a named component, HTML only: the animated tour of the dashboard, linked to
+the course there. The copy places it; the module owns its markup, so the copy
+stays prose.
 
 The read is bounded and happens in the claim notice's background send, not in
 the claim request. When the CMS is unreachable, or the published copy is not one
@@ -45,8 +48,17 @@ MAX_PART_CHARS = {"subject": 200, "html": 64_000, "text": 32_000}
 COURSE_TITLE = "course_title"
 CTA_URL = "cta_url"
 CTA2_URL = "cta2_url"
+DASHBOARD_TOUR_HTML = "dashboard_tour_html"
 #: What the module can fill. A copy naming anything else is not sent.
 KNOWN_PLACEHOLDERS = frozenset({COURSE_TITLE, CTA_URL, CTA2_URL})
+#: Components the module lays out itself. They exist only in the HTML part.
+HTML_COMPONENTS = frozenset({DASHBOARD_TOUR_HTML})
+DASHBOARD_TOUR_SRC = "https://assets.pangea.chat/email/dashboard-tour.gif"
+#: Shown in place of the image by a mail client that does not load images.
+DASHBOARD_TOUR_ALT = (
+    "A tour of the educator dashboard: sessions, roster, curriculum, "
+    "progress and safety"
+)
 _PLACEHOLDER = re.compile(r"\{([A-Za-z0-9_]+)\}")
 #: A call to action as the copy library writes it: one link in a ``cta-block``.
 _CTA_OPEN = '<div class="cta-block">'
@@ -74,12 +86,36 @@ def placeholders(template: str) -> set[str]:
     return set(_PLACEHOLDER.findall(template))
 
 
-def fill(template: str, values: Dict[str, str], *, escape: bool) -> str:
+def dashboard_tour_html(cta_url: str) -> str:
+    """The dashboard tour as the email shows it: the animation, centered and
+    linked to the course on the dashboard. The first frame is what a client that
+    does not animate shows, and the alt text what one that loads no images shows."""
+    return (
+        '<p style="margin: 0 0 20px; text-align: center">'
+        f'<a href="{html_escape(cta_url, quote=True)}">'
+        f'<img src="{DASHBOARD_TOUR_SRC}" alt="{DASHBOARD_TOUR_ALT}" width="520" '
+        'style="display: block; width: 100%; max-width: 520px; height: auto; '
+        'margin: 0 auto; border: 1px solid #e8e1f5; border-radius: 12px" />'
+        "</a></p>"
+    )
+
+
+def fill(
+    template: str,
+    values: Dict[str, str],
+    *,
+    escape: bool,
+    components: Optional[Dict[str, str]] = None,
+) -> str:
     """Literal replacement of the known placeholders, the values escaped for
-    HTML when ``escape``. The copy is never evaluated as a template."""
+    HTML when ``escape``. ``components`` are the module's own markup and go in
+    as they are. The copy is never evaluated as a template, and what is filled
+    in is not scanned again."""
 
     def value(match: "re.Match[str]") -> str:
         name = match.group(1)
+        if components and name in components:
+            return components[name]
         if name not in values:
             return match.group(0)
         return html_escape(values[name], quote=True) if escape else values[name]
@@ -135,8 +171,9 @@ def usable(email: Any) -> ClaimCopy:
             # The copy published before the dashboard-first email links the class,
             # not the dashboard: it is not this email.
             raise ClaimCopyUnusable("no_dashboard_link")
-    for part in parts.values():
-        if placeholders(part) - KNOWN_PLACEHOLDERS:
+    for name, part in parts.items():
+        known = KNOWN_PLACEHOLDERS | (HTML_COMPONENTS if name == "html" else set())
+        if placeholders(part) - known:
             raise ClaimCopyUnusable("unknown_placeholder")
     if placeholders(parts["subject"]) - {COURSE_TITLE}:
         raise ClaimCopyUnusable("link_in_subject")

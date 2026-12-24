@@ -13,10 +13,11 @@
                 </p>
                 <ul style="margin: 0 0 16px; padding-left: 20px">
                   <li>Add students</li>
-                  <li>(Optional) Review the Pangea Chat safety features</li>
-                  <li>(Optional) Tweak your curriculum</li>
-                  <li>(Optional) Buy student seats to Pangea Pro</li>
+                  <li>Review the Pangea Chat safety features</li>
+                  <li>Tweak your curriculum</li>
+                  <li>Buy student seats to Pangea Pro</li>
                 </ul>
+                {{ dashboard_tour_html|safe }}
                 {{ cta_button(dashboard_url, "Open dashboard") }}
                 <p>
                   Need help? <a href="{{ support_url }}" style="color: #5e3acf">Schedule a Teacher Support call</a> with the team.

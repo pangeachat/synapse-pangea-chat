@@ -46,7 +46,9 @@ from synapse_pangea_chat.email_invite.claim_email_copy import (
     COURSE_TITLE,
     CTA2_URL,
     CTA_URL,
+    DASHBOARD_TOUR_HTML,
     ClaimCopy,
+    dashboard_tour_html,
     html_parts,
 )
 from synapse_pangea_chat.email_invite.claim_email_copy import fill as fill_copy
@@ -271,7 +273,16 @@ class CourseClaimMailer:
                 html=self._claimed_cms_html.render(
                     app_name=self._app_name,
                     title=subject,
-                    parts=html_parts(fill_copy(copy.html, values, escape=True)),
+                    parts=html_parts(
+                        fill_copy(
+                            copy.html,
+                            values,
+                            escape=True,
+                            components={
+                                DASHBOARD_TOUR_HTML: dashboard_tour_html(cta_url)
+                            },
+                        )
+                    ),
                 ),
                 text=fill_copy(copy.text, values, escape=False),
             )
@@ -281,6 +292,7 @@ class CourseClaimMailer:
             "course_title": course_title,
             "dashboard_url": cta_url,
             "support_url": cta2_url,
+            "dashboard_tour_html": dashboard_tour_html(cta_url),
         }
         await self._send(
             email_address=email_address,
