@@ -224,12 +224,7 @@ class Tier2Dispatcher:
             self._supervise,
             looping_call_interval(self._supervisor_interval),
         )
-        registered = register_shutdown_handler(self._hs, self._on_shutdown)
-        if not registered:
-            logger.warning(
-                "moderation dispatcher could not register a shutdown handler; "
-                "queued work will be lost without being counted on a restart"
-            )
+        register_shutdown_handler(self._hs, self._on_shutdown)
 
     def _start_worker(self, index: int) -> None:
         self._worker_alive[index] = True

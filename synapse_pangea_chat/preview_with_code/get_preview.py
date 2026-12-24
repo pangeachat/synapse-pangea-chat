@@ -16,7 +16,7 @@ logger = logging.getLogger(
 def _content_dict(event: Any) -> Dict[str, Any]:
     # Synapse >=1.159 events are Rust-backed: .content is a Mapping
     # (builtins.JsonObject) that is not a dict subclass; nested values
-    # materialize as plain dicts. Synapse 1.124 returns a plain dict.
+    # materialize as plain dicts.
     content = getattr(event, "content", None)
     if isinstance(content, Mapping):
         return dict(content)

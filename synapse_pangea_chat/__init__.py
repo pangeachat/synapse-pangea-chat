@@ -950,16 +950,6 @@ class PangeaChat:
                 api, config, self.deliver_notice_resource.schedule
             ),
         )
-        # Existing callers use these routes until their next deployment.
-        # Both names share the resource, including authentication and limits.
-        self._api.register_web_resource(
-            path="/_synapse/client/pangea/v1/prepare_nudge",
-            resource=self.prepare_notice_resource,
-        )
-        self._api.register_web_resource(
-            path="/_synapse/client/pangea/v1/deliver_nudge",
-            resource=self.deliver_notice_resource,
-        )
         self.notice_refusal_store = RefusalStore(api)
         self.notice_unsubscribe_resource = NoticeUnsubscribe(
             api, config, self.notice_refusal_store
@@ -1073,24 +1063,6 @@ class PangeaChat:
     @staticmethod
     def parse_config(config: Dict[str, Any]) -> PangeaChatConfig:
         config = dict(config)
-        for suffix in (
-            "email_enabled",
-            "suppress_notice_push_rules",
-            "token_secret",
-            "token_ttl_days",
-            "email_postal_address",
-            "public_requests_per_burst",
-            "public_burst_duration_seconds",
-        ):
-            legacy_key = f"nudge_{suffix}"
-            canonical_key = f"notice_{suffix}"
-            if legacy_key not in config:
-                continue
-            if canonical_key in config and config[canonical_key] != config[legacy_key]:
-                raise ValueError(
-                    f'Conflicting config keys "{legacy_key}" and "{canonical_key}"'
-                )
-            config[canonical_key] = config[legacy_key]
 
         # --- public_courses config ---
         public_courses_burst_duration_seconds = config.get(

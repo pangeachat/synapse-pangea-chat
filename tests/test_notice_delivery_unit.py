@@ -213,33 +213,6 @@ class TestAppUrl(unittest.TestCase):
 
 
 class TestConfig(unittest.TestCase):
-    def test_legacy_notice_configuration_aliases(self):
-        base = {"cms_base_url": "x", "cms_service_api_key": "y"}
-        values = {
-            "email_enabled": True,
-            "email_postal_address": "1 Test Street",
-            "suppress_notice_push_rules": False,
-            "token_secret": "old-signing-key",
-            "token_ttl_days": 120,
-            "public_requests_per_burst": 40,
-            "public_burst_duration_seconds": 90,
-        }
-        legacy = {f"nudge_{key}": value for key, value in values.items()}
-        canonical = {f"notice_{key}": value for key, value in values.items()}
-        self.assertEqual(
-            PangeaChat.parse_config({**base, **legacy}),
-            PangeaChat.parse_config({**base, **canonical}),
-        )
-        self.assertEqual(
-            PangeaChat.parse_config({**base, **legacy, **canonical}),
-            PangeaChat.parse_config({**base, **canonical}),
-        )
-        with self.assertRaisesRegex(ValueError, "Conflicting config keys"):
-            PangeaChat.parse_config(
-                {**base, **legacy, **canonical, "notice_token_secret": "different"}
-            )
-        self.assertNotIn("notice_token_secret", legacy)
-
     def test_defaults_and_validation(self):
         config = PangeaChat.parse_config(
             {"cms_base_url": "x", "cms_service_api_key": "y"}

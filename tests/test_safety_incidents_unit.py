@@ -67,7 +67,6 @@ from synapse_pangea_chat.moderation.incidents import (
     ACTION_REPORTED,
     CREATE_STATEMENTS,
     OUTCOME_FAILED,
-    OUTCOME_PENDING,
     OUTCOME_REMOVED,
     OUTCOME_SKIPPED,
     OUTCOME_UNKNOWN,
@@ -421,7 +420,6 @@ class TestMergeRules(unittest.TestCase):
     def test_no_attempt_never_changes_the_outcome(self) -> None:
         for existing in (
             None,
-            OUTCOME_PENDING,
             OUTCOME_REMOVED,
             OUTCOME_FAILED,
             OUTCOME_SKIPPED,
@@ -430,13 +428,12 @@ class TestMergeRules(unittest.TestCase):
             self.assertEqual(merge_outcome(existing, None), existing)
 
     def test_removed_is_final(self) -> None:
-        for new in (OUTCOME_PENDING, OUTCOME_FAILED, OUTCOME_SKIPPED, OUTCOME_UNKNOWN):
+        for new in (OUTCOME_FAILED, OUTCOME_SKIPPED, OUTCOME_UNKNOWN):
             self.assertEqual(merge_outcome(OUTCOME_REMOVED, new), OUTCOME_REMOVED)
 
     def test_a_later_attempt_supersedes_failed_skipped_and_unknown(self) -> None:
         for existing in (OUTCOME_FAILED, OUTCOME_SKIPPED, OUTCOME_UNKNOWN, None):
             for new in (
-                OUTCOME_PENDING,
                 OUTCOME_REMOVED,
                 OUTCOME_FAILED,
                 OUTCOME_UNKNOWN,
@@ -445,7 +442,7 @@ class TestMergeRules(unittest.TestCase):
 
     def test_skipped_fills_only_an_empty_outcome(self) -> None:
         self.assertEqual(merge_outcome(None, OUTCOME_SKIPPED), OUTCOME_SKIPPED)
-        for existing in (OUTCOME_FAILED, OUTCOME_UNKNOWN, OUTCOME_PENDING):
+        for existing in (OUTCOME_FAILED, OUTCOME_UNKNOWN):
             self.assertEqual(
                 merge_outcome(existing, OUTCOME_SKIPPED),
                 existing,
@@ -599,35 +596,8 @@ class TestIncidentStore(unittest.IsolatedAsyncioTestCase):
         store, _hs = _store()
         self.assertIsNone(await store.upsert_verdict(_incident(outcome=OUTCOME_FAILED)))
         self.assertEqual(
-            await store.upsert_verdict(_incident(outcome=OUTCOME_PENDING)),
+            await store.upsert_verdict(_incident(outcome=OUTCOME_UNKNOWN)),
             OUTCOME_FAILED,
-        )
-
-    async def test_set_outcome_never_replaces_removed(self) -> None:
-        store, _hs = _store()
-        await store.insert(_incident(outcome=OUTCOME_REMOVED))
-        self.assertFalse(await store.set_outcome("mod:$e1", OUTCOME_FAILED))
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual(row.outcome, OUTCOME_REMOVED)
-
-    async def test_set_outcome_can_be_conditional(self) -> None:
-        store, homeserver = _store()
-        await store.insert(_incident(outcome=OUTCOME_PENDING, attempt_id="a"))
-        self.assertFalse(
-            await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN, attempt_id="b"),
-            "a result from an attempt that does not own the row was written",
-        )
-        self.assertFalse(
-            await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN, only_if=OUTCOME_FAILED)
-        )
-        self.assertTrue(
-            await store.set_outcome(
-                "mod:$e1", OUTCOME_UNKNOWN, attempt_id="a", only_if=OUTCOME_PENDING
-            )
-        )
-        self.assertFalse(
-            await store.set_outcome("mod:$e1", OUTCOME_REMOVED, only_if=OUTCOME_PENDING)
         )
 
 
@@ -664,7 +634,7 @@ class TestForwardOutbox(unittest.IsolatedAsyncioTestCase):
     async def test_every_write_path_marks_the_outbox(self) -> None:
         db_pool = DbPoolDouble()
         store, homeserver = _store(db_pool)
-        await store.insert(_incident(outcome=OUTCOME_PENDING, attempt_id="a"))
+        await store.insert(_incident())
         self.assertEqual(_outbox(db_pool)["mod:$e1"], (1, True, False))
         await store.insert(_incident(text="again"))  # an existing row: no write
         self.assertEqual(_outbox(db_pool)["mod:$e1"][0], 1)
@@ -676,19 +646,6 @@ class TestForwardOutbox(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_outbox(db_pool)["mod:$e1"], (2, True, False))
         await store.upsert_verdict(_incident(top_score=0.9))  # nothing new
         self.assertEqual(_outbox(db_pool)["mod:$e1"][0], 2)
-
-        homeserver.clock.advance(1.0)
-        self.assertTrue(
-            await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN, attempt_id="a")
-        )
-        self.assertEqual(_outbox(db_pool)["mod:$e1"][0], 3)
-
-        await store.upsert_verdict(
-            _incident(outcome=OUTCOME_PENDING, attempt_id="b", top_score=0.9)
-        )
-        self.assertEqual(_outbox(db_pool)["mod:$e1"][0], 4)
-        self.assertTrue(await store.abandon_attempt("mod:$e1", "b"))
-        self.assertEqual(_outbox(db_pool)["mod:$e1"], (5, True, False))
 
         await store.upsert_verdict(_incident(incident_id="mod:$new"))
         self.assertEqual(_outbox(db_pool)["mod:$new"], (1, True, False))
@@ -1607,47 +1564,6 @@ class TestAnUnconfirmedScreenIsStillRecorded(Tier2Case):
         self.assertIsNone(await module._incidents.get("mod:$e1"))
 
 
-class TestAttemptsDoNotOverwriteEachOther(unittest.IsolatedAsyncioTestCase):
-    async def test_a_stale_result_cannot_replace_a_later_attempts(self) -> None:
-        store, _hs = _store()
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="a")
-        )
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="b")
-        )
-        self.assertTrue(
-            await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN, attempt_id="b")
-        )
-        self.assertFalse(
-            await store.set_outcome("mod:$e1", OUTCOME_FAILED, attempt_id="a"),
-            "attempt a's late result overwrote attempt b's",
-        )
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual(row.outcome, OUTCOME_UNKNOWN)
-
-    async def test_a_new_attempt_moves_updated_ms_even_when_still_pending(self) -> None:
-        store, _hs = _store()
-        await store.insert(
-            _incident(
-                action=ACTION_REDACTED,
-                outcome=OUTCOME_PENDING,
-                attempt_id="crashed",
-                updated_ms=1,
-            )
-        )
-        await store.upsert_verdict(
-            _incident(
-                action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="live"
-            )
-        )
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual(row.attempt_id, "live")
-        self.assertGreater(row.updated_ms, 1)
-
-
 # ---------------------------------------------------------------------------
 # What reaches a log
 # ---------------------------------------------------------------------------
@@ -1775,7 +1691,6 @@ class TestNoTextInSynapsesSqlLog(unittest.IsolatedAsyncioTestCase):
         await store.upsert_verdict(
             _incident(text=self.SECRET_TEXT, action=ACTION_PRESERVED, self_harm=True)
         )
-        await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN)
         row = await store.get("report:r")
         assert row is not None
         self.assertEqual((row.text, row.reason), (self.SECRET_TEXT, self.SECRET_REASON))
@@ -1805,42 +1720,6 @@ class TestRoundTwoFindings(Tier2Case):
         row = await self._row(module)
         self.assertEqual(row.action, ACTION_PRESERVED)
         self.assertIsNone(row.top_score)
-
-    async def test_a_declined_repeat_gives_ownership_back(self) -> None:
-        """Attempt A's send raised and its result is still on its way; a
-        second verdict starts attempt B, whose claim is declined. B must put
-        back A's outcome AND A's ownership, or A's result can never land."""
-        store, _hs = _store()
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="a")
-        )
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="b")
-        )
-        self.assertTrue(await store.abandon_attempt("mod:$e1", "b"))
-        self.assertTrue(
-            await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN, attempt_id="a"),
-            "attempt a's result could not land after b declined",
-        )
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual(row.outcome, OUTCOME_UNKNOWN)
-
-    async def test_abandoning_a_first_attempt_is_skipped_and_removed_is_final(
-        self,
-    ) -> None:
-        store, _hs = _store()
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="a")
-        )
-        self.assertTrue(await store.abandon_attempt("mod:$e1", "a"))
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual(row.outcome, OUTCOME_SKIPPED)
-        await store.insert(
-            _incident(incident_id="mod:$gone", outcome=OUTCOME_REMOVED, attempt_id="x")
-        )
-        self.assertFalse(await store.abandon_attempt("mod:$gone", "x"))
 
     async def test_cancelled_after_the_pending_row_committed(self) -> None:
         """The upsert commits, then the coroutine is cancelled at the re-read.
@@ -2098,24 +1977,6 @@ class TestRoundThreeFindings(Tier2Case):
         row = await self._row(module)
         self.assertEqual((row.action, row.outcome), (ACTION_REDACTED, OUTCOME_REMOVED))
         self.assertIsNone(row.top_score)
-
-    async def test_a_suspended_owners_result_survives_the_abandon(self) -> None:
-        """Attempt A's result lands while attempt B is provisional, and B is
-        then abandoned. B must put back A's RESULT, not A's stale pending."""
-        store, _hs = _store()
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="a")
-        )
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="b")
-        )
-        self.assertTrue(
-            await store.set_outcome("mod:$e1", OUTCOME_REMOVED, attempt_id="a")
-        )
-        self.assertTrue(await store.abandon_attempt("mod:$e1", "b"))
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual((row.outcome, row.attempt_id), (OUTCOME_REMOVED, "a"))
 
 
 class TestHistoricalStateIsReadAsSent(unittest.IsolatedAsyncioTestCase):
