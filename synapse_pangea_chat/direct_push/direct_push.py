@@ -4,7 +4,6 @@ import json
 import logging
 import secrets
 import time
-from io import BytesIO
 from typing import TYPE_CHECKING, Any, Dict, Optional, cast
 
 from synapse.api.errors import (
@@ -15,14 +14,12 @@ from synapse.api.errors import (
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
-from synapse.logging.context import make_deferred_yieldable, run_in_background
+from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from twisted.internet import reactor
-from twisted.web.client import Agent, FileBodyProducer, readBody
 from twisted.web.http_headers import Headers
-from twisted.web.iweb import IBodyProducer
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.cms_http import cms_request
 from synapse_pangea_chat.direct_push.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.direct_push.types import (
     DeviceStatus,
@@ -35,6 +32,10 @@ if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.direct_push")
+
+# Sygnal answers with the refused push keys only.
+SYGNAL_MAX_BODY_BYTES = 1_000_000
+SYGNAL_BODY_TIMEOUT_SECONDS = 30
 
 
 class DirectPush(Resource):
@@ -303,27 +304,21 @@ class DirectPush(Resource):
         self, sygnal_url: Optional[str], payload: Dict[str, Any]
     ) -> bool:
         try:
-            agent = Agent(reactor)
             if sygnal_url is None:
                 return False
-            url = sygnal_url.encode("utf-8")
-            body_bytes = json.dumps(payload).encode("utf-8")
-
-            producer = FileBodyProducer(BytesIO(body_bytes))
-
-            response = await make_deferred_yieldable(
-                agent.request(
-                    b"POST",
-                    url,
-                    Headers({b"Content-Type": [b"application/json"]}),
-                    cast(IBodyProducer, producer),
-                )
+            code, raw_body = await cms_request(
+                self._api.http_client,
+                "POST",
+                sygnal_url,
+                Headers({"Content-Type": ["application/json"]}),
+                max_bytes=SYGNAL_MAX_BODY_BYTES,
+                body=payload,
+                timeout_seconds=SYGNAL_BODY_TIMEOUT_SECONDS,
+                reactor=self._api._hs.get_reactor(),
             )
 
-            raw_body = await make_deferred_yieldable(readBody(response))
-
-            if response.code >= 400:
-                logger.warning("Sygnal returned %s", response.code)
+            if code >= 400:
+                logger.warning("Sygnal returned %s", code)
                 return False
 
             return self._sygnal_accepted(payload, raw_body)
