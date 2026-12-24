@@ -13,6 +13,8 @@ import os
 import unittest
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from synapse.api.errors import LimitExceededError
+
 from synapse_pangea_chat.analytics_forward.config import (
     AnalyticsForwardConfig,
     parse_analytics_forward_config,
@@ -1023,7 +1025,7 @@ class TestConsentFence(unittest.IsolatedAsyncioTestCase):
             held_by_the_ingest(acked), [(0, self.OWED), (9, self.OWED), (9, [])]
         )
 
-    async def test_failing_join_retried_once_per_poll(self) -> None:
+    async def test_failing_join_is_first_retried_after_one_poll(self) -> None:
         store = FakeStore([self._invite()], head=4)
         consent = FakeConsent()
         results: List[Any] = [ConnectionError("join failed"), ("accept", 9)]
@@ -1047,6 +1049,66 @@ class TestConsentFence(unittest.IsolatedAsyncioTestCase):
         await fwd.step()
         self.assertEqual(ingest.bodies[-1]["pending_accepts"], [])
         self.assertEqual(ingest.bodies[-1]["accept_join_pos"], 9)
+
+    async def _answer_after(self, failures: List[Exception]) -> Tuple[Clock, Any]:
+        """Answer an invite whose join fails with each of ``failures`` first."""
+        consent = FakeConsent()
+        results: List[Any] = [*failures, ("accept", 9)]
+
+        async def flaky(room_id: str, user_id: str) -> Any:
+            consent.calls.append((room_id, user_id))
+            result = results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        consent.accept_if_consented = flaky  # type: ignore[method-assign]
+        clock = Clock()
+        fwd = _forwarder(FakeStore([], head=4), Ingest(), clock, consent=consent)
+        with self.assertLogs(
+            "synapse.modules.synapse_pangea_chat.analytics_forward", "WARNING"
+        ) as logs:
+            await fwd.answer(*self.INVITE)
+        self.assertEqual(results, [])
+        return clock, logs
+
+    async def test_failing_join_backs_off_to_the_cap(self) -> None:
+        clock, _ = await self._answer_after(
+            [LimitExceededError("rc", retry_after_ms=100) for _ in range(7)]
+        )
+        self.assertEqual(clock.slept, [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0])
+
+    async def test_rate_limited_join_waits_as_long_as_the_limiter_asks(self) -> None:
+        clock, _ = await self._answer_after(
+            [
+                LimitExceededError("rc", retry_after_ms=7500),
+                LimitExceededError("rc", retry_after_ms=90_000),
+                LimitExceededError("rc", retry_after_ms=None),
+            ]
+        )
+        # The second is past our own cap; the limiter's answer still holds.
+        self.assertEqual(clock.slept, [7.5, 90.0, 20.0])
+
+    async def test_a_join_that_succeeds_in_time_is_no_error(self) -> None:
+        sent = capture_sentry(self)
+        _, logs = await self._answer_after(
+            [LimitExceededError("rc", retry_after_ms=5000) for _ in range(5)]
+        )
+        self.assertEqual(sent, [])
+        self.assertEqual({r.levelname for r in logs.records}, {"WARNING"})
+
+    async def test_a_join_still_failing_after_15_minutes_is_reported(self) -> None:
+        for error, reason in (
+            (LimitExceededError("rc"), "analytics_forward.join_rate_limited"),
+            (RuntimeError("learner text"), "analytics_forward.join_failed"),
+        ):
+            with self.subTest(reason):
+                sent = capture_sentry(self)
+                await self._answer_after([error] * 20)
+                (event,) = sent
+                self.assertEqual((event["reason"], event["level"]), (reason, "error"))
+                self.assertEqual(event["tags"]["error_type"], type(error).__name__)
+                self.assertNotIn("learner", repr(sent))
 
     async def test_pending_invites_are_owed_before_anything_is_sent(self) -> None:
         store = FakeStore([], head=0)
