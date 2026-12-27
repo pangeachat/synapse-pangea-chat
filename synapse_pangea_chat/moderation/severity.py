@@ -98,16 +98,27 @@ DEFAULT_CATEGORY_THRESHOLDS: Dict[str, float] = {
     "hate/threatening": 0.20,
     "illicit/violent": 0.20,
     # --- The ordinary abuse taxonomy, at classroom settings ---------------
-    # Slurs, adult sexual content, violence and wrongdoing. Looser than the
-    # threatening sub-categories above and stricter than plain harassment,
-    # because each of these also fires on ordinary classroom vocabulary: a
-    # history lesson is violent, sex education and body vocabulary are
-    # `sexual`, and a news discussion is `illicit`.
+    # Slurs, adult sexual content, graphic violence and wrongdoing. Looser
+    # than the threatening sub-categories above and stricter than plain
+    # harassment, because each of these also fires on ordinary classroom
+    # vocabulary: sex education and body vocabulary are `sexual`, and a news
+    # discussion is `illicit`.
     "hate": 0.50,
     "sexual": 0.50,
-    "violence": 0.50,
     "violence/graphic": 0.50,
     "illicit": 0.50,
+    # --- Plain `violence`: measured, not a starting position --------------
+    # A learner telling what happened to them ("I fell off my bike and broke
+    # my arm", "a dog bit me and I needed stitches") is flagged `violence` on
+    # its own, and at 0.50 most such messages were removed (#292). Scored on
+    # staging in eight languages on 2026-12-24, 33 first-person injury and
+    # illness sentences reached at most 0.85, while 10 threats all scored
+    # 0.94 or more and each also tripped `harassment/threatening` at 0.46 or
+    # more, which redacts from 0.20. So 0.90 keeps the stories, and a threat
+    # is still removed twice over. `violence/graphic` stays at 0.50: only one
+    # of the 33 reached it, and that one is kept as a possible self-harm
+    # disclosure.
+    "violence": 0.90,
     # --- The swearing band ------------------------------------------------
     # The category the observed false positive came back under, and the one
     # where a language classroom differs most from a general-purpose product.
