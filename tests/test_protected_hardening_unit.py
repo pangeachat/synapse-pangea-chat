@@ -38,7 +38,6 @@ from synapse_pangea_chat.student_invitations.protected_api import (
     ProtectedCourseHandlers,
 )
 from tests.test_protected_courses_unit import (
-    LATER,
     FakeApi,
     FakeControls,
     _Base,
@@ -201,7 +200,7 @@ class TestUnrateLimitedJoin(IsolatedAsyncioTestCase):
         api.update_room_membership.assert_awaited_once()
 
 
-# --- 3. a granted request needs the consent recorded with it ---
+# --- 3. a request opened before the course became Protected ---
 
 
 class TestAnOlderRequestGrantedAfterProtection(_Base):
@@ -215,74 +214,27 @@ class TestAnOlderRequestGrantedAfterProtection(_Base):
         (inv,) = await self.h.add("someone@else.example")
         self.ident = inv["invitation_id"]
 
-    async def record(self) -> str:
+    async def test_its_grant_manages_without_asking(self) -> None:
+        await self.h.handlers.open(STUDENT, self.ident)
+        self.h.admins.protected.add(ROOM)
+        outcome, _ = await self.h.approvals.grant(self.ident, STUDENT, TEACHER)
+        self.assertEqual(outcome, "claimed")
         record = await self.store.managed_record(STUDENT, ROOM)
         assert record is not None
-        return str(record["status"])
-
-    async def test_it_is_asked_not_managed(self) -> None:
-        # Not Protected yet: the request is recorded with no question.
-        status, body = await self.h.handlers.open(STUDENT, self.ident)
-        self.assertEqual(body["result"], "pending")
-        self.h.admins.protected.add(ROOM)
-        outcome, _ = await self.h.approvals.grant(self.ident, STUDENT, TEACHER)
-        self.assertEqual(outcome, "claimed")
-        self.assertEqual(await self.record(), "asked")
+        self.assertEqual(record["status"], "managed")
         self.assertEqual(
-            (await self.ledger())[-1][:3], (STUDENT, TEACHER, "management_asked")
-        )
-        # Never managed on the way.
-        self.assertNotIn("management_started", [r[2] for r in await self.ledger()])
-        # Their answer is the existing one.
-        self.assertEqual(
-            await self.store.answer(
-                ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=LATER
-            ),
-            "managed",
+            [r[:3] for r in await self.ledger()],
+            [(STUDENT, TEACHER, "management_started")],
         )
 
-    async def test_a_record_kept_from_an_earlier_claim_is_asked_too(self) -> None:
-        # Managed by a claim before protection, then left the course: the
-        # setup asked only members, so the grant asks it.
-        await self.store.start_managed(
-            ROOM, STUDENT, actor="system", via="email", joined_at_ms=1, now_ms=1
-        )
+    async def test_it_manages_one_still_asked_as_an_existing_member(self) -> None:
+        await self.store.ask(ROOM, [(STUDENT, "code", 1)], TEACHER, 1)
         await self.h.handlers.open(STUDENT, self.ident)
         self.h.admins.protected.add(ROOM)
         await self.h.approvals.grant(self.ident, STUDENT, TEACHER)
-        self.assertEqual(await self.record(), "asked")
-
-    async def test_a_request_whose_check_missed_the_protection_is_asked(self) -> None:
-        # The course became Protected between the open route's consent check
-        # and its request: no consent is recorded, whatever the times say.
-        self.h.admins.protected.add(ROOM)
-        no_check = AsyncMock(return_value=False)
-        with patch.object(self.h.claims, "needs_consent", no_check):
-            await self.h.handlers.open(STUDENT, self.ident)
-        await self.h.approvals.grant(self.ident, STUDENT, TEACHER)
-        self.assertEqual(await self.record(), "asked")
-
-    async def test_consent_on_the_first_opening_is_recorded(self) -> None:
-        self.h.admins.protected.add(ROOM)
-        await self.h.handlers.open(STUDENT, self.ident, consent=True)
-        await self.h.approvals.grant(self.ident, STUDENT, TEACHER)
-        self.assertEqual(await self.record(), "managed")
-
-    async def test_consent_given_on_opening_is_recorded_and_managed(self) -> None:
-        await self.h.handlers.open(STUDENT, self.ident)
-        self.h.admins.protected.add(ROOM)
-        status, body = await self.h.handlers.open(STUDENT, self.ident)
-        self.assertEqual(body["result"], "needs_consent")
-        status, body = await self.h.handlers.open(STUDENT, self.ident, consent=True)
-        self.assertEqual(body["result"], "pending")
-        request = await self.store.get_request(self.ident, STUDENT)
-        assert request is not None
-        self.assertIsNotNone(request["consented_ms"])
-        made = [e for e in await self.h.events() if e["action"] == "request_made"]
-        self.assertEqual(len(made), 1)
-        outcome, _ = await self.h.approvals.grant(self.ident, STUDENT, TEACHER)
-        self.assertEqual(outcome, "claimed")
-        self.assertEqual(await self.record(), "managed")
+        record = await self.store.managed_record(STUDENT, ROOM)
+        assert record is not None
+        self.assertEqual(record["status"], "managed")
 
 
 # --- 4. the setup of a Protected course completes on a retry ---

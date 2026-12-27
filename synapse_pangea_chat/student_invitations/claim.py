@@ -4,9 +4,8 @@ Paths: the student opening their invitation, the teacher's Grant and Approve
 all, the ``ClaimByEmail`` hook on every sign-in and verified-email addition,
 and the Canvas link step and later launches (a row imported with exactly the
 account's own linked Canvas identity). No student confirmation is needed:
-managed-account consent lives in Pangea's Terms (seats amendment 2026-10-10),
-except for an account older than its invitation to a Protected course, which
-is asked first (``needs_consent``, #799).
+a Protected course's admin adds a student without asking them, whether their
+account is new or older than the invitation (managed-accounts doc, #513).
 
 Order: (1) force-join the account to the course with the shared
 ``assign_room_membership`` join (a no-op when already joined; joining is
@@ -40,7 +39,6 @@ from synapse_pangea_chat.student_invitations.report import log_id, report_failur
 from synapse_pangea_chat.student_invitations.store import (
     CLAIMED,
     DECISION_GRANTED,
-    MANAGED,
     NOT_ELIGIBLE,
     NOT_LIVE,
     STATE_INVITED,
@@ -55,10 +53,6 @@ logger = logging.getLogger(
 )
 
 MEMBERSHIP_JOIN = "join"
-# The account existed before its invitation and the course is Protected: it
-# is asked before the claim manages it (managed-accounts doc), and the
-# invitation stays ``invited`` until it accepts.
-NEEDS_CONSENT = "needs_consent"
 
 
 class Joiner(Protocol):
@@ -112,20 +106,16 @@ class StudentClaims:
         grant: bool = False,
         canvas_identity: Optional[CanvasIdentity] = None,
         actor: str = SYSTEM,
-        consent: bool = False,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """Claim ``invitation_id`` for ``user_id``. ``grant`` is the teacher
         ``actor``'s Grant of the account's request, recorded only if the claim
-        it allows happens. ``consent`` is the student accepting management
-        (``needs_consent``); a request the teacher grants carries the consent
-        given when the student opened the invitation, if they were asked.
-        ``canvas_identity`` is the (issuer, Canvas course, Canvas user id) of
-        the account's own Canvas link, from a validated launch.
+        it allows happens. ``canvas_identity`` is the (issuer, Canvas course,
+        Canvas user id) of the account's own Canvas link, from a validated
+        launch.
 
         Returns (outcome, row): ``claimed`` (also when already joined by this
         account), ``not_live``, ``not_eligible`` (no email match, no granted
-        request and no Canvas match), ``needs_consent`` or
-        ``already_claimed_in_course``. Raises
+        request and no Canvas match) or ``already_claimed_in_course``. Raises
         ``ClaimJoinFailed`` if the account cannot be joined to the course.
         """
         row = await self._store.get(invitation_id)
@@ -147,22 +137,8 @@ class StudentClaims:
         )
         if not (email_match or granted or canvas_match(row, canvas_identity)):
             return NOT_ELIGIBLE, row
-        # Asked because an educator may have typed someone else's address:
-        # the student's own Canvas identity is no typed address.
-        canvas = canvas_match(row, canvas_identity)
-        if not (consent or grant or canvas) and await self.needs_consent(row, user_id):
-            return NEEDS_CONSENT, row
 
         room_id = row["course_room_id"]
-        # A grant of a request opened without the consent the account needs
-        # (the course was not Protected then): asked, as existing members are.
-        ask = (
-            grant
-            and not consent
-            and request is not None
-            and request["consented_ms"] is None
-            and await self.needs_consent(row, user_id)
-        )
         # Judged for the claim's requester: the actor, or the student
         # themself when no one else acts (opening the link).
         with acting_for(user_id if actor == SYSTEM else actor):
@@ -187,7 +163,6 @@ class StudentClaims:
             managed=not is_admin,
             canvas_identity=canvas_identity,
             actor=actor,
-            ask=ask,
         )
         if outcome == CLAIMED and claimed is not None:
             logger.info("Claimed student invitation %s", log_id(invitation_id))
@@ -196,26 +171,6 @@ class StudentClaims:
             if not is_admin and await self._admins.is_protected(room_id):
                 self.regained(room_id, user_id)
         return outcome, claimed if claimed is not None else row
-
-    async def needs_consent(self, row: Dict[str, Any], user_id: str) -> bool:
-        """An account older than its invitation, to a Protected course, is
-        asked before a claim manages it; a course admin never is managed."""
-        room_id = row["course_room_id"]
-        if not await self._admins.is_protected(room_id):
-            return False
-        if await self.unmanaged(room_id, user_id):
-            return False
-        # Already in the course and managed by it (joined by class code or
-        # link): nothing to ask, and a decline could not take them out, since
-        # the course keeps them. One who has left is asked as before.
-        record = await self._store.managed_record(user_id, room_id)
-        if (
-            record is not None
-            and record["status"] == MANAGED
-            and await self._accounts.membership(room_id, user_id) == "join"
-        ):
-            return False
-        return await self._accounts.created_at_ms(user_id) < row["created_at_ms"]
 
     async def unmanaged(self, room_id: str, user_id: str) -> bool:
         """Never managed here: a course admin of this course, or a Synapse
