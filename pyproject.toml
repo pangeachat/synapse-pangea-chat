@@ -21,7 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   # for tests
-  "matrix-synapse == 1.159.0",
+  "matrix-synapse == 1.164.2",
   "prometheus-client == 0.27.0",
   "tox",
   "twisted == 26.10.0",
