@@ -1,6 +1,6 @@
 """Protected courses (pangeachat/.github#799): the course management event
 and its rules, the record and ledger rows a Protected course's memberships
-write, asking existing members, and existing-account consent at a claim.
+write, asking existing members, and a claim that asks no one.
 
 Over the real store on an in-memory database, with Synapse's surfaces as
 doubles; the routes against a real homeserver are in
@@ -585,56 +585,66 @@ class TestAskingExistingMembers(_Base):
         )
 
 
-class TestExistingAccountConsent(_Base):
-    """An account older than its invitation to a Protected course is asked
-    before a claim manages it; a new one is not."""
+class TestAClaimAsksNoOne(_Base):
+    """A Protected course's invited student is claimed and managed without
+    being asked, whether their account is new or older than the invitation
+    (managed-accounts doc, #513)."""
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
         self.h.admins.protected.add(ROOM)
-        self.created: Dict[str, int] = {STUDENT: 1}
 
         async def get_user_by_id(user_id: str) -> Any:
-            return SimpleNamespace(creation_ts=self.created[user_id])
+            return SimpleNamespace(creation_ts=1)  # older than any invitation
 
         self.h.main.get_user_by_id = get_user_by_id
         self.h.verify(STUDENT, INVITED_KEY)
 
-    async def test_open_needs_consent_then_claims_and_manages(self):
-        (inv,) = await self.h.add(INVITED)
-        ident = inv["invitation_id"]
-        status, body = await self.h.handlers.open(STUDENT, ident)
-        self.assertEqual((status, body["result"]), (200, "needs_consent"))
-        self.assertEqual((await self.h.row(ident))["state"], "invited")
-        self.assertEqual(self.h.joiner.joins, [])
-        # Sign-in does not claim it either.
-        await self.h.claims.claim_matching_for(STUDENT)
-        self.assertEqual((await self.h.row(ident))["state"], "invited")
-        status, body = await self.h.handlers.open(STUDENT, ident, consent=True)
-        self.assertEqual((status, body["result"]), (200, "claimed"))
-        record = await self.store.managed_record(STUDENT, ROOM)
-        assert record is not None
-        self.assertEqual((record["status"], record["joined_via"]), ("managed", "email"))
+    async def managed(self, user_id: str) -> Optional[Tuple[str, str]]:
+        record = await self.store.managed_record(user_id, ROOM)
+        if record is None:
+            return None
+        return record["status"], record["joined_via"]
 
-    async def test_an_account_already_managed_here_is_not_asked(self):
-        # Joined by class code first: the course already manages it, so the
-        # invitation claims at once rather than asking (and a decline could
-        # not take the student out).
-        await self.store.start_managed(
-            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=1
+    async def test_sign_in_claims_and_manages_an_existing_account(self):
+        (inv,) = await self.h.add(INVITED)
+        await self.h.claims.claim_matching_for(STUDENT)
+        row = await self.h.row(inv["invitation_id"])
+        self.assertEqual((row["state"], row["claimant"]), ("joined", STUDENT))
+        self.assertEqual(self.h.joiner.joins, [(ROOM, STUDENT)])
+        self.assertEqual(await self.managed(STUDENT), ("managed", "email"))
+        self.assertEqual(
+            [r[2] for r in await self.ledger()],
+            ["management_started"],
         )
-        self.h.main.membership[(ROOM, STUDENT)] = "join"
+
+    async def test_opening_the_link_claims_and_manages_an_existing_account(self):
         (inv,) = await self.h.add(INVITED)
         status, body = await self.h.handlers.open(STUDENT, inv["invitation_id"])
         self.assertEqual((status, body["result"]), (200, "claimed"))
+        self.assertEqual(await self.managed(STUDENT), ("managed", "email"))
 
-    async def test_a_new_account_or_a_course_that_is_not_protected_claims_at_once(
-        self,
-    ):
-        (inv,) = await self.h.add(INVITED)
-        self.created[STUDENT] = 10**12  # registered after the invitation
-        await self.h.claims.claim_matching_for(STUDENT)
-        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "joined")
+    async def test_another_address_records_its_request_at_once(self):
+        (inv,) = await self.h.add("someone@else.example")
+        ident = inv["invitation_id"]
+        status, body = await self.h.handlers.open(STUDENT, ident)
+        self.assertEqual((status, body["result"]), (200, "pending"))
+        self.assertIsNotNone(await self.store.get_request(ident, STUDENT))
+        self.assertIsNone(await self.managed(STUDENT))
+        # The educator's grant manages it, with nothing left to answer.
+        outcome, _ = await self.h.approvals.grant(ident, STUDENT, TEACHER)
+        self.assertEqual(outcome, "claimed")
+        self.assertEqual(await self.managed(STUDENT), ("managed", "grant"))
+
+    async def test_a_course_admin_or_a_server_admin_is_still_not_managed(self):
+        self.h.admins.admins.add((ROOM, STUDENT))
+        self.h.verify(THIRD, "third@school.example")
+        self.h.main.server_admins.add(THIRD)
+        await self.h.add(INVITED, "third@school.example")
+        for user_id in (STUDENT, THIRD):
+            await self.h.claims.claim_matching_for(user_id)
+            self.assertIn((ROOM, user_id), self.h.joiner.joins)
+            self.assertIsNone(await self.managed(user_id), user_id)
 
     async def test_a_claim_in_a_course_that_is_not_protected_gives_nothing_back(
         self,
@@ -658,14 +668,13 @@ class TestExistingAccountConsent(_Base):
         )
         await self.store.graduate(ROOM, [STUDENT], TEACHER, 2)
         await self.h.add(INVITED)
-        self.created[STUDENT] = 10**12  # not asked
         await self.h.claims.claim_matching_for(STUDENT)
         record = await self.store.managed_record(STUDENT, ROOM)
         assert record is not None
         self.assertEqual(record["status"], "managed")
         self.assertEqual(regained, [(ROOM, STUDENT)])
 
-    async def test_the_students_own_canvas_identity_is_not_asked(self):
+    async def test_the_students_own_canvas_identity_claims(self):
         identity = ("https://canvas.example", "ctx", "u1")
         await self.store.import_canvas(
             ROOM,
@@ -679,12 +688,6 @@ class TestExistingAccountConsent(_Base):
             "canvas-row", STUDENT, canvas_identity=identity
         )
         self.assertEqual(outcome, "claimed")
-
-    async def test_another_address_is_asked_before_its_request(self):
-        (inv,) = await self.h.add("someone@else.example")
-        status, body = await self.h.handlers.open(STUDENT, inv["invitation_id"])
-        self.assertEqual(body["result"], "needs_consent")
-        self.assertIsNone(await self.store.get_request(inv["invitation_id"], STUDENT))
 
 
 class FakeApi:

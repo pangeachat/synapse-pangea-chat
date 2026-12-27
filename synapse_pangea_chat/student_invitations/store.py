@@ -192,15 +192,17 @@ COLUMNS = (
     "joined_via",
 )
 _SELECT = "SELECT " + ", ".join(COLUMNS) + " FROM pangea_seat_invitation "
+# The table's ``consented_ms`` is left as stored, no longer read or written:
+# when an existing account accepted management, before it stopped being asked
+# (#513).
 REQUEST_COLUMNS = (
     "invitation_id",
     "user_id",
     "requested_at_ms",
     "decision",
-    "consented_ms",
 )
 _REQUEST_SELECT = (
-    "SELECT invitation_id, user_id, requested_at_ms, decision, consented_ms"
+    "SELECT invitation_id, user_id, requested_at_ms, decision"
     " FROM pangea_invitation_ack "
 )
 # T12's field names for the event columns (event_id, ts_ms, actor, action,
@@ -1591,12 +1593,11 @@ class StudentInvitationStore:
         return await self.db.runInteraction("pangea_managed_account_set", write)
 
     async def record_request(
-        self, invitation_id: str, user_id: str, now_ms: int, consent: bool = False
+        self, invitation_id: str, user_id: str, now_ms: int
     ) -> Tuple[str, Optional[Dict]]:
         """Record this account's request on an ``invited`` row (the caller
         has checked that the account does not have the invited address
         verified). Idempotent: an existing request and its decision stay.
-        ``consent`` records that the account accepted management (#799).
         Returns ("ok", request), ("not_live", None), or
         ("already_in_course", None) when the account holds a joined
         invitation in this course: then nothing is written (owner rule
@@ -1610,22 +1611,14 @@ class StudentInvitationStore:
                 return "not_live", None
             if _joined_in_course(txn, row["course_room_id"], user_id) is not None:
                 return "already_in_course", None
-            consented = now_ms if consent else None
             txn.execute(
                 "INSERT INTO pangea_invitation_ack"
-                " (invitation_id, user_id, requested_at_ms, decision, consented_ms)"
-                " VALUES (?, ?, ?, NULL, ?)"
+                " (invitation_id, user_id, requested_at_ms, decision)"
+                " VALUES (?, ?, ?, NULL)"
                 " ON CONFLICT (invitation_id, user_id) DO NOTHING",
-                (invitation_id, user_id, now_ms, consented),
+                (invitation_id, user_id, now_ms),
             )
-            if txn.rowcount != 1 and consent:
-                # Consent given on opening again is kept with the request.
-                txn.execute(
-                    "UPDATE pangea_invitation_ack SET consented_ms = ?"
-                    " WHERE invitation_id = ? AND user_id = ? AND consented_ms IS NULL",
-                    (now_ms, invitation_id, user_id),
-                )
-            elif txn.rowcount == 1:
+            if txn.rowcount == 1:
                 record_event(
                     txn,
                     room_id=row["course_room_id"],
@@ -1693,7 +1686,6 @@ class StudentInvitationStore:
         managed: bool = True,
         canvas_identity: Optional[CanvasIdentity] = None,
         actor: str = SYSTEM,
-        ask: bool = False,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """The claim's database step (C2.4 step 2), all or nothing.
 
@@ -1706,8 +1698,7 @@ class StudentInvitationStore:
         no other joined invitation in the course. A grant is recorded only
         together with the claim it allows. ``managed`` is False when the
         claimant administers the course (owner amendment 2026-10-09): no
-        managed record is written. With ``ask`` the claimant is asked
-        instead, as ``ask`` asks a member.
+        managed record is written.
         The claim and a grant are recorded as events in the same transaction.
         """
         await self.ensure()
@@ -1775,18 +1766,6 @@ class StudentInvitationStore:
             )
             if managed:
                 self._managed_changed(txn, [user_id])
-            if managed and ask:
-                _ask(
-                    txn,
-                    room_id,
-                    user_id,
-                    joined_via,
-                    now_ms,
-                    actor if grant_now else SYSTEM,
-                    now_ms,
-                    None,
-                )
-            elif managed:
                 # After the claim, so its event follows the claim's. A record
                 # kept from an earlier claim in this course (the student left
                 # and was invited again) stays as it is, with no new event; an
@@ -1832,8 +1811,7 @@ def migrate(txn: Any) -> None:
       ``requested_at_ms`` and ``disclosure_version`` is dropped;
     - the managed record keeps only ``created_at_ms``: ``since_ms`` is
       renamed and ``invited_by`` dropped;
-    - requests gain ``consented_ms``, when the account accepted management
-      as it opened the invitation (nullable: earlier requests carry none);
+    - requests gain ``consented_ms`` (nullable), no longer read or written;
     - invitations gain ``send_at_ms``, ``first_due_ms`` and ``joined_via``
       (nullable, so no row is rewritten) and the partial index of rows
       waiting to send, which is empty at this point;
@@ -1960,11 +1938,11 @@ def _ask(
     joined_at_ms: Optional[int],
     actor: str,
     now_ms: int,
-    since: Optional[int],
+    since: int,
 ) -> bool:
     """Ask one member (``ask``): a new ``asked`` record, or a managed one
-    made before ``since`` (any, when None) made asked, with a
-    ``management_asked`` row. Returns whether they were asked now."""
+    made before ``since`` made asked, with a ``management_asked`` row. Returns whether they were asked now.
+    """
     txn.execute(
         "INSERT INTO pangea_managed_account (user_id, course_room_id,"
         " created_at_ms, status, joined_via, joined_at_ms)"
@@ -1976,8 +1954,8 @@ def _ask(
         txn.execute(
             "UPDATE pangea_managed_account SET status = 'asked'"
             " WHERE user_id = ? AND course_room_id = ? AND status = 'managed'"
-            " AND (? IS NULL OR created_at_ms < ?)",
-            (user_id, room_id, since, since),
+            " AND created_at_ms < ?",
+            (user_id, room_id, since),
         )
     if txn.rowcount != 1:
         return False

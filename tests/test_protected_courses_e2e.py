@@ -503,6 +503,77 @@ class TestProtectedCoursesE2E(ProtectedE2E):
             body=body if body is not None else {"msgtype": "m.text", "body": "hi"},
         )
 
+    async def test_an_invited_existing_account_is_added_without_being_asked(
+        self,
+    ) -> None:
+        """Accounts older than their invitations (#513): one claimed as it
+        signs in, one opening its link with the answer an older app sends, one
+        in a course that is not Protected, and the course's own admin."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        teacher, t_token = await self.teacher()
+        names = ("signer", "opener", "private")
+        users = {name: await self.new_user(name) for name in names}
+        emails = {name: f"{self.localpart(name)}@pupil.test" for name in names}
+        # So each account is older than its invitation by Synapse's clock,
+        # which keeps an account's age in seconds.
+        time.sleep(1.1)
+        course, private = self.course(t_token), self.course(t_token)
+        self.set_controls(course, t_token, protected=True)
+        for name, (user_id, _) in users.items():
+            await self.confirm_address(user_id, emails[name])
+        emails["teacher"] = f"{self.localpart('teacher')}@school.test"
+
+        def add(room: str, *who: str) -> List[str]:
+            added = self.ok(
+                "POST",
+                P + "student_invitations/add",
+                t_token,
+                body={
+                    "room_id": room,
+                    "emails": [emails[name] for name in who],
+                    "source": "manual",
+                },
+            )["invitations"]
+            return [i["invitation_id"] for i in added]
+
+        (to_open,) = add(course, "opener")
+        opened = self.ok(
+            "POST",
+            P + f"student_invitations/{to_open}/open",
+            users["opener"][1],
+            body={"consent": True},
+        )
+        self.assertEqual(opened["result"], "claimed")
+        _, own = add(course, "signer", "teacher")
+        add(private, "private")
+        for name in ("signer", "private", "teacher"):
+            await self.login_user(self.localpart(name), "pw")
+        self.membership_becomes(course, users["signer"][0], t_token, "join")
+        self.membership_becomes(private, users["private"][0], t_token, "join")
+        self.assertEqual(
+            self.records(course, t_token),
+            {
+                users["signer"][0]: ("managed", "email"),
+                users["opener"][0]: ("managed", "email"),
+            },
+        )
+        # What manages each account now: a record in a course that is not
+        # Protected manages no one.
+        for name, courses in (("signer", [course]), ("private", [])):
+            mine = self.ok("GET", P + "course_management/mine", users[name][1])
+            self.assertEqual([c["room_id"] for c in mine["courses"]], courses)
+        # The admin's own invitation was claimed, and manages no one.
+        invited = self.ok(
+            "GET",
+            P + "student_invitations/list",
+            t_token,
+            params={"room_id": course},
+        )["invitations"]
+        (claimed,) = [r for r in invited if r["invitation_id"] == own]
+        self.assertEqual(claimed["state"], "joined")
+
     async def test_the_controls_end_to_end(self) -> None:
         await self.homeserver(
             module_config=self.config(), synapse_config_overrides=LIMITS

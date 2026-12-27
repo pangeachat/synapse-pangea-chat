@@ -608,10 +608,9 @@ class TestOpen(_Base):
         request = await self.h.store.get_request(ident, OTHER)
         self.assertEqual(
             set(request),
-            {"invitation_id", "user_id", "requested_at_ms", "decision", "consented_ms"},
+            {"invitation_id", "user_id", "requested_at_ms", "decision"},
         )
         self.assertIsNone(request["decision"])
-        self.assertIsNone(request["consented_ms"])
         self.assertEqual(
             [e["action"] for e in await self.h.events()],
             ["request_made", "students_added"],
@@ -717,10 +716,8 @@ class TestOpen(_Base):
     async def test_open_route_takes_the_id_from_the_path_and_an_empty_body(self):
         calls: List[Any] = []
 
-        async def handler(
-            caller: str, ident: str, consent: bool = False
-        ) -> Tuple[int, Any]:
-            calls.append((caller, ident, consent))
+        async def handler(caller: str, ident: str) -> Tuple[int, Any]:
+            calls.append((caller, ident))
             return 200, {}
 
         class Auth:
@@ -748,11 +745,11 @@ class TestOpen(_Base):
             return r
 
         self.assertEqual(await route._dispatch(request([b"open"], b"{}")), (200, {}))
-        self.assertEqual(calls, [(STUDENT, "inv-1", False)])
-        # Accepting management (#799) is the one other body.
+        self.assertEqual(calls, [(STUDENT, "inv-1")])
+        # An app build from before #513 may still accept management: ignored.
         body = b'{"consent": true}'
         self.assertEqual(await route._dispatch(request([b"open"], body)), (200, {}))
-        self.assertEqual(calls[-1], (STUDENT, "inv-1", True))
+        self.assertEqual(calls[-1], (STUDENT, "inv-1"))
         for body in (b"", b'{"x": 1}', b'{"consent": false}', b"[]", b"not json"):
             status, answer = await route._dispatch(request([b"open"], body))
             self.assertEqual(
@@ -2458,8 +2455,6 @@ class TestMigration(_Base):
                     "user_id": "u",
                     "requested_at_ms": 5,
                     "decision": "denied",
-                    # Added by the migration, empty for an earlier request.
-                    "consented_ms": None,
                 },
             )
             # A record from before #799 reads as managed, how it joined unknown.
