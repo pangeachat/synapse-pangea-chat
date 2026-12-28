@@ -160,6 +160,9 @@ class TestGetActivitySessionPreviews(unittest.IsolatedAsyncioTestCase):
                 [_child_row(SPACE_A, SESSION_1, {"via": ["my.domain.name"]})],
                 # plan query
                 [_plan_row(SESSION_1, {"activity_id": "act-1"})],
+                # joinable check: state, then members
+                [],
+                [],
             ]
         )
         preview: dict[str, Any] = {SESSION_1: {"pangea.activity_plan": {}}}
@@ -306,6 +309,9 @@ class TestGetLiveActivitySessionPreviews(unittest.IsolatedAsyncioTestCase):
                     _roles_row(SESSION_2, _roles((PEER, None)), ts=500),
                 ],
                 [(SESSION_1, USER)],
+                # joinable check: state, then members
+                [],
+                [],
             ]
         )
         return store
@@ -337,3 +343,54 @@ class TestGetLiveActivitySessionPreviews(unittest.IsolatedAsyncioTestCase):
         await _activity_session_ids([SESSION_1], None, store)
         query = store.db_pool.execute.await_args_list[0].args[1]
         self.assertNotIn("event_json", query)
+
+
+class TestUnjoinableSessionsLeftOut(unittest.IsolatedAsyncioTestCase):
+    def _store(self) -> Any:
+        store = _room_store()
+        store.db_pool.execute = AsyncMock(
+            side_effect=[
+                [
+                    _child_row(SPACE_A, SESSION_1, {"via": ["my.domain.name"]}),
+                    _child_row(SPACE_A, SESSION_2, {"via": ["my.domain.name"]}),
+                ],
+                [(SESSION_1, None), (SESSION_2, None)],
+            ]
+        )
+        return store
+
+    async def _previewed(self, hidden: Any) -> Any:
+        with (
+            patch(
+                "synapse_pangea_chat.activity_session_previews."
+                "get_activity_session_previews.get_room_preview",
+                new=AsyncMock(return_value={}),
+            ) as mock_preview,
+            patch(
+                "synapse_pangea_chat.activity_session_previews."
+                "get_activity_session_previews.unjoinable_session_ids",
+                new=hidden,
+            ),
+        ):
+            await get_activity_session_previews(
+                [SPACE_A], None, USER, MagicMock(), self._store(), MagicMock()
+            )
+        return mock_preview.await_args_list[0].args[0]
+
+    async def test_an_unjoinable_session_is_not_previewed(self) -> None:
+        hidden = AsyncMock(return_value={SESSION_2})
+        self.assertEqual(await self._previewed(hidden), [SESSION_1])
+        # Each session goes to the check with the courses that list it.
+        self.assertEqual(
+            hidden.await_args_list[0].args[0],
+            {SESSION_1: [SPACE_A], SESSION_2: [SPACE_A]},
+        )
+
+    async def test_a_failed_check_offers_every_session(self) -> None:
+        hidden = AsyncMock(side_effect=RuntimeError("boom"))
+        with self.assertLogs(
+            "synapse.module.synapse_pangea_chat.activity_session_previews",
+            level="ERROR",
+        ):
+            previewed = await self._previewed(hidden)
+        self.assertEqual(previewed, [SESSION_1, SESSION_2])
