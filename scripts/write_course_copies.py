@@ -9,8 +9,8 @@ current and the new quest and its current name and topic, so the endpoint only
 builds the list (set_course_plan.py module docstring, step 3).
 
 A space whose record the app does not read as a list counts as having none,
-by the released app's rule (client v5.1.0+1 ``course_missions_event.dart``,
-``courseMissions`` and ``CourseMissionsEvent.tryParse``): an empty record
+by the app's rule (client ``course_missions_event.dart``,
+``CourseListRules.ofCourse``), whoever sent it (client#10313): an empty record
 (``{}``, which the app writes when a plan changes with no snapshot at hand) or
 a malformed one. Those spaces show their quest live, as one with no record
 does. Their record is replaced through ``replace_copy_event_id``, so a list a
