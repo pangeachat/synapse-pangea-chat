@@ -106,6 +106,66 @@ class TestInvitations(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await self.store.for_code("ABC2DEF"))
         self.assertTrue(await self.claims.code_in_use("abc2def"))
 
+    async def _share_kit(self, ident):
+        status = await self.store.status(ident)
+        self.assertNotIn("@school.example", json.dumps(status))
+        return status["share_kit_sent_at_ms"], status["share_kit_attempts"]
+
+    async def test_status_says_when_the_share_kit_was_sent_and_in_how_many_attempts(
+        self,
+    ):
+        self.assertEqual(await self._share_kit(self.ident), (None, 0))
+        await self.store.reserve_creation(self.ident, "@teacher:x")
+        await self.store.associate(self.ident, "@teacher:x", "!room:x")
+        await self.store.complete(self.ident, "@teacher:x", "!room:x", 10)
+        # Owed, then tried and not known to be sent: a claim is never a send.
+        self.assertEqual(await self._share_kit(self.ident), (None, 0))
+        await self.claims.reserve_notice("!room:x", "@teacher:x", 12, 100)
+        self.assertEqual(await self._share_kit(self.ident), (None, 1))
+        # The first send timed out and the retry was accepted.
+        await self.claims.reserve_notice("!room:x", "@teacher:x", 200, 100)
+        await self.claims.mark_notice_sent("!room:x", "@teacher:x", 210)
+        self.assertEqual(await self._share_kit(self.ident), (210, 2))
+        # Revoking a claimed invitation takes back no email.
+        await self.store.revoke(self.ident)
+        self.assertEqual((await self.store.status(self.ident))["status"], "revoked")
+        self.assertEqual(await self._share_kit(self.ident), (210, 2))
+
+    async def test_an_instructor_invitation_never_reports_the_courses_share_kit(self):
+        await self.store.reserve_creation(self.ident, "@teacher:x")
+        await self.store.associate(self.ident, "@teacher:x", "!room:x")
+        await self.store.complete(self.ident, "@teacher:x", "!room:x", 10)
+        await self.claims.reserve_notice("!room:x", "@teacher:x", 12, 100)
+        await self.claims.mark_notice_sent("!room:x", "@teacher:x", 14)
+        instructor, _ = await self.store.prepare(
+            "@operator:x",
+            "instructor-1",
+            {"kind": "instructor", "course_plan_id": "quest", "title": "Course"},
+            "colleague@school.example",
+            "mno4pqr",
+            2,
+            room_id="!room:x",
+        )
+        await self.store.reserve_creation(instructor, "@colleague:x")
+        await self.store.associate(instructor, "@colleague:x", "!room:x")
+        await self.store.complete_instructor(instructor, "@colleague:x", "!room:x", 15)
+        self.assertEqual(await self._share_kit(instructor), (None, 0))
+
+    async def test_a_room_backed_claims_status_reports_its_share_kit_too(self):
+        await self.claims.record("!old:x", "teacher@school.example", "l3gacy1", 1)
+        await self.claims.claim("!old:x", "@teacher:x", 2)
+        await self.claims.mark_promoted("!old:x", "@teacher:x", 3)
+        await self.claims.reserve_notice("!old:x", "@teacher:x", 4, 100)
+        status = await self.claims.status("!old:x")
+        self.assertEqual(
+            (status["share_kit_sent_at_ms"], status["share_kit_attempts"]), (None, 1)
+        )
+        await self.claims.mark_notice_sent("!old:x", "@teacher:x", 5)
+        status = await self.claims.status("!old:x")
+        self.assertEqual(
+            (status["share_kit_sent_at_ms"], status["share_kit_attempts"]), (5, 1)
+        )
+
     async def test_claimed_by_lists_only_the_callers_completed_course_claims(self):
         self.assertEqual(await self.store.claimed_by("@teacher:x"), [])
         await self.store.reserve_creation(self.ident, "@teacher:x")
