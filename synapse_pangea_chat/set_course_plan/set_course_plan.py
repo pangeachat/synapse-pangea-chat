@@ -37,8 +37,8 @@ Steps:
    old copy's (1 if none) so an open Studio refuses a stale publish. Re-read
    the plan and copy after the read; either changed: 409, nothing written. A
    read that fails refuses the whole request with its code and writes
-   nothing: an empty list would put the shared quest in place of the course's
-   own, the silent loss this replaced. The failure is captured.
+   nothing: an empty list would lose the course's own Can-Dos. The failure is
+   captured.
 5. Write the plan with ``uuid`` set to the new quest. ``l2`` and every other
    field are kept and the request cannot change them; the legacy
    ``course_plan_id`` is dropped.

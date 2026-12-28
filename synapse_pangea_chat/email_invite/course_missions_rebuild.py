@@ -6,8 +6,7 @@ creates the course either way. Two outcomes are built again here, after
 ``REBUILD_DELAYS_SECONDS``:
 
 - The read failed for a reason a later attempt can get past: the course has
-  no list and reads the shared quest. The list is written only while the
-  course still has none of its own.
+  no list. It is written only while the course still has none of its own.
 - The read finished, but some Can-Dos' ranked rows were not read in time, so
   their pins were ranked from the newest library page. The list the claim
   wrote (``expected``) is replaced, one revision up, only while the course

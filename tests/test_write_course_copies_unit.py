@@ -93,8 +93,8 @@ def _course(
 
 
 class TestHowTheAppReadsTheRecord(unittest.TestCase):
-    """list_record and is_valid_list follow client v5.1.0+1
-    course_missions_event.dart: courseMissions and CourseMissionsEvent.tryParse."""
+    """list_record and is_valid_list follow the app's course_missions_event.dart:
+    CourseListRules.ofCourse and CourseMissionsEvent.tryParse."""
 
     def kind(self, events: List[Dict[str, Any]]) -> str:
         return script.list_record(events)[0]

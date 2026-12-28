@@ -8,8 +8,8 @@ is returned as stored:
   id, activity ids and note: what a preview of the course shows. Due dates,
   the time zone, hidden and removed activities, and the fields only Content
   Studio reads stay out.
-- ``pangea.teacher_mode`` keeps only ``pinned_activities_by_objective``, which a
-  course without its own list shows instead.
+- ``pangea.teacher_mode`` keeps only ``pinned_activities_by_objective``, which app
+  v5.2.0+1 shows for a course without its own list.
 
 A preview shows the list the course's members see. The app refuses a whole
 list when one field fails its strict parse (``CourseMissionsEvent.tryParse``),

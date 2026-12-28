@@ -11,7 +11,7 @@ builds the list (set_course_plan.py module docstring, step 3).
 A space whose record the app does not read as a list counts as having none,
 by the app's rule (client ``course_missions_event.dart``,
 ``CourseListRules.ofCourse``), whoever sent it (client#10313): an empty record
-(``{}``, which the app writes when a plan changes with no snapshot at hand) or
+(``{}``, which older apps write when a plan changes with no snapshot at hand) or
 a malformed one. The app shows no Can-Dos in those spaces, as in one with no
 record. Their record is replaced through ``replace_copy_event_id``, so a list a
 teacher publishes after the read is never overwritten. A record with ``missions: []`` is a valid list and is
