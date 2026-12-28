@@ -150,11 +150,9 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
         self,
         teacher_token: str,
         plan: Optional[Dict[str, Any]] = None,
-        member_events: Tuple[str, ...] = (),
     ) -> str:
         """A course space as production has it: any member may link a child,
-        and its quest named in pangea.course_plan. ``member_events`` are
-        further state any member may write."""
+        and its quest named in pangea.course_plan."""
         response = requests.post(
             self._url("/_matrix/client/v3/createRoom"),
             headers=self._headers(teacher_token),
@@ -162,12 +160,7 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
                 "preset": "public_chat",
                 "visibility": "private",
                 "creation_content": {"type": "m.space"},
-                "power_level_content_override": {
-                    "events": {
-                        "m.space.child": 0,
-                        **dict.fromkeys(member_events, 0),
-                    }
-                },
+                "power_level_content_override": {"events": {"m.space.child": 0}},
                 "initial_state": [
                     {
                         "type": "pangea.course_plan",
@@ -677,17 +670,15 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
         in_quest = self._discussion("in-quest")
         self.assertEqual(self._place(older_token, older, in_quest).status_code, 200)
 
-        # A Mission the quest does not carry is the course's once a course
-        # admin's own Can-Do list adds it, and never because a student's does.
-        course_id = self._course(
-            teacher_token, member_events=("pangea.course_missions",)
-        )
+        # A Mission the quest does not carry is the course's once its own
+        # Can-Do list adds it, which a student cannot write.
+        course_id = self._course(teacher_token)
         ((_, token),) = await self._students(course_id, 1)
         added = self._discussion("added", learningObjectiveRefs=["lo-added"])
         self.assertEqual(self._place(token, course_id, added).status_code, 404)
 
-        def write_copy(writer_token: str) -> None:
-            response = requests.put(
+        def write_copy(writer_token: str) -> int:
+            return requests.put(
                 self._room_url(course_id, "state/pangea.course_missions/"),
                 headers=self._headers(writer_token),
                 json={
@@ -699,12 +690,11 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
                     ],
                 },
                 timeout=10,
-            )
-            self.assertEqual(response.status_code, 200, response.text)
+            ).status_code
 
-        write_copy(token)
+        self.assertEqual(write_copy(token), 403)
         self.assertEqual(self._place(token, course_id, added).status_code, 404)
-        write_copy(teacher_token)
+        self.assertEqual(write_copy(teacher_token), 200)
         self.assertEqual(self._place(token, course_id, added).status_code, 200)
 
     async def test_a_cms_that_is_down_or_slow_answers_502(self):
