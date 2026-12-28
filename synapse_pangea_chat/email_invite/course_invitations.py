@@ -771,6 +771,28 @@ class CourseInvitationStore:
         result["delivery_outcome"] = (
             result["deliveries"][-1]["outcome"] if result["deliveries"] else "unsent"
         )
+
+        def share_kit(txn):
+            # The claim row `complete` wrote for this invitation, found by its
+            # fingerprint: an instructor invitation into the same room owes no
+            # share kit and must not report the course's.
+            txn.execute(
+                """SELECT notice_sent_at_ms, notice_attempts FROM pangea_course_claim
+                WHERE room_id = ? AND admin_code_sha256 = ?""",
+                (row["room_id"], "invitation:" + invitation_id),
+            )
+            return txn.fetchone()
+
+        # When the mail server took the share kit, and how many sends were started:
+        # more than one means an earlier send failed or timed out, and one that timed
+        # out may still have arrived. Only a claimed course has one, and its claim
+        # row's table exists because completing the claim wrote to it.
+        sent = None
+        if result["kind"] == "course" and result["status"] == "completed":
+            sent = await self.db.runInteraction(
+                "pangea_invitation_share_kit", share_kit
+            )
+        result["share_kit_sent_at_ms"], result["share_kit_attempts"] = sent or (None, 0)
         return result
 
     async def teacher_invitations(self, room_id):

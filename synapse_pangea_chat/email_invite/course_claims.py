@@ -385,7 +385,8 @@ class CourseClaimStore:
 
         def select(txn):
             txn.execute(
-                "SELECT claimed_by, promoted_at_ms, created_at_ms FROM pangea_course_claim WHERE room_id = ?",
+                "SELECT claimed_by, promoted_at_ms, created_at_ms, notice_sent_at_ms, notice_attempts"
+                " FROM pangea_course_claim WHERE room_id = ?",
                 (room_id,),
             )
             row = txn.fetchone()
@@ -395,7 +396,7 @@ class CourseClaimStore:
                 raise SynapseError(
                     404, "No claim record for this room", "ORG.PANGEA.NO_CLAIM_RECORD"
                 )
-            claimant, completed, created = row
+            claimant, completed, created, sent, attempts = row
             return {
                 "invitation_id": room_id,
                 "room_id": room_id,
@@ -409,6 +410,9 @@ class CourseClaimStore:
                 "completed_at_ms": completed,
                 "deliveries": [],
                 "delivery_outcome": "uncertain",
+                # As CourseInvitationStore.status reports them.
+                "share_kit_sent_at_ms": sent,
+                "share_kit_attempts": attempts,
             }
 
         return await self._db_pool.runInteraction("pangea_legacy_claim_status", select)
