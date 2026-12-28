@@ -3,12 +3,10 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-from synapse.api.constants import EventTypes
 from synapse.module_api import ModuleApi
 from synapse.storage.databases.main.room import RoomStore
 
 from synapse_pangea_chat.room_preview.constants import (
-    COURSE_ADMIN_POWER_LEVEL,
     EVENT_TYPE_M_ROOM_JOIN_RULES,
     EVENT_TYPE_M_ROOM_MEMBER,
     JOIN_RULE_CONTENT_KEY,
@@ -178,35 +176,6 @@ def _teacher_mode_event(event_data: Dict[str, Any]) -> Dict[str, Any]:
     content = event_data.get("content")
     pins = teacher_mode_preview(content if isinstance(content, dict) else {})
     return {**event_data, "content": pins}
-
-
-async def _keep_lists_from_course_admins(
-    room_id: str, room_data: Dict[str, Dict[str, Any]], api: ModuleApi
-) -> None:
-    """Empty each previewed Can-Do list whose sender is not a course admin now
-    (power level 100; a creator counts in rooms that give creators power). The
-    app ignores such a list for members, so the preview does too. The cached
-    answer is dropped when the room's power levels change (PangeaChat
-    ``_on_new_event_room_preview``)."""
-    # Imported here: room_code's package imports the modules that load this one.
-    from synapse_pangea_chat.room_code.instructor_access import user_power
-
-    lists = room_data.get(PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE, {})
-    if not any(event.get("content") for event in lists.values()):
-        return
-    state = await api.get_room_state(
-        room_id, [(EventTypes.Create, ""), (EventTypes.PowerLevels, "")]
-    )
-    for state_key, event in lists.items():
-        if not event.get("content"):
-            continue
-        if user_power(state, event.get("sender")) >= COURSE_ADMIN_POWER_LEVEL:
-            continue
-        logger.info(
-            "Can-Do list in %s was not sent by a course admin; previewed as no list",
-            room_id,
-        )
-        lists[state_key] = {**event, "content": {}}
 
 
 async def _get_membership_summary(
@@ -485,8 +454,6 @@ async def get_room_preview(
 
     # Cache each room's data individually and add to result
     for room_id, room_data in fetched_room_data.items():
-        await _keep_lists_from_course_admins(room_id, room_data, api)
-
         # Get current membership summary and add to room data
         membership_summary = await _get_membership_summary(room_id, api, room_store)
 

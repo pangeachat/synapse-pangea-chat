@@ -4,7 +4,7 @@
 The preview answers anyone signed in, so it returns only what a preview shows.
 It must also refuse what the app refuses for the course's members: the app
 drops a whole list when one field fails its strict parse
-(``CourseMissionsEvent.tryParse``) or its sender is not a course admin now.
+(``CourseMissionsEvent.tryParse``).
 
 The due dates below were read with Dart 3.41, the SDK of the client's pinned
 Flutter (3.41.4), run on the VM and compiled to JavaScript.
@@ -15,11 +15,8 @@ from __future__ import annotations
 import copy
 import json
 import unittest
-from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 from unittest.mock import AsyncMock, MagicMock
-
-from synapse.api.room_versions import RoomVersion, RoomVersions
 
 from synapse_pangea_chat.room_preview.course_list import (
     course_missions_preview,
@@ -241,8 +238,7 @@ class TestTeacherModePreview(unittest.TestCase):
 
 ROOM = "!course:d"
 TEACHER = "@teacher:d"
-MODERATOR = "@moderator:d"
-CREATOR = "@creator:d"
+FORMER_ADMIN = "@former:d"
 
 
 def _event(event_type: str, sender: str, content: Dict[str, Any]) -> str:
@@ -272,21 +268,10 @@ def _store(list_sender: str, list_content: Dict[str, Any]) -> Any:
     return store
 
 
-def _api(room_version: RoomVersion, users: Dict[str, int]) -> Any:
-    """The room's create event and power levels for the sender check; no
-    members, for the membership summary."""
-    create = SimpleNamespace(sender=CREATOR, content={}, room_version=room_version)
-    power = SimpleNamespace(content={"users": users, "users_default": 0})
-
-    async def get_room_state(
-        room_id: str, event_filter: Optional[List[Tuple[str, str]]] = None
-    ) -> Dict[Tuple[str, str], Any]:
-        if event_filter is None:
-            return {}
-        return {("m.room.create", ""): create, ("m.room.power_levels", ""): power}
-
+def _api() -> Any:
+    """A room with no members, for the membership summary."""
     api = MagicMock()
-    api.get_room_state = AsyncMock(side_effect=get_room_state)
+    api.get_room_state = AsyncMock(return_value={})
     return api
 
 
@@ -299,7 +284,7 @@ def _config() -> Any:
     return config
 
 
-class TestPreviewedListSender(unittest.IsolatedAsyncioTestCase):
+class TestPreviewedList(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         _room_cache.clear()
 
@@ -307,16 +292,15 @@ class TestPreviewedListSender(unittest.IsolatedAsyncioTestCase):
         _room_cache.clear()
 
     async def _read(
-        self, api: Any, list_sender: str, list_content: Dict[str, Any] = STORED_LIST
+        self, list_sender: str, list_content: Dict[str, Any] = STORED_LIST
     ) -> Dict[str, Any]:
         rooms = await get_room_preview(
-            [ROOM], api, _store(list_sender, list_content), _config()
+            [ROOM], _api(), _store(list_sender, list_content), _config()
         )
         return rooms[ROOM]
 
     async def test_a_course_admins_list_previews(self) -> None:
-        api = _api(RoomVersions.V11, {CREATOR: 100, TEACHER: 100, MODERATOR: 50})
-        room = await self._read(api, TEACHER)
+        room = await self._read(TEACHER)
         event = room["pangea.course_missions"]["default"]
         self.assertEqual(event["content"], PREVIEWED_LIST)
         self.assertEqual(event["sender"], TEACHER)
@@ -325,40 +309,22 @@ class TestPreviewedListSender(unittest.IsolatedAsyncioTestCase):
             {"pinned_activities_by_objective": {"lo-a": ["a1"]}},
         )
 
-    async def test_a_list_from_anyone_else_is_no_list(self) -> None:
-        api = _api(RoomVersions.V11, {CREATOR: 100, TEACHER: 100, MODERATOR: 50})
-        room = await self._read(api, MODERATOR)
-        self.assertEqual(room["pangea.course_missions"]["default"]["content"], {})
-        # The pins are the app's to judge, whoever set them.
-        self.assertEqual(
-            room["pangea.teacher_mode"]["default"]["content"],
-            {"pinned_activities_by_objective": {"lo-a": ["a1"]}},
-        )
-
-    async def test_a_creator_counts_where_the_room_gives_creators_power(
+    async def test_a_list_previews_when_its_publisher_is_no_longer_an_admin(
         self,
     ) -> None:
-        # A version 12 room lists no power level for its creator.
-        room = await self._read(_api(RoomVersions.V12, {TEACHER: 100}), CREATOR)
+        # client#10313: the list is the course's, not its publisher's.
+        room = await self._read(FORMER_ADMIN)
         self.assertEqual(
             room["pangea.course_missions"]["default"]["content"], PREVIEWED_LIST
         )
-        _room_cache.clear()
-        room = await self._read(_api(RoomVersions.V11, {TEACHER: 100}), CREATOR)
-        self.assertEqual(room["pangea.course_missions"]["default"]["content"], {})
 
-    async def test_a_malformed_list_is_no_list_without_a_state_read(self) -> None:
-        api = _api(RoomVersions.V11, {TEACHER: 100})
-        room = await self._read(api, TEACHER, _with(["revision"], 0))
+    async def test_a_malformed_list_is_no_list(self) -> None:
+        room = await self._read(TEACHER, _with(["revision"], 0))
         self.assertEqual(room["pangea.course_missions"]["default"]["content"], {})
-        # Only the membership summary read the room's state.
-        self.assertEqual(api.get_room_state.await_count, 1)
 
     async def test_a_cleared_list_stays_empty(self) -> None:
-        api = _api(RoomVersions.V11, {TEACHER: 100})
-        room = await self._read(api, TEACHER, {})
+        room = await self._read(TEACHER, {})
         self.assertEqual(room["pangea.course_missions"]["default"]["content"], {})
-        self.assertEqual(api.get_room_state.await_count, 1)
 
 
 if __name__ == "__main__":

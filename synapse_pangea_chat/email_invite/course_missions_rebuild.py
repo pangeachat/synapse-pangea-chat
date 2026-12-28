@@ -6,8 +6,7 @@ creates the course either way. Two outcomes are built again here, after
 ``REBUILD_DELAYS_SECONDS``:
 
 - The read failed for a reason a later attempt can get past: the course has
-  no list and reads the shared quest. The list is written only while the
-  course still has none of its own.
+  no list. It is written only while the course still has none of its own.
 - The read finished, but some Can-Dos' ranked rows were not read in time, so
   their pins were ranked from the newest library page. The list the claim
   wrote (``expected``) is replaced, one revision up, only while the course
@@ -19,7 +18,7 @@ course meanwhile may have been left with no list by the app, and the old
 quest's Can-Dos must not land in the new course. A
 rebuild has no one waiting on it, so its read gets ``REBUILD_BUDGET_SECONDS``.
 The list is sent by the course's strongest joined local instructor, as
-set_course_plan sends one: readers ignore a list sent below power level 100.
+set_course_plan sends one: a new course takes a list only from power level 100.
 
 The attempts are timers in this process: a restart before they finish drops
 them. The claim's capture is what tells an operator to build the list

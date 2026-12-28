@@ -93,8 +93,8 @@ def _course(
 
 
 class TestHowTheAppReadsTheRecord(unittest.TestCase):
-    """list_record and is_valid_list follow client v5.1.0+1
-    course_missions_event.dart: courseMissions and CourseMissionsEvent.tryParse."""
+    """list_record and is_valid_list follow the app's course_missions_event.dart:
+    CourseListRules.ofCourse and CourseMissionsEvent.tryParse."""
 
     def kind(self, events: List[Dict[str, Any]]) -> str:
         return script.list_record(events)[0]
@@ -112,43 +112,9 @@ class TestHowTheAppReadsTheRecord(unittest.TestCase):
             script.VALID,
         )
 
-    def test_a_list_from_below_power_level_100_is_no_list(self) -> None:
-        self.assertEqual(
-            self.kind(_course(VALID_LIST, sender=STUDENT)), script.NOT_ADMIN
-        )
-        self.assertEqual(
-            self.kind(_course(VALID_LIST, users={ADMIN: 99})), script.NOT_ADMIN
-        )
-        # users_default counts, as the SDK reads it.
-        self.assertEqual(
-            self.kind(_course(VALID_LIST, sender=STUDENT, users={}, users_default=100)),
-            script.VALID,
-        )
-        # A level that is not an integer is ignored (tryGet<int>).
-        self.assertEqual(
-            self.kind(_course(VALID_LIST, users={ADMIN: "100"})), script.NOT_ADMIN
-        )
-
-    def test_the_creator(self) -> None:
-        # Room version 12 and later: a creator outranks everyone.
-        self.assertEqual(
-            self.kind(
-                _course(VALID_LIST, sender="@creator:x", room_version="12", users={})
-            ),
-            script.VALID,
-        )
-        # Before 12, the creator's level is read like anyone's...
-        self.assertEqual(
-            self.kind(_course(VALID_LIST, sender="@creator:x", users={})),
-            script.NOT_ADMIN,
-        )
-        # ...and is 100 only when the room sets no level that applies.
-        self.assertEqual(
-            self.kind(
-                _course(VALID_LIST, sender="@creator:x", users={}, users_default=None)
-            ),
-            script.VALID,
-        )
+    def test_a_list_counts_whoever_sent_it(self) -> None:
+        # Its publisher may have lost admin since (client#10313).
+        self.assertEqual(self.kind(_course(VALID_LIST, users={ADMIN: 0})), script.VALID)
 
     def test_any_malformed_field_makes_the_whole_record_no_list(self) -> None:
         def mission(**fields: Any) -> Dict[str, Any]:
@@ -317,7 +283,6 @@ class TestWriteCourseCopies(unittest.TestCase):
             {
                 "!empty:x": _course({}, event_id="$e"),
                 "!bad:x": _course({"version": 2}, event_id="$m"),
-                "!student:x": _course(VALID_LIST, sender=STUDENT, event_id="$s"),
                 "!none:x": _course(),
                 "!ok:x": _course(VALID_LIST),
             },
@@ -328,7 +293,6 @@ class TestWriteCourseCopies(unittest.TestCase):
             [
                 ("!empty:x", "$e"),
                 ("!bad:x", "$m"),
-                ("!student:x", "$s"),
                 ("!none:x", None),
             ],
         )
@@ -336,14 +300,13 @@ class TestWriteCourseCopies(unittest.TestCase):
         # The report keeps spaces with no record apart from unread ones.
         self.assertIn("Spaces with no list record: 1\n  !none:x\n", out)
         self.assertIn(
-            "Spaces whose list record the app does not read as a list: 3\n"
+            "Spaces whose list record the app does not read as a list: 2\n"
             "  empty ({}): 1\n    !empty:x\n"
-            "  malformed: 1\n    !bad:x\n"
-            "  sent below power level 100: 1\n    !student:x\n",
+            "  malformed: 1\n    !bad:x\n",
             out,
         )
         self.assertIn("!empty:x: record empty ({}) $e: quest q1 -> 3 Can-Dos", out)
-        self.assertIn("4 would be written, 1 left alone", out)
+        self.assertIn("3 would be written, 1 left alone", out)
 
     def test_commit_reads_back_and_leaves_undo_lines(self) -> None:
         written = _course(VALID_LIST, event_id="$new")
@@ -352,10 +315,6 @@ class TestWriteCourseCopies(unittest.TestCase):
             {
                 "!empty:x": (_course({}, event_id="$e"), written),
                 "!bad:x": (_course({"version": 2}, event_id="$m"), written),
-                "!student:x": (
-                    _course(VALID_LIST, sender=STUDENT, event_id="$s"),
-                    written,
-                ),
                 "!none:x": (_course(), written),
             },
             commit=True,
@@ -368,12 +327,10 @@ class TestWriteCourseCopies(unittest.TestCase):
         self.assertEqual(
             undo.getvalue(),
             "# record was empty ({}), not for --undo: !empty:x $new $e\n"
-            "# record was malformed, not for --undo: !bad:x $new $m\n"
-            "# record was sent below power level 100, not for --undo: "
-            "!student:x $new $s\n",
+            "# record was malformed, not for --undo: !bad:x $new $m\n",
         )
         self.assertEqual(script.parse_undo(undo.getvalue()), [])
-        self.assertIn("4 written", out)
+        self.assertIn("3 written", out)
 
     def test_a_read_back_that_is_still_no_list_exits_1(self) -> None:
         code, _, out = self._run(

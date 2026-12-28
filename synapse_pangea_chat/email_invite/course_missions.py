@@ -63,11 +63,10 @@ from synapse.util.async_helpers import (
 from twisted.internet import defer
 
 from synapse_pangea_chat.cms_http import cms_request, service_headers
-from synapse_pangea_chat.room_code.instructor_access import user_power
 from synapse_pangea_chat.sentry_capture import capture_message
 
 COURSE_MISSIONS_STATE_EVENT_TYPE = "pangea.course_missions"
-# Only a course admin may write the list; a list from anyone else is ignored.
+# A course admin's power level: what a course asks for to send the list.
 COURSE_ADMIN_POWER = 100
 
 # The whole read (both CMS requests) is bounded: course creation and a claim
@@ -351,20 +350,14 @@ def _can_do_list_lo_ids(content: Mapping[str, Any]) -> Optional[List[str]]:
 
 def can_do_list_lo_ids(state: Mapping[Tuple[str, str], Any]) -> List[str]:
     """The Can-Dos the course space's Can-Do list names, as the client reads
-    it: empty unless the course has a well-formed ``pangea.course_missions``
-    sent by someone who is a course admin (power level 100, creators count)
-    now, so a student can never add a Can-Do to their course. ``state`` must
-    hold the list, the create event and the power levels."""
+    it: empty unless the course has a well-formed ``pangea.course_missions``.
+    Who sent it is not checked: a new course takes one only from an admin
+    (course_space_defaults.py), and it stays the course's list when they are
+    no longer one (client#10313)."""
     event = state.get((COURSE_MISSIONS_STATE_EVENT_TYPE, ""))
     # Empty content is the list a failed read used to leave (set_course_plan,
     # before it refused instead); rooms may still hold one: no list.
     if event is None or not event.content:
-        return []
-    if user_power(state, event.sender) < COURSE_ADMIN_POWER:
-        logger.info(
-            "Can-Do list in %s was not sent by a course admin; ignored",
-            getattr(event, "room_id", "?"),
-        )
         return []
     lo_ids = _can_do_list_lo_ids(event.content)
     if lo_ids is None:

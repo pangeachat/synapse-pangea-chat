@@ -9,21 +9,20 @@ current and the new quest and its current name and topic, so the endpoint only
 builds the list (set_course_plan.py module docstring, step 3).
 
 A space whose record the app does not read as a list counts as having none,
-by the released app's rule (client v5.1.0+1 ``course_missions_event.dart``,
-``courseMissions`` and ``CourseMissionsEvent.tryParse``): an empty record
-(``{}``, which the app writes when a plan changes with no snapshot at hand), a
-malformed one, or one sent by someone below power level 100 now. Those spaces
-show their quest live, as one with no record does. Their record is replaced
-through ``replace_copy_event_id``, so a list a teacher publishes after the read
-is never overwritten. A record with ``missions: []`` is a valid list and is
+by the app's rule (client ``course_missions_event.dart``,
+``CourseListRules.ofCourse``), whoever sent it (client#10313): an empty record
+(``{}``, which older apps write when a plan changes with no snapshot at hand) or
+a malformed one. The app shows no Can-Dos in those spaces, as in one with no
+record. Their record is replaced through ``replace_copy_event_id``, so a list a
+teacher publishes after the read is never overwritten. A record with ``missions: []`` is a valid list and is
 left alone. The report lists spaces with no record apart from spaces with an
 unread one, by reason. A commit reads each written space back and checks the
 app now reads a list. It prints, and with ``--undo-out FILE`` appends, one
 line per replaced record, commented out: ``--undo`` cannot put back what the
 app showed. The server restores a record as a course admin at a new revision,
-so a record sent below power level 100, or malformed only in its revision,
-would come back as a list the app reads, which it never did; an empty one the
-server refuses. The line keeps the ids for a person to look at.
+so a record malformed only in its revision would come back as a list the app
+reads, which it never did; an empty one the server refuses. The line keeps the
+ids for a person to look at.
 
     MATRIX_ADMIN_TOKEN=... python scripts/write_course_copies.py \\
         --homeserver https://matrix.staging.pangea.chat            # dry run
@@ -102,19 +101,14 @@ PAGE_SIZE = 500
 MAX_PAGES = 1000
 PAUSE_SECONDS = 0.05
 PRODUCTION_HOST = "matrix.pangea.chat"
-# The app reads a list only from a course admin (SpaceConstants.powerLevelOfAdmin).
-COURSE_ADMIN_POWER = 100
-# What the Matrix SDK gives a creator in room version 12 and later.
-CREATOR_POWER = 2**53 - 1
 MAX_NOTE_LENGTH = 280
 
 # How the app reads a space's pangea.course_missions record.
 NO_RECORD = "no record"
 EMPTY = "empty ({})"
-NOT_ADMIN = "sent below power level 100"
 MALFORMED = "malformed"
 VALID = "valid"
-UNREAD_KINDS = (EMPTY, MALFORMED, NOT_ADMIN)
+UNREAD_KINDS = (EMPTY, MALFORMED)
 
 # CourseMissionsEvent._hasUtcOffset, then DateTime.parse's own format (Dart
 # SDK core/date_time.dart), which tryParse needs as well. ``\Z``: Dart's ``$``
@@ -202,40 +196,6 @@ def _strings(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
 
-def sender_power(events: List[Dict[str, Any]], user_id: Any) -> int:
-    """``user_id``'s power level as the app's Matrix SDK gives it
-    (``Room.getPowerLevelByUserId``): a creator in room version 12 or later
-    is above everyone; then the user's own level, the room's default, and 100
-    for the room's creator or 0 for anyone else. A level that is not an
-    integer is ignored, as the SDK's ``tryGet<int>`` ignores it."""
-    create = _state_event(events, "m.room.create") or {}
-    create_content = create.get("content")
-    create_content = create_content if isinstance(create_content, dict) else {}
-    version = create_content.get("room_version")
-    creators = {create.get("sender")} | {
-        c
-        for c in (create_content.get("additional_creators") or [])
-        if isinstance(c, str)
-    }
-    if (
-        create
-        and user_id in creators
-        and isinstance(version, str)
-        and version.isdigit()
-        and int(version) >= 12
-    ):
-        return CREATOR_POWER
-    levels = _state(events, "m.room.power_levels") or {}
-    users = levels.get("users")
-    own = _int(users.get(user_id)) if isinstance(users, dict) else None
-    if own is not None:
-        return own
-    default = _int(levels.get("users_default"))
-    if default is not None:
-        return default
-    return 100 if create and create.get("sender") == user_id else 0
-
-
 def _due_at_ok(value: Any) -> bool:
     return (
         isinstance(value, str)
@@ -315,17 +275,15 @@ def is_valid_list(content: Any) -> bool:
 def list_record(
     events: List[Dict[str, Any]],
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """How the app reads the space's ``pangea.course_missions`` record (the
-    ``courseMissions`` getter), and the record's event. Only VALID is a list
-    of the course's own; every other kind shows the quest live."""
+    """How the app reads the space's ``pangea.course_missions`` record
+    (``CourseListRules.ofCourse``), and the record's event. Only VALID is a list
+    of the course's own; with every other kind the app shows no Can-Dos."""
     event = _state_event(events, COURSE_MISSIONS_TYPE)
     if event is None:
         return NO_RECORD, None
     content = event.get("content")
     if content == {}:
         return EMPTY, event
-    if sender_power(events, event.get("sender")) < COURSE_ADMIN_POWER:
-        return NOT_ADMIN, event
     if not is_valid_list(content):
         return MALFORMED, event
     return VALID, event
