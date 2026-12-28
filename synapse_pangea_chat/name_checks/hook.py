@@ -4,7 +4,7 @@ Design: .github/instructions/name-checks.instructions.md.
 
 **Why a patch of private Synapse code.** Synapse's only profile callback,
 `on_profile_update`, runs after the name is saved and ignores what it raises,
-and a module cannot take over one standard client path. In Synapse 1.159 every
+and a module cannot take over one standard client path. In Synapse 1.164 every
 display-name save - the client API, the admin API, SSO profile updates at
 login and the module API - goes through `ProfileHandler.
 dispatch_set_profile_field`, so wrapping that one method checks them all, and
@@ -69,7 +69,7 @@ from synapse_pangea_chat.synapse_version import require_audited_synapse_version
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.name_checks.hook")
 
-AUDITED_SYNAPSE_VERSION = "1.159.0"
+AUDITED_SYNAPSE_VERSION = "1.164.2"
 """The exact Synapse version whose `ProfileHandler.dispatch_set_profile_field`
 the wrapper below was read against: its keyword-only signature, the
 `displayname` field name, and that every display-name save calls it."""
@@ -426,7 +426,7 @@ def sign_in_providers_without_username_page(hs_config: Any) -> List[str]:
     """The sign-in providers whose new users never see Synapse's username
     page, so a refused username can only fail and fail again.
 
-    In 1.159 the page is skipped only when the mapping fills in a username
+    In 1.164 the page is skipped only when the mapping fills in a username
     and does not ask to confirm it (`SsoHandler._get_url_for_next_new_user_step`).
     A provider whose mapping cannot be read here (a custom mapping class,
     SAML, CAS) is listed too: unknown counts as no page.
@@ -506,7 +506,7 @@ async def _checked_dispatch_set_profile_field(self: Any, **kwargs: Any) -> None:
 async def _synapse_would_accept(
     handler: Any, kwargs: Mapping[str, Any], name: str
 ) -> bool:
-    """Synapse's own preconditions in `set_displayname` (1.159), checked first
+    """Synapse's own preconditions in `set_displayname` (1.164), checked first
     so a request it would refuse anyway never reaches moderation."""
     # Both are required keywords upstream, so a missing one is a TypeError
     # from Synapse rather than a case to handle here.

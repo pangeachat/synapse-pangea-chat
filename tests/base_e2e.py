@@ -641,6 +641,16 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
             # rooms to be publishable to the room directory.
             config["room_list_publication_rules"] = [{"action": "allow"}]
 
+            # Synapse 1.162 made room version 12 the default, where the creator
+            # may not appear in the power levels. The module assumes version 11,
+            # which deployment pins too; version 12 is a migration of its own.
+            config["default_room_version"] = "11"
+
+            # Synapse 1.163 hides that an email address is already registered
+            # by default. The app tells the person instead, so the test server
+            # keeps the earlier behaviour; deployment has to set it as well.
+            config["request_token_inhibit_3pid_errors"] = False
+
             # Synapse 1.159 added rc_room_creation (default: 1 room/min,
             # burst 10) — far below what the suite creates. Unknown key on
             # 1.124, where Synapse ignores it.
