@@ -12,8 +12,8 @@ A space whose record the app does not read as a list counts as having none,
 by the app's rule (client ``course_missions_event.dart``,
 ``CourseListRules.ofCourse``), whoever sent it (client#10313): an empty record
 (``{}``, which the app writes when a plan changes with no snapshot at hand) or
-a malformed one. Those spaces show their quest live, as one with no record
-does. Their record is replaced through ``replace_copy_event_id``, so a list a
+a malformed one. The app shows no Can-Dos in those spaces, as in one with no
+record. Their record is replaced through ``replace_copy_event_id``, so a list a
 teacher publishes after the read is never overwritten. A record with ``missions: []`` is a valid list and is
 left alone. The report lists spaces with no record apart from spaces with an
 unread one, by reason. A commit reads each written space back and checks the
@@ -275,9 +275,9 @@ def is_valid_list(content: Any) -> bool:
 def list_record(
     events: List[Dict[str, Any]],
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """How the app reads the space's ``pangea.course_missions`` record (the
-    ``courseMissions`` getter), and the record's event. Only VALID is a list
-    of the course's own; every other kind shows the quest live."""
+    """How the app reads the space's ``pangea.course_missions`` record
+    (``CourseListRules.ofCourse``), and the record's event. Only VALID is a list
+    of the course's own; with every other kind the app shows no Can-Dos."""
     event = _state_event(events, COURSE_MISSIONS_TYPE)
     if event is None:
         return NO_RECORD, None
