@@ -28,6 +28,7 @@ from tests.test_protected_courses_unit import (
     FakeApi,
     FakeControls,
     _Base,
+    asked_before,
     member,
     state,
 )
@@ -50,7 +51,7 @@ class _Managed(_Base):
             await self.store.start_managed(
                 ROOM, user, actor="system", via="code", joined_at_ms=1, now_ms=2
             )
-        await self.store.ask(ROOM, [(THIRD, "invite", 3)], TEACHER, 4)
+        await asked_before(self.store, THIRD)
 
 
 class TestGraduationRecord(_Managed):
@@ -389,10 +390,8 @@ class TestGraduationRoutes(_Managed):
         )
         seen = await self.p.graduation_seen(STUDENT, {"room_id": ROOM})
         self.assertEqual(seen, (200, {}))
-        self.assertEqual(
-            await self.p.mine(STUDENT),
-            (200, {"user": STUDENT, "graduations": [], "asked": []}),
-        )
+        _, body = await self.p.mine(STUDENT)
+        self.assertEqual(cast(Dict[str, Any], body)["graduations"], [])
         self.assertEqual(
             (await self.p.graduation_seen(OTHER, {"room_id": ROOM}))[0], 404
         )

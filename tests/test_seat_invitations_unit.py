@@ -2490,6 +2490,8 @@ class TestMigration(_Base):
                 "graduated_by",
                 "graduated_at_ms",
                 "graduation_seen_ms",
+                "protected_by",
+                "told_ms",
             },
         )
         self.assertEqual(

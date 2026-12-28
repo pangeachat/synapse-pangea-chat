@@ -17,7 +17,7 @@ from synapse_pangea_chat.student_invitations.suspension import (
     Suspensions,
     check_native_suspension,
 )
-from tests.test_protected_courses_unit import _Base
+from tests.test_protected_courses_unit import _Base, asked_before
 from tests.test_seat_invitations_unit import (
     OTHER,
     OTHER_ROOM,
@@ -187,11 +187,11 @@ class TestWhoMaySuspendWhom(_SuspensionBase):
 
     async def test_a_student_this_course_does_not_manage_is_refused(self):
         # Not managed anywhere; managed only by another course; once managed
-        # here but graduated; and only asked here.
+        # here but graduated; and only asked here by an earlier build.
         await self.manage(OTHER_ROOM, OTHER)
         await self.manage(ROOM, THIRD)
         await self.store.graduate(ROOM, [THIRD], TEACHER, 5)
-        await self.store.ask(ROOM, [("@asked:x", "code", 1)], TEACHER, 5, 0)
+        await asked_before(self.store, "@asked:x")
         for user_id in ("@nobody:x", OTHER, THIRD, "@asked:x"):
             with self.subTest(user_id=user_id):
                 status, body = await self.suspend(TEACHER, user_id)

@@ -203,23 +203,14 @@ class ManagedCacheTest(IsolatedAsyncioTestCase):
         self.assert_streamed()
         self.assertTrue(await self.managed())
 
-    async def test_asking_and_each_answer_reach_the_cache(self) -> None:
-        await self.start()
-        self.assertTrue(await self.managed())
+    async def test_managing_an_existing_member_reaches_the_cache(self) -> None:
+        self.assertFalse(await self.managed())
+        members = [(STUDENT, "unknown", None)]
         self.assertEqual(
-            await self.store.ask(ROOM, [(STUDENT, "unknown", None)], TEACHER, 5, 5),
-            [STUDENT],
+            await self.store.manage_present(ROOM, members, TEACHER, 5, 6), [STUDENT]
         )
         self.assert_streamed()
-        self.assertFalse(await self.managed())
-        await self.store.answer(ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=6)
-        self.assert_streamed()
         self.assertTrue(await self.managed())
-        await self.store.ask(ROOM, [(STUDENT, "unknown", None)], TEACHER, 7, 7)
-        self.assertFalse(await self.managed())
-        await self.store.answer(ROOM, STUDENT, accept=False, actor=STUDENT, now_ms=8)
-        self.assert_streamed()
-        self.assertFalse(await self.managed())
 
     async def test_graduation_reaches_the_cache(self) -> None:
         await self.start()

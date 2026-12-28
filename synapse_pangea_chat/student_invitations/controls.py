@@ -63,7 +63,6 @@ from synapse_pangea_chat.announcements_entry import (
     is_announcements_alias,
     is_announcements_entry,
 )
-from synapse_pangea_chat.blocked_join_gate import set_membership
 from synapse_pangea_chat.moderation.courses import ChatCourses, is_course
 from synapse_pangea_chat.protected_refusal import (
     CONTROL_BY_FIELD,
@@ -72,7 +71,6 @@ from synapse_pangea_chat.protected_refusal import (
     YOU,
     requester,
 )
-from synapse_pangea_chat.room_code.get_inviter_user import get_inviter_user
 from synapse_pangea_chat.student_invitations.protected import (
     CONTROLS,
     COURSE_MANAGEMENT,
@@ -81,7 +79,6 @@ from synapse_pangea_chat.student_invitations.protected import (
     management,
 )
 from synapse_pangea_chat.student_invitations.report import report_failure
-from synapse_pangea_chat.student_invitations.store import DECLINED
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.student_invitations.controls"
@@ -122,8 +119,6 @@ SPACE = "m.space"
 STREAM_INVALIDATION = "_send_invalidation_to_replication"
 STREAM_INVALIDATION_PARAMS = ("txn", "cache_name", "keys")
 SYNAPSE_VERIFIED = "1.159.0"
-# The reason on the removal after a member declines management.
-DECLINED_REASON = "Declined to have the account managed by this Protected course"
 # Whether the teachers of a managed student's other courses (ones they were
 # already in, which keep them on the roster) may be added to the student's
 # analytics room. managed-accounts both keeps "their progress" with those
@@ -200,7 +195,6 @@ def in_room(
     to a sibling managing course: only its owners' in-course controls apply.
     A room shared with any course that does not manage them stays another
     course to the rest, or a shared room would lift their outside controls.
-    A course only asking the student is another course until they accept.
 
     With ``exempt_inside``, the owners' own in-course controls do not apply;
     only the default-chat sync's entry into its course's Announcements asks
@@ -340,8 +334,7 @@ def check_invalidation_stream(main: Any) -> None:
 
 
 class Controls:
-    """The spam-checker callbacks, the caller's status, and removing a
-    member who declined management from the course."""
+    """The spam-checker callbacks and the caller's status."""
 
     def __init__(
         self,
@@ -975,42 +968,3 @@ class Controls:
     async def _browse(self, user_id: str) -> Answer:
         courses = (await self.managing([user_id])).get(user_id, [])
         return refused(outside(courses, OTHER_COURSES))
-
-    # --- a declined member ---
-
-    async def remove_from_course(self, user_id: str, course_id: str) -> int:
-        """Kick ``user_id`` (not ban) from the rooms of ``course_id`` they are
-        joined to, its space last, as a joined admin of each room: a member
-        who declined management (``answer``); a later join by code or link
-        manages them. Their own analytics room, which the app links into
-        their courses, is theirs and is left alone. A chat with no joined
-        admin to remove them (one every admin has left) they leave as
-        themselves (SYNAPSE-DV); the space itself needs an admin.
-        Stops once they are no longer declined. Returns the rooms they were
-        removed from; raises on a failure, so a retried decline finishes it."""
-        rooms = sorted(await self._main.get_rooms_for_user(user_id))
-        removed = 0
-        for room_id in sorted(rooms, key=lambda room: room == course_id):
-            if course_id not in await self._owners(room_id):
-                continue
-            if await self._analytics_owner(room_id) == user_id:
-                continue
-            # Read before each removal: managed again meanwhile (the team, a
-            # move) stops it.
-            record = await self._store.managed_record(user_id, course_id)
-            if record is None or record["status"] != DECLINED:
-                break
-            remover = await get_inviter_user(self._api, room_id)
-            if remover is None and room_id == course_id:
-                raise RuntimeError(f"no admin can remove a member from {room_id}")
-            await set_membership(
-                self._api,
-                remover.to_string() if remover is not None else user_id,
-                user_id,
-                room_id,
-                "leave",
-                {"reason": DECLINED_REASON},
-                ratelimit=False,
-            )
-            removed += 1
-        return removed

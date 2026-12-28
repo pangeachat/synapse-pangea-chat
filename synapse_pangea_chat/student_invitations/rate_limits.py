@@ -43,10 +43,9 @@ DEFAULT_LIMITS: Dict[str, Tuple[int, int]] = {
     "course_management_mine": (60, 60),
     # Each call asks the CMS.
     "course_management_verified": (20, 60),
-    "course_management_answer": (10, 60),
-    "course_management_manage_members": (10, 60),
     "course_management_graduate": (30, 60),
     "course_management_graduation_seen": (10, 60),
+    "course_management_protected_seen": (10, 60),
     "course_management_move": (10, 60),
     "course_management_suspend": (30, 60),
     # The app reads it with /mine; the choreographer per AI request, cached.

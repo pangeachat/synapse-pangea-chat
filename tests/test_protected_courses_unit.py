@@ -1,6 +1,6 @@
 """Protected courses (pangeachat/.github#799): the course management event
 and its rules, the record and ledger rows a Protected course's memberships
-write, asking existing members, and a claim that asks no one.
+write, managing the members it already has, and a claim that asks no one.
 
 Over the real store on an in-memory database, with Synapse's surfaces as
 doubles; the routes against a real homeserver are in
@@ -117,6 +117,22 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             (e["user_id"], e["actor"], e["action"], e["via"], e["detail"])
             for e in reversed(rows)
         ]
+
+
+async def asked_before(store: Any, *user_ids: str, status: str = "asked") -> None:
+    """Records an earlier build left: it asked a course's existing members."""
+
+    def write(txn: Any) -> None:
+        for user_id in user_ids:
+            txn.execute(
+                "INSERT INTO pangea_managed_account (user_id, course_room_id,"
+                " created_at_ms, status, joined_via, joined_at_ms)"
+                " VALUES (?, ?, 4, ?, 'invite', 3)",
+                (user_id, ROOM, status),
+            )
+
+    await store.ensure()
+    await store.db.runInteraction("asked_before", write)
 
 
 class TestManagedStudentCannotLeave(_Base):
@@ -450,139 +466,109 @@ class TestJoinRecords(_Base):
         self.assertEqual(await self.ledger(), [])
 
 
-class TestAskingExistingMembers(_Base):
-    async def test_asked_members_accept_or_decline_and_the_team_manages_without_asking(
-        self,
-    ):
-        asked = await self.store.ask(
-            ROOM,
-            [(STUDENT, "code", 3), (OTHER, "invite", 4), (THIRD, "unknown", 5)],
-            TEACHER,
-            10,
-        )
-        self.assertEqual(asked, [STUDENT, OTHER, THIRD])
-        # Asked again (a retried request): nothing changes.
-        self.assertEqual(
-            await self.store.ask(ROOM, [(STUDENT, "x", 1)], TEACHER, 11), []
-        )
-        # Controls change with nobody managed yet: still one course-level row.
-        await self.store.record_control_change(ROOM, TEACHER, 12, ["outside.dms=on"])
-        answer = self.store.answer
-        self.assertEqual(
-            await answer(ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=20),
-            "managed",
-        )
-        self.assertEqual(
-            await answer(ROOM, OTHER, accept=False, actor=OTHER, now_ms=21), "declined"
-        )
-        # A declined member cannot change their mind into management alone...
-        self.assertIsNone(
-            await answer(ROOM, OTHER, accept=True, actor=OTHER, now_ms=22)
-        )
-        # ...but the team, at the educator's request, manages without asking.
-        self.assertEqual(
-            await answer(
-                ROOM,
-                OTHER,
-                accept=True,
-                actor="@ops:x",
-                now_ms=23,
-                from_statuses=("asked", "declined"),
-            ),
-            "managed",
-        )
-        records = {r["user_id"]: r for r in await self.store.managed_in_room(ROOM)}
-        self.assertEqual(
-            {
-                u: (r["status"], r["joined_via"], r["joined_at_ms"])
-                for u, r in records.items()
-            },
-            {
-                STUDENT: ("managed", "code", 3),
-                OTHER: ("managed", "invite", 4),
-                THIRD: ("asked", "unknown", 5),
-            },
-        )
-        # Two managed students now: one change is still one course-level row.
-        await self.store.record_control_change(
-            ROOM, TEACHER, 30, ["outside.dms=on", "in_course.calls=off"]
-        )
+class TestManagingExistingMembers(_Base):
+    """A course made Protected at 100 by the teacher manages the members it
+    has, and their app tells them once (managed-accounts doc)."""
+
+    async def manage(self, *members: Any, now_ms: int = 110) -> List[str]:
+        return await self.store.manage_present(ROOM, members, TEACHER, 100, now_ms)
+
+    async def status(self, user_id: str) -> Tuple[str, Optional[str]]:
+        record = await self.store.managed_record(user_id, ROOM)
+        assert record is not None
+        return record["status"], record["joined_via"]
+
+    async def untold(self, user_id: str) -> List[str]:
+        return [c["protected_by"] for c in await self.store.untold_courses(user_id)]
+
+    async def test_each_is_managed_at_once_and_once(self) -> None:
+        members = [(STUDENT, "code", 3), (OTHER, "unknown", 4)]
+        self.assertEqual(await self.manage(*members), [STUDENT, OTHER])
+        self.assertEqual(await self.manage(*members, now_ms=120), [])
+        self.assertEqual(await self.status(STUDENT), ("managed", "code"))
         self.assertEqual(
             await self.ledger(),
             [
-                (STUDENT, TEACHER, "management_asked", "code", None),
-                (OTHER, TEACHER, "management_asked", "invite", None),
-                (THIRD, TEACHER, "management_asked", "unknown", None),
-                (None, TEACHER, "control_changed", None, "outside.dms=on"),
-                (STUDENT, STUDENT, "management_started", "code", None),
-                (OTHER, OTHER, "management_declined", "invite", None),
-                (OTHER, "@ops:x", "management_started", "invite", None),
-                (None, TEACHER, "control_changed", None, "outside.dms=on"),
-                (None, TEACHER, "control_changed", None, "in_course.calls=off"),
+                (STUDENT, TEACHER, "management_started", "code", None),
+                (OTHER, TEACHER, "management_started", "unknown", None),
             ],
         )
 
-    async def test_an_answer_reports_the_status_actually_stored(self):
-        from synapse_pangea_chat.student_invitations import store as store_module
+    async def test_the_student_is_told_once(self) -> None:
+        await self.manage((STUDENT, "code", 3))
+        self.assertEqual(
+            await self.store.untold_courses(STUDENT),
+            [{"room_id": ROOM, "protected_by": TEACHER}],
+        )
+        self.assertTrue(await self.store.tell_protected(STUDENT, ROOM, 130))
+        self.assertTrue(await self.store.tell_protected(STUDENT, ROOM, 131))
+        self.assertEqual(await self.untold(STUDENT), [])
+        self.assertFalse(await self.store.tell_protected(OTHER, ROOM, 130))
+        # A later change of the course tells nobody again.
+        await self.manage((STUDENT, "code", 3), now_ms=140)
+        self.assertEqual(await self.untold(STUDENT), [])
 
-        await self.store.ask(ROOM, [(STUDENT, "code", 1)], TEACHER, 10)
-        await self.store.answer(ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=11)
-        real = store_module._record
-
-        reads: List[str] = []
-
-        def stale(txn: Any, user_id: str, room_id: str) -> Any:
-            # The first read was made before a concurrent accept landed.
-            reads.append(user_id)
-            record = real(txn, user_id, room_id)
-            return {**record, "status": "asked"} if len(reads) == 1 else record
-
-        with patch.object(store_module, "_record", stale):
-            status = await self.store.answer(
-                ROOM, STUDENT, accept=False, actor=STUDENT, now_ms=12
-            )
-        self.assertEqual(status, "managed")
-        self.assertNotIn("management_declined", [r[2] for r in await self.ledger()])
-
-    async def test_a_member_managed_by_an_earlier_claim_is_asked_too(self):
+    async def test_one_managed_by_an_earlier_claim_is_told_too(self) -> None:
+        # In a course not Protected a claim's record controlled nothing.
         await self.store.start_managed(
             ROOM, STUDENT, actor="system", via="email", joined_at_ms=1, now_ms=5
         )
-        await self.store.start_managed(
-            ROOM, OTHER, actor="system", via="code", joined_at_ms=1, now_ms=20
-        )
-        members = [(STUDENT, "claim", 1), (OTHER, "code", 1)]
-        self.assertEqual(await self.store.ask(ROOM, members, TEACHER, 10), [STUDENT])
-        record = await self.store.managed_record(STUDENT, ROOM)
-        assert record is not None
-        self.assertEqual((record["status"], record["joined_via"]), ("asked", "email"))
+        self.assertEqual(await self.manage((STUDENT, "claim", 1)), [STUDENT])
+        self.assertEqual(await self.status(STUDENT), ("managed", "email"))
+        self.assertEqual(await self.untold(STUDENT), [TEACHER])
 
-    async def test_sign_in_and_power_level_repairs_never_overrule_an_ask(self):
+    async def test_one_who_joined_a_protected_course_is_told_nothing(self) -> None:
+        # Managed by the join hook; and one whose hook failed.
+        await self.store.start_managed(
+            ROOM, OTHER, actor="system", via="code", joined_at_ms=101, now_ms=102
+        )
+        self.assertEqual(
+            await self.manage((OTHER, "code", 101), (THIRD, "code", 101)), [THIRD]
+        )
+        for user_id in (OTHER, THIRD):
+            self.assertEqual(await self.status(user_id), ("managed", "code"))
+            self.assertEqual(await self.untold(user_id), [])
+            self.assertFalse(await self.store.tell_protected(user_id, ROOM, 130))
+
+    async def test_records_of_an_earlier_builds_question_become_managed(self) -> None:
+        await asked_before(self.store, STUDENT)
+        await asked_before(self.store, OTHER, status="declined")
+        members = [(STUDENT, "invite", 3), (OTHER, "invite", 3)]
+        self.assertEqual(await self.manage(*members), [STUDENT, OTHER])
+        for user_id in (STUDENT, OTHER):
+            self.assertEqual(await self.status(user_id), ("managed", "invite"))
+            self.assertEqual(await self.untold(user_id), [TEACHER])
+
+    async def test_a_graduate_stays_graduated_and_is_told_nothing(self) -> None:
+        await self.manage((STUDENT, "code", 3))
+        await self.store.graduate(ROOM, [STUDENT], TEACHER, 120)
+        self.assertEqual(await self.untold(STUDENT), [])
+        self.assertEqual(await self.manage((STUDENT, "code", 3), now_ms=130), [])
+        self.assertEqual((await self.status(STUDENT))[0], "graduated")
+        # Joining again is joining a Protected course: no notice.
+        await self.store.start_managed(
+            ROOM, STUDENT, actor="system", via="code", joined_at_ms=140, now_ms=141
+        )
+        self.assertEqual(await self.untold(STUDENT), [])
+
+    async def test_sign_in_and_power_level_repairs_never_overrule_a_graduation(self):
         (inv,) = await self.h.add(INVITED)
         self.h.verify(STUDENT, INVITED_KEY)
         await self.h.handlers.open(STUDENT, inv["invitation_id"])
-        await self.store.ask(ROOM, [(STUDENT, "claim", 1)], TEACHER, LATER)
-        await self.store.answer(ROOM, STUDENT, accept=False, actor=STUDENT, now_ms=1)
+        await self.store.graduate(ROOM, [STUDENT], TEACHER, 1)
         await self.h.claims.repair_managed_for(STUDENT)
         await self.h.claims.apply_managed_rule_in_room(ROOM)
-        record = await self.store.managed_record(STUDENT, ROOM)
-        assert record is not None
-        self.assertEqual(record["status"], "declined")
+        self.assertEqual((await self.status(STUDENT))[0], "graduated")
 
-    async def test_an_asked_member_who_joins_again_is_managed_by_that_join(self):
-        await self.store.ask(ROOM, [(STUDENT, "invite", 3)], TEACHER, 10)
-        await self.store.answer(ROOM, STUDENT, accept=False, actor=STUDENT, now_ms=11)
+    async def test_one_asked_before_who_joins_again_is_managed_by_that_join(self):
+        await asked_before(self.store, STUDENT)
         self.assertTrue(
             await self.store.start_managed(
-                ROOM, STUDENT, actor="system", via="code", joined_at_ms=40, now_ms=41
+                ROOM, STUDENT, actor="system", via="code", joined_at_ms=140, now_ms=141
             )
         )
-        record = await self.store.managed_record(STUDENT, ROOM)
-        assert record is not None
-        self.assertEqual(
-            (record["status"], record["joined_via"], record["joined_at_ms"]),
-            ("managed", "code", 40),
-        )
+        self.assertEqual(await self.status(STUDENT), ("managed", "code"))
+        self.assertEqual(await self.untold(STUDENT), [])
 
 
 class TestAClaimAsksNoOne(_Base):
@@ -699,6 +685,8 @@ class FakeApi:
         self.unlisted: List[str] = []
         self.jobs: List[Any] = []
         self.joins_before_flag = False
+        # Those ``main.get_event`` reads (``EventsMain``).
+        self.events: Dict[str, Any] = h.main.get_event.__self__.events
         self.room_state: Dict[Tuple[str, str], Any] = {
             ("m.room.join_rules", ""): event(
                 "m.room.join_rules", {"join_rule": "public", "access_code": "c1"}
@@ -737,7 +725,16 @@ class FakeApi:
             # Joined just before the flag: no hook managed them.
             self.room_state[("m.room.member", THIRD)] = member(THIRD, "join")
         self.sent.append((d, is_module_write()))
-        self.room_state[(d["type"], d["state_key"])] = event(d["type"], d["content"])
+        key = (d["type"], d["state_key"])
+        event_id = f"$sent{len(self.sent)}"
+        prior = self.room_state.get(key)
+        self.room_state[key] = self.events[event_id] = event(
+            d["type"],
+            d["content"],
+            sender=d["sender"],
+            event_id=event_id,
+            replaces=prior.event_id if prior is not None else None,
+        )
         return None
 
 
@@ -746,6 +743,8 @@ class TestCourseManagementRoute(_Base):
         await super().asyncSetUp()
         self.fake = FakeApi(self.h)
         self.controls = FakeControls()
+        # (course, student) for each share asked for.
+        self.shared: List[Tuple[str, str]] = []
         # In the course, as its state above says.
         self.h.main.membership[(ROOM, STUDENT)] = "join"
 
@@ -769,6 +768,7 @@ class TestCourseManagementRoute(_Base):
             is_verified,
             cast(Controls, self.controls),
             cast(Any, None),
+            lambda room, *users: self.shared.extend((room, user) for user in users),
         )
 
     async def test_only_a_verified_educator_makes_a_course_protected(self):
@@ -828,7 +828,7 @@ class TestCourseManagementRoute(_Base):
         status, _ = await h.set(TEACHER, {"room_id": ROOM, "outside": {"dms": True}})
         self.assertEqual((status, self.asked_verified), (200, []))
 
-    async def test_private_then_knock_then_the_flag_then_members_are_asked(self):
+    async def test_private_then_knock_then_the_flag_then_members_are_managed(self):
         h = self.handlers(True)
         status, body = await h.set(
             TEACHER, {"room_id": ROOM, "protected": True, "outside": {"dms": True}}
@@ -861,12 +861,13 @@ class TestCourseManagementRoute(_Base):
                 (None, TEACHER, "control_changed", None, "protected=on"),
                 (None, TEACHER, "control_changed", None, "outside.dms=on"),
                 (None, TEACHER, "control_changed", None, "outside.media=off"),
-                (STUDENT, TEACHER, "management_asked", "unknown", None),
+                (STUDENT, TEACHER, "management_started", "unknown", None),
             ],
         )
-        # A control change with a managed student: still one course-level row
-        # (who answered after the course became Protected at 100, so is not asked again).
-        await self.store.answer(ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=1000)
+        # Each shares their analytics with the course.
+        self.assertEqual(self.shared, [(ROOM, STUDENT)])
+        # A control change with a managed student: still one course-level row,
+        # and the student is not managed or told again.
         status, body = await h.set(
             TEACHER, {"room_id": ROOM, "in_course": {"calls": False}}
         )
@@ -948,9 +949,9 @@ class TestCourseManagementRoute(_Base):
         )
         self.assertFalse([r for r in await self.ledger() if "media" in (r[4] or "")])
 
-    async def test_members_are_asked_after_the_flag_so_no_join_is_missed(self):
+    async def test_members_are_managed_after_the_flag_so_no_join_is_missed(self):
         self.fake.joins_before_flag = True
-        # Managed by the join hook once the flag is written: not asked again.
+        # Managed by the join hook once the flag is written: left alone.
         await self.store.start_managed(
             ROOM, OTHER, actor="system", via="code", joined_at_ms=1, now_ms=LATER
         )
@@ -963,92 +964,42 @@ class TestCourseManagementRoute(_Base):
         assert record is not None
         self.assertEqual(record["status"], "managed")
 
-    async def test_a_course_admin_who_declines_is_not_removed(self):
-        # Admins are never managed: a member made a course admin while still
-        # asked records the decline and stays in their course.
+    async def test_mine_tells_of_the_course_until_the_student_has_read_it(self):
         h = self.handlers(True)
         await h.set(TEACHER, {"room_id": ROOM, "protected": True})
-        self.h.admins.admins.add((ROOM, STUDENT))
-        self.assertEqual(
-            await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
-            (200, {"status": "declined"}),
-        )
-        self.assertEqual(self.controls.removed, [])
-        self.assertEqual(
-            [r[2] for r in await self.ledger() if r[0] == STUDENT][-1],
-            "management_declined",
-        )
+        # Another admin's later change is not who made it Protected.
+        self.h.admins.admins.add((ROOM, "@coteacher:x"))
+        await h.set("@coteacher:x", {"room_id": ROOM, "outside": {"dms": True}})
+        told = [{"room_id": ROOM, "protected_by": TEACHER}]
+        self.assertEqual(await self.made_protected(h, STUDENT), told)
+        self.assertEqual(await self.made_protected(h, OTHER), [])
+        # Not while the course's controls do not apply: deleted, or its admin.
+        self.controls.courses = []
+        self.assertEqual(await self.made_protected(h, STUDENT), [])
+        self.controls.courses = [{"room_id": ROOM, "admin": True}]
+        self.assertEqual(await self.made_protected(h, STUDENT), [])
+        self.controls.courses = [{"room_id": ROOM, "admin": False}]
+        self.assertEqual(await self.made_protected(h, STUDENT), told)
+        seen = {"room_id": ROOM}
+        self.assertEqual(await h.protected_seen(STUDENT, seen), (200, {}))
+        self.assertEqual(await self.made_protected(h, STUDENT), [])
+        self.assertEqual((await h.protected_seen(OTHER, seen))[0], 404)
+        self.assertEqual((await h.protected_seen(STUDENT, {}))[0], 400)
 
-    async def test_a_student_managed_again_before_the_removal_stays(self):
-        h = self.handlers(True)
-        await h.set(TEACHER, {"room_id": ROOM, "protected": True})
-        await h.answer(STUDENT, {"room_id": ROOM, "accept": False})
-        await self.store.start_managed(
-            ROOM, STUDENT, actor="system", via="code", joined_at_ms=1, now_ms=LATER
-        )
-        await self.fake.background()
-        self.assertEqual(self.controls.removed, [])
+    async def made_protected(self, h: Any, user_id: str) -> List[Dict[str, Any]]:
+        status, body = await h.mine(user_id)
+        self.assertEqual(status, 200)
+        return cast(List[Dict[str, Any]], body["made_protected"])
 
-    async def test_answer_members_and_team_routes(self):
+    async def test_only_a_course_admin_reads_the_members(self):
         h = self.handlers(True)
         await h.set(TEACHER, {"room_id": ROOM, "protected": True})
-        # Asked and not yet answered: the app prompts from ``mine``.
-        self.assertEqual(
-            await h.mine(STUDENT),
-            (200, {"user": STUDENT, "graduations": [], "asked": [{"room_id": ROOM}]}),
-        )
-        self.assertEqual(
-            await h.mine(OTHER), (200, {"user": OTHER, "graduations": [], "asked": []})
-        )
-        # Being in a Protected course means being managed: declining removes
-        # the student from the course, after the reply, since a course's rooms
-        # outlast the app's wait (client#10030). ``removed`` is recorded only
-        # once they are out: a removal that fails is reported and leaves the
-        # decline alone, and declining again finishes it and records it, once.
-        self.controls.fail_removal = True
-        target = "synapse_pangea_chat.student_invitations.protected_api.report_failure"
-        with patch(target) as report:
-            self.assertEqual(
-                await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
-                (200, {"status": "declined"}),
-            )
-            self.assertEqual(self.controls.removed, [])  # not before the reply
-            await self.fake.background()
-        report.assert_called_once()
-        self.assertEqual((await self.ledger())[-1][2], "management_declined")
-        self.controls.fail_removal = False
-        for _ in range(2):
-            self.assertEqual(
-                await h.answer(STUDENT, {"room_id": ROOM, "accept": False}),
-                (200, {"status": "declined"}),
-            )
-            await self.fake.background()
-        self.assertEqual(self.controls.removed, [(STUDENT, ROOM)] * 3)
-        self.assertEqual(
-            [(r[1], r[2]) for r in (await self.ledger()) if r[0] == STUDENT][-2:],
-            [(STUDENT, "management_declined"), ("system", "removed")],
-        )
-        # A declined student cannot accept afterwards: they rejoin by code.
-        self.assertEqual(
-            (await h.answer(STUDENT, {"room_id": ROOM, "accept": True}))[0], 404
-        )
-        self.assertEqual(
-            (await h.answer(OTHER, {"room_id": ROOM, "accept": True}))[0], 404
-        )
         status, body = await h.members(TEACHER, {"room_id": ROOM})
         self.assertEqual(
             [(m["user_id"], m["status"]) for m in body["members"]],
-            [(STUDENT, "declined")],
+            [(STUDENT, "managed")],
         )
         self.assertEqual((await h.members(STUDENT, {"room_id": ROOM}))[0], 403)
-        args = {"room_id": ROOM, "user_ids": [STUDENT, OTHER]}
-        self.assertEqual((await h.manage(TEACHER, args))[0], 403)
-        self.h.main.server_admins.add("@ops:x")
-        self.assertEqual(await h.manage("@ops:x", args), (200, {"managed": [STUDENT]}))
-        self.assertEqual(
-            await h.mine(STUDENT),
-            (200, {"user": STUDENT, "graduations": [], "asked": []}),
-        )
 
 
 class TestLeftUnseenRoute(_Base):
@@ -1145,18 +1096,10 @@ class TestLeftUnseenRoute(_Base):
 
 class FakeControls:
     def __init__(self) -> None:
-        # (student, course) for each removal after a decline.
-        self.removed: List[Tuple[str, str]] = []
-        self.fail_removal = False
-
-    async def remove_from_course(self, user_id: str, course_id: str) -> int:
-        self.removed.append((user_id, course_id))
-        if self.fail_removal:
-            raise RuntimeError("kick failed")
-        return 2
+        self.courses: List[Dict[str, Any]] = [{"room_id": ROOM, "admin": False}]
 
     async def status(self, user_id: str) -> Dict[str, Any]:
-        return {"user": user_id}
+        return {"user": user_id, "courses": self.courses}
 
 
 if __name__ == "__main__":
