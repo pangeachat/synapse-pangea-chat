@@ -10,9 +10,6 @@ MEMBERSHIP_JOIN = "join"  # existing membership value
 MEMBERSHIP_LEAVE = "leave"  # existing membership value
 MEMBERSHIP_BAN = "ban"  # existing membership value
 
-# The app reads a course's Can-Do list only from a sender at this level now.
-COURSE_ADMIN_POWER_LEVEL = 100
-
 # DEFAULT STATE EVENT TO RETURN
 PANGEA_COURSE_PLAN_STATE_EVENT_TYPE = "pangea.course_plan"
 PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE = "pangea.activity_plan"

@@ -4,7 +4,6 @@ import re
 from typing import Any, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
-from synapse.api.constants import EventTypes
 from synapse.events import EventBase
 from synapse.module_api import ModuleApi
 
@@ -1040,12 +1039,7 @@ class PangeaChat:
         if not event.is_state():
             return
 
-        # The power levels decide whether a course's Can-Do list is previewed
-        # (room_preview/get_room_preview.py), returned or not.
-        if (
-            event.type not in self._config.set_room_preview_state_event_types
-            and event.type != EventTypes.PowerLevels
-        ):
+        if event.type not in self._config.set_room_preview_state_event_types:
             return
 
         room_id = event.room_id

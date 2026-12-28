@@ -482,9 +482,7 @@ def _can_do_list_content(*lo_ids: str, **fields: Any) -> Dict[str, Any]:
 
 def _course_state(
     can_do_list: Optional[Dict[str, Any]] = None,
-    list_sender: str = TEACHER,
     plan: Optional[Dict[str, Any]] = None,
-    creator_power: bool = False,
 ) -> Dict[Tuple[str, str], Any]:
     """A course space's state: the teacher at 100, a student at the default,
     and the course plan and Can-Do list when given."""
@@ -492,7 +490,7 @@ def _course_state(
         ("m.room.create", ""): SimpleNamespace(
             content={},
             sender=TEACHER,
-            room_version=SimpleNamespace(msc4289_creator_power_enabled=creator_power),
+            room_version=SimpleNamespace(msc4289_creator_power_enabled=False),
         ),
         ("m.room.power_levels", ""): SimpleNamespace(
             content={"users": {TEACHER: 100}, "users_default": 0}, sender=TEACHER
@@ -504,14 +502,14 @@ def _course_state(
         )
     if can_do_list is not None:
         state[("pangea.course_missions", "")] = SimpleNamespace(
-            content=can_do_list, sender=list_sender, room_id=COURSE
+            content=can_do_list, sender=TEACHER, room_id=COURSE
         )
     return state
 
 
 class TestCanDoListLoIds(unittest.TestCase):
     """The Missions a course's own Can-Do list names, read as the client
-    reads it: a course admin's well-formed record, or nothing."""
+    reads it: a well-formed record, or nothing."""
 
     def test_shown_and_removed_can_dos_of_an_admins_list(self):
         can_do_list = _can_do_list_content(
@@ -526,18 +524,10 @@ class TestCanDoListLoIds(unittest.TestCase):
             ["lo-1", "lo-added", "lo-gone"],
         )
 
-    def test_a_can_do_list_a_student_wrote_names_nothing(self):
-        state = _course_state(_can_do_list_content("lo-added"), list_sender=_student(1))
-        self.assertEqual(can_do_list_lo_ids(state), [])
-
-    def test_a_can_do_list_whose_writer_is_no_longer_an_admin_names_nothing(self):
+    def test_a_can_do_list_whose_writer_is_no_longer_an_admin_still_counts(self):
+        # client#10313: the list is the course's, not its publisher's.
         state = _course_state(_can_do_list_content("lo-added"))
-        state[("m.room.power_levels", "")].content["users"][TEACHER] = 50
-        self.assertEqual(can_do_list_lo_ids(state), [])
-
-    def test_a_room_version_12_creator_counts_as_an_admin(self):
-        state = _course_state(_can_do_list_content("lo-added"), creator_power=True)
-        state[("m.room.power_levels", "")].content["users"] = {}
+        state[("m.room.power_levels", "")].content["users"][TEACHER] = 0
         self.assertEqual(can_do_list_lo_ids(state), ["lo-added"])
 
     def test_no_can_do_list_names_nothing(self):
@@ -673,17 +663,6 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
         self.quest_lo_ids.assert_not_awaited()
         state_filter = self.api.get_room_state.await_args.kwargs["event_filter"]
         self.assertIn(("pangea.course_missions", ""), state_filter)
-        self.assertIn(("m.room.power_levels", ""), state_filter)
-        self.assertIn(("m.room.create", ""), state_filter)
-
-    async def test_a_mission_only_a_students_list_adds_is_not_the_courses(self):
-        self.api.get_room_state.return_value = _course_state(
-            can_do_list=_can_do_list_content("lo-added"),
-            list_sender=_student(1),
-            plan={"uuid": "quest-1"},
-        )
-        self._cms(200, [_row(_discussion_plan(), learningObjectiveRefs=["lo-added"])])
-        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
 
     async def test_a_quest_mission_the_list_leaves_out_is_still_the_courses(self):
         self.api.get_room_state.return_value = _course_state(

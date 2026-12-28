@@ -32,9 +32,9 @@ What it does:
   field kept, whoever sent them, since the app reads them from any sender.
 - A list readers ignore is left alone and reported with the old ids it still
   names: one failing the client's strict parse (``copy_problem``, field for
-  field, including its ``due_at`` rule, ``due_at_readable``), or one whose
-  sender is below power level 100. A rewrite therefore never makes an ignored
-  list take effect. Pins that are not an object are left and reported.
+  field, including its ``due_at`` rule, ``due_at_readable``). A rewrite
+  therefore never makes an ignored list take effect. Pins that are not an
+  object are left and reported.
 - Both are sent as the space's strongest local instructor, list first, as
   ``set_course_plan`` does, only while the space still holds both events the
   dry run read; an edited space is skipped and reported. The check and the
@@ -106,10 +106,7 @@ from synapse_pangea_chat.email_invite.course_missions import (
 )
 from synapse_pangea_chat.migrate_course_can_dos.report import report, report_failure
 from synapse_pangea_chat.request_body import extract_body_json
-from synapse_pangea_chat.room_code.instructor_access import (
-    joined_local_instructors,
-    user_power,
-)
+from synapse_pangea_chat.room_code.instructor_access import joined_local_instructors
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.migrate_course_can_dos.migrate_course_can_dos"
@@ -119,8 +116,6 @@ TEACHER_MODE_STATE_EVENT_TYPE = "pangea.teacher_mode"
 PINS_KEY = "pinned_activities_by_objective"
 
 COPY_VERSION = 1
-# Readers ignore a copy whose sender is below this level now.
-INSTRUCTOR_POWER = 100
 # The app's maxNoteLength, counted as Dart counts a String: UTF-16 units.
 MAX_NOTE_UTF16 = 280
 # The app shows a note inline in two or three lines, so no line break.
@@ -914,8 +909,6 @@ def plan_space(
         content = unfreeze(copy_event.content)
         copy_answer = {"event_id": copy_event.event_id}
         problem = copy_problem(content)
-        if problem is None and user_power(state, copy_event.sender) < INSTRUCTOR_POWER:
-            problem = "its sender is no longer a course admin"
         if problem is not None:
             # Readers already ignore it; it is left as it is.
             copy_answer.update(

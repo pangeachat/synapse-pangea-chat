@@ -1234,10 +1234,9 @@ class DiscussionRoom(Resource):
     ) -> Optional[str]:
         """Which of these Missions, the activity's, is one of the course's:
         the first in the course's own Can-Do list (``pangea.course_missions``,
-        read as the client reads it, so only a course admin's list counts), or
-        in the quest the course follows (``pangea.course_plan``). The list can
-        add Can-Dos the quest does not carry, and the client lists their
-        activities. None for a course with neither. The course's own copy is
+        read as the client reads it), or in the quest the course follows
+        (``pangea.course_plan``). The list can add Can-Dos the quest does not
+        carry, and the client lists their activities. None for a course with neither. The course's own copy is
         its own whatever its quest says, so the quest is not read for one: out
         of the list, it counts toward its own first.
 
@@ -1252,8 +1251,6 @@ class DiscussionRoom(Resource):
             event_filter=[
                 (COURSE_PLAN_EVENT, ""),
                 (COURSE_MISSIONS_STATE_EVENT_TYPE, ""),
-                (EventTypes.Create, ""),
-                (EventTypes.PowerLevels, ""),
             ],
         )
         listed = [lo_id for lo_id in can_do_list_lo_ids(state) if lo_id in lo_ids]
