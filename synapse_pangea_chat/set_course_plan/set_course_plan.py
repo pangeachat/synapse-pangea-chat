@@ -801,7 +801,7 @@ class SetCoursePlan(Resource):
         if not writes:
             return (200, {**answer, "sender": None, "changed": False})
 
-        # One instructor sends every write: a course takes a Can-Do list
+        # One instructor sends every write: a new course takes a Can-Do list
         # only from power level 100, so a weaker sender is never used.
         instructors = joined_local_instructors(self._api, state)
         if not instructors:

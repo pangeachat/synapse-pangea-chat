@@ -351,9 +351,9 @@ def _can_do_list_lo_ids(content: Mapping[str, Any]) -> Optional[List[str]]:
 def can_do_list_lo_ids(state: Mapping[Tuple[str, str], Any]) -> List[str]:
     """The Can-Dos the course space's Can-Do list names, as the client reads
     it: empty unless the course has a well-formed ``pangea.course_missions``.
-    Who sent it is not checked: Synapse lets only a course admin send one
-    (course_space_defaults.py), and it stays the course's list when that
-    admin is no longer one (client#10313)."""
+    Who sent it is not checked: a new course takes one only from an admin
+    (course_space_defaults.py), and it stays the course's list when they are
+    no longer one (client#10313)."""
     event = state.get((COURSE_MISSIONS_STATE_EVENT_TYPE, ""))
     # Empty content is the list a failed read used to leave (set_course_plan,
     # before it refused instead); rooms may still hold one: no list.
