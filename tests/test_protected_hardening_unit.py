@@ -32,7 +32,7 @@ from synapse_pangea_chat.student_invitations.graduation import Graduation
 from synapse_pangea_chat.student_invitations.protected import (
     COURSE_MANAGEMENT,
     ProtectedRules,
-    protected_since,
+    made_protected,
 )
 from synapse_pangea_chat.student_invitations.protected_api import (
     ProtectedCourseHandlers,
@@ -41,6 +41,7 @@ from tests.test_protected_courses_unit import (
     FakeApi,
     FakeControls,
     _Base,
+    asked_before,
     event,
     member,
     state,
@@ -227,8 +228,8 @@ class TestAnOlderRequestGrantedAfterProtection(_Base):
             [(STUDENT, TEACHER, "management_started")],
         )
 
-    async def test_it_manages_one_still_asked_as_an_existing_member(self) -> None:
-        await self.store.ask(ROOM, [(STUDENT, "code", 1)], TEACHER, 1)
+    async def test_it_manages_one_an_earlier_build_asked(self) -> None:
+        await asked_before(self.store, STUDENT)
         await self.h.handlers.open(STUDENT, self.ident)
         self.h.admins.protected.add(ROOM)
         await self.h.approvals.grant(self.ident, STUDENT, TEACHER)
@@ -240,7 +241,7 @@ class TestAnOlderRequestGrantedAfterProtection(_Base):
 # --- 4. the setup of a Protected course completes on a retry ---
 
 
-class TestProtectedSince(_Base):
+class TestMadeProtected(_Base):
     async def test_the_oldest_of_the_unbroken_protected_run(self) -> None:
         first = event(COURSE_MANAGEMENT, {"protected": False}, event_id="$1", ts=10)
         on = event(
@@ -254,9 +255,9 @@ class TestProtectedSince(_Base):
             replaces="$2",
         )
         self.events.add(first, on, later)
-        self.assertEqual(await protected_since(self.h.main, later), 20)
-        self.assertIsNone(await protected_since(self.h.main, first))
-        self.assertIsNone(await protected_since(self.h.main, None))
+        self.assertIs(await made_protected(self.h.main, later), on)
+        self.assertIsNone(await made_protected(self.h.main, first))
+        self.assertIsNone(await made_protected(self.h.main, None))
 
 
 class _RouteBase(_Base):
@@ -279,20 +280,16 @@ class _RouteBase(_Base):
 
 
 class TestSetupRepeatable(_RouteBase):
-    async def test_a_retry_after_a_failed_ask_asks_the_members(self) -> None:
-        # Managed by a claim before the course was Protected: to be asked.
-        await self.store.start_managed(
-            ROOM, STUDENT, actor="system", via="email", joined_at_ms=1, now_ms=1
-        )
-        real_ask = self.store.ask
+    async def test_a_retry_manages_the_members_a_failure_left_out(self) -> None:
+        real = self.store.manage_present
         failures = [RuntimeError("db")]
 
-        async def ask_failing_once(*args: Any) -> List[str]:
+        async def failing_once(*args: Any) -> List[str]:
             if failures:
                 raise failures.pop()
-            return await real_ask(*args)
+            return await real(*args)
 
-        with patch.object(self.store, "ask", ask_failing_once):
+        with patch.object(self.store, "manage_present", failing_once):
             with self.assertRaises(RuntimeError):
                 await self.p.set(TEACHER, {"room_id": ROOM, "protected": True})
             status, body = await self.p.set(
@@ -301,12 +298,13 @@ class TestSetupRepeatable(_RouteBase):
         self.assertEqual((status, body["asked"]), (200, [STUDENT]))
         record = await self.store.managed_record(STUDENT, ROOM)
         assert record is not None
-        self.assertEqual(record["status"], "asked")
+        self.assertEqual(record["status"], "managed")
 
-    async def test_a_failed_ask_loses_no_control_change(self) -> None:
+    async def test_a_failure_to_manage_loses_no_control_change(self) -> None:
         await self.p.set(TEACHER, {"room_id": ROOM, "protected": True})
-        await self.store.answer(ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=300)
-        with patch.object(self.store, "ask", AsyncMock(side_effect=RuntimeError)):
+        with patch.object(
+            self.store, "manage_present", AsyncMock(side_effect=RuntimeError)
+        ):
             with self.assertRaises(RuntimeError):
                 await self.p.set(
                     TEACHER, {"room_id": ROOM, "outside": {"other_courses": True}}
@@ -317,14 +315,13 @@ class TestSetupRepeatable(_RouteBase):
             ("control_changed", None, "outside.other_courses=on"),
         )
 
-    async def test_a_later_change_asks_no_one_managed_since(self) -> None:
+    async def test_a_later_change_manages_no_one_again(self) -> None:
         await self.p.set(TEACHER, {"room_id": ROOM, "protected": True})
-        # A join after protection, managed by the hook; and the asked member's yes.
+        # A join after protection, managed by the hook.
         self.fake.room_state[("m.room.member", THIRD)] = member(THIRD, "join")
         await self.store.start_managed(
             ROOM, THIRD, actor="system", via="code", joined_at_ms=200, now_ms=200
         )
-        await self.store.answer(ROOM, STUDENT, accept=True, actor=STUDENT, now_ms=300)
         status, body = await self.p.set(
             TEACHER, {"room_id": ROOM, "outside": {"dms": True}}
         )

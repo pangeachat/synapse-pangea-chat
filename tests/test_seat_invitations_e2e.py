@@ -927,6 +927,8 @@ class TestSchemaMigrationOnPostgres(unittest.TestCase):
                         "graduated_by",
                         "graduated_at_ms",
                         "graduation_seen_ms",
+                        "protected_by",
+                        "told_ms",
                     ],
                 )
                 self.assertEqual(
@@ -940,7 +942,7 @@ class TestSchemaMigrationOnPostgres(unittest.TestCase):
                 cur.execute("SELECT * FROM pangea_managed_account")
                 # A record from before #799 reads as managed.
                 self.assertEqual(
-                    cur.fetchall(), [("u", "r", 7, "managed") + (None,) * 5]
+                    cur.fetchall(), [("u", "r", 7, "managed") + (None,) * 7]
                 )
                 # A control change is a course-level row: no student, no join.
                 cur.execute(

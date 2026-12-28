@@ -248,10 +248,16 @@ class CourseShare:
         or on making the room. False when they are not in the course."""
         return await self._start(course, room_id, student, Share(JOINED))
 
-    def managed_later(self, course: str, student: str) -> None:
+    def managed_later(self, course: str, *students: str) -> None:
         self._api.run_as_background_process(
-            "pangea_course_share_managed", self.managed, course, student
+            "pangea_course_share_managed", self._managed_each, course, students
         )
+
+    async def _managed_each(self, course: str, students: Iterable[str]) -> None:
+        """One at a time: a course made Protected manages its whole class at
+        once."""
+        for student in students:
+            await self.managed(course, student)
 
     async def managed(self, course: str, student: str) -> None:
         """A Protected course manages the student: they share with it without a
@@ -440,9 +446,7 @@ class CourseShare:
         """The course is gone, and with it who ran it: ``people`` were ever in
         it. Every student's share with it ends, and in a student's room each
         of the others is judged by what the student still shares, so nobody
-        keeps a place because of this course. Its unanswered requests to
-        manage an account go too."""
-        await self._managed.withdraw_asks(course)
+        keeps a place because of this course."""
         here: Dict[str, List[str]] = {}
         for person in sorted(people):
             for room_id in await self._analytics_rooms(person):

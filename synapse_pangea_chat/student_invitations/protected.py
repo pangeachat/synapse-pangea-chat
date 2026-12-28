@@ -84,20 +84,19 @@ def is_protected(state: StateMap) -> bool:
     return event is not None and management(event.content)["protected"]
 
 
-async def protected_since(main: Any, event: Optional[Any]) -> Optional[int]:
-    """When the course became Protected, from its current management
+async def made_protected(main: Any, event: Optional[Any]) -> Optional[Any]:
+    """The event that made the course Protected, from its current management
     ``event``: the oldest of the unbroken run of Protected events it replaced
     (protection is one-way). None when it is not Protected. A replaced event
-    that cannot be read ends the walk early, a later time: more members are
-    asked, none is managed without asking."""
-    since = None
+    that cannot be read ends the walk early, at a later one."""
+    made = None
     while event is not None and management(event.content)["protected"]:
-        since = event.origin_server_ts
+        made = event
         prior_id = event.unsigned.get("replaces_state")
         if not isinstance(prior_id, str):
             break
         event = await main.get_event(prior_id, allow_none=True)
-    return since
+    return made
 
 
 class ProtectedRules:

@@ -3,7 +3,7 @@
 ``pangea_managed_account_event`` is append-only, like the invitation ledger
 (``events.py``): a row each time an account becomes managed by a course
 (written in the same transaction as the managed record, and only when that
-record actually starts), is asked or declines, has a control changed, or
+record actually starts), has a control changed, or
 leaves, is removed or banned, rejoins, graduates or is moved, or is suspended or reinstated. A row holds the course, the student,
 who acted (a Matrix id, or ``system``), the action, how the student joined
 the course, the time, and a ``detail`` for a control change. A control change
@@ -20,11 +20,8 @@ from synapse_pangea_chat.joined_via import VIA_CLAIM, VIA_CODE, VIA_INSTRUCTOR
 from synapse_pangea_chat.student_invitations.events import new_event_id
 
 MANAGEMENT_STARTED = "management_started"
-# A Protected course's existing member is asked; declining removes them from
-# the course (a ``removed`` row follows), since being in a Protected course
-# means being managed (protected_api.py ``answer``).
-MANAGEMENT_ASKED = "management_asked"
-MANAGEMENT_DECLINED = "management_declined"
+# Earlier builds asked a course's existing members, and wrote
+# ``management_asked`` and ``management_declined`` rows; those stay readable.
 # One course-level row (no student, no join method) for each control a course
 # admin changes, however many students are managed; ``detail`` names it, e.g.
 # ``outside.dms=on``.
@@ -46,8 +43,6 @@ REINSTATED = "reinstated"
 MANAGED_ACTIONS = frozenset(
     {
         MANAGEMENT_STARTED,
-        MANAGEMENT_ASKED,
-        MANAGEMENT_DECLINED,
         CONTROL_CHANGED,
         LEFT,
         REMOVED,

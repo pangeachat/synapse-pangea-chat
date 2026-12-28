@@ -547,12 +547,6 @@ class TestCourseShareE2E(_CourseShare):
         self.set_controls(course, t_token, protected=True)
         students = {}
         for name, (user, token) in people.items():
-            self.ok(
-                "POST",
-                P + "course_management/answer",
-                token,
-                body={"room_id": course, "accept": True},
-            )
             # A room made since they were managed, so nothing is recorded yet.
             room = self.analytics_room(user, token)
             students[name] = (user, token, room)

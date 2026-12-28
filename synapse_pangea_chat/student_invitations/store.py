@@ -15,11 +15,13 @@ The tables (SPEC §6):
   (null, granted, denied). A verified match claims with no request.
 - ``pangea_managed_account``: written by every claim, and by a join of a
   Protected course (``protected.py``), with how and when the student joined.
-  ``status`` is ``managed``, or ``asked``/``declined`` for a member who was
-  in a course before it became Protected; ``graduated`` (by whom, when, and
-  when the student saw it) or ``moved`` by the team once management ended
-  (``graduation.py``). A deleted course's unanswered ``asked`` ones are
-  deleted. Nothing here deletes another: management ends only when a
+  ``status`` is ``managed``; ``graduated`` (by whom, when, and when the
+  student saw it) or ``moved`` by the team once management ended
+  (``graduation.py``). ``protected_by`` names who made the course Protected,
+  only for a member already in it then, whom the app tells once
+  (``told_ms``). No student is asked: ``asked`` and ``declined`` are records
+  of builds that did, before any production course was Protected, and manage
+  nobody until the member is managed like the rest (``manage_present``). Nothing here deletes another: management ends only when a
   course admin graduates the student, or the team moves it (managed-accounts doc;
   pangeachat/.github#799), so leaving, removal, a ban, a withdrawn invitation
   and promotion to admin keep it.
@@ -77,12 +79,9 @@ from synapse_pangea_chat.student_invitations.managed_events import (
     CONTROL_CHANGED,
     GRADUATION,
     MANAGED_EVENT_SCHEMA,
-    MANAGEMENT_ASKED,
-    MANAGEMENT_DECLINED,
     MANAGEMENT_STARTED,
     MOVED,
     REINSTATED,
-    REMOVED,
     SUSPENDED,
     VIA_CANVAS,
     VIA_EMAIL,
@@ -155,6 +154,8 @@ SCHEMA = (
         graduated_by TEXT,
         graduated_at_ms BIGINT,
         graduation_seen_ms BIGINT,
+        protected_by TEXT,
+        told_ms BIGINT,
         PRIMARY KEY (user_id, course_room_id))""",
         # A managed account a course admin suspended, by which course, who
         # and when (``suspension.py``). Synapse's own ``users.suspended``
@@ -229,8 +230,6 @@ RECORD_COLUMNS = (
 )
 _RECORD_SELECT = "SELECT " + ", ".join(RECORD_COLUMNS) + " FROM pangea_managed_account "
 MANAGED = "managed"
-ASKED = "asked"
-DECLINED = "declined"
 GRADUATED = "graduated"
 EVENTS_PAGE = 100
 # ``set_suspended`` outcomes.
@@ -610,8 +609,7 @@ class StudentInvitationStore:
         return await self.db.runInteraction("pangea_managed_account_get", select)
 
     async def managed_in_room(self, room_id: str) -> List[Dict[str, Any]]:
-        """Every record of this course, managed, asked or declined, for the
-        roster."""
+        """Every record of this course, whatever its status, for the roster."""
         await self.ensure()
 
         def select(txn: Any) -> List[Dict]:
@@ -658,9 +656,9 @@ class StudentInvitationStore:
         joined_at_ms: Optional[int],
         now_ms: int,
     ) -> bool:
-        """Manage this member: a new record, or an asked or declined one made
-        managed (``via`` None keeps the one it has). Returns whether
-        management started now."""
+        """Manage this member: a new record, or one not managing made managed
+        (``via`` None keeps the one it has). Returns whether management
+        started now."""
         await self.ensure()
 
         def write(txn: Any) -> bool:
@@ -678,19 +676,21 @@ class StudentInvitationStore:
 
         return await self.db.runInteraction("pangea_managed_account_start", write)
 
-    async def ask(
+    async def manage_present(
         self,
         room_id: str,
         members: Sequence[Tuple[str, str, Optional[int]]],
-        actor: str,
+        protected_by: str,
+        since: int,
         now_ms: int,
-        since: Optional[int] = None,
     ) -> List[str]:
-        """Record each (member, how joined, when) as ``asked``, with a
-        ``management_asked`` row: one with no record yet, or managed by a
-        claim made before the course became Protected at ``since`` (default
-        ``now_ms``), which did not ask them. Repeatable: a record made or
-        answered since is left as it is. Returns those asked."""
+        """Manage each (member, how joined, when) found in the course that
+        ``protected_by`` made Protected at ``since``, with a
+        ``management_started`` row: one with no record, one an earlier build
+        asked, or one managed by a claim made before ``since``. The app tells
+        those who were in the course by then (``untold_courses``). Repeatable:
+        a record managed since, graduated or moved is left as it is. Returns
+        those managed now."""
         await self.ensure()
 
         def write(txn: Any) -> List[str]:
@@ -698,98 +698,19 @@ class StudentInvitationStore:
             return [
                 user_id
                 for user_id, via, joined_at_ms in members
-                if _ask(
+                if _manage_present(
                     txn,
                     room_id,
                     user_id,
                     via,
                     joined_at_ms,
-                    actor,
+                    protected_by,
+                    since,
                     now_ms,
-                    now_ms if since is None else since,
                 )
             ]
 
-        return await self.db.runInteraction("pangea_managed_account_ask", write)
-
-    async def answer(
-        self,
-        room_id: str,
-        user_id: str,
-        *,
-        accept: bool,
-        actor: str,
-        now_ms: int,
-        from_statuses: Sequence[str] = (ASKED,),
-    ) -> Optional[str]:
-        """Accept or decline management for a record in ``from_statuses``.
-        Returns the status stored, or None when there is no such record."""
-        await self.ensure()
-
-        def write(txn: Any) -> Optional[str]:
-            self._managed_changed(txn, [user_id])
-            record = _record(txn, user_id, room_id)
-            if record is None or record["status"] not in from_statuses:
-                return None
-            status = MANAGED if accept else DECLINED
-            if status != record["status"]:
-                # Conditional on the status read, so the answer and its ledger
-                # row never disagree with what is stored.
-                txn.execute(
-                    "UPDATE pangea_managed_account SET status = ?,"
-                    " created_at_ms = ? WHERE user_id = ? AND course_room_id = ?"
-                    " AND status = ?",
-                    (status, now_ms, user_id, room_id, record["status"]),
-                )
-                if txn.rowcount != 1:
-                    stored = _record(txn, user_id, room_id)
-                    return stored["status"] if stored is not None else None
-                record_managed_event(
-                    txn,
-                    room_id=room_id,
-                    user_id=user_id,
-                    actor=actor,
-                    action=MANAGEMENT_STARTED if accept else MANAGEMENT_DECLINED,
-                    via=record["joined_via"] or VIA_UNKNOWN,
-                    now_ms=now_ms,
-                )
-            return status
-
-        return await self.db.runInteraction("pangea_managed_account_answer", write)
-
-    async def record_removal(self, room_id: str, user_id: str, now_ms: int) -> bool:
-        """The ``removed`` row for a member taken out of the course after
-        declining, once they are out: only while the record is declined, and
-        once per decline, so a retried decline never writes it twice.
-        Returns whether it was written."""
-        await self.ensure()
-
-        def write(txn: Any) -> bool:
-            record = _record(txn, user_id, room_id)
-            if record is None or record["status"] != DECLINED:
-                return False
-            txn.execute(
-                "SELECT 1 FROM pangea_managed_account_event e"
-                " WHERE e.room_id = ? AND e.user_id = ? AND e.action = ?"
-                " AND e.ts_ms >= (SELECT MAX(d.ts_ms)"
-                " FROM pangea_managed_account_event d"
-                " WHERE d.room_id = ? AND d.user_id = ? AND d.action = ?)",
-                (room_id, user_id, REMOVED, room_id, user_id, MANAGEMENT_DECLINED),
-            )
-            if txn.fetchone() is not None:
-                return False
-            record_managed_event(
-                txn,
-                room_id=room_id,
-                user_id=user_id,
-                actor=SYSTEM,
-                action=REMOVED,
-                via=record["joined_via"] or VIA_UNKNOWN,
-                now_ms=now_ms,
-            )
-            return True
-
-        return await self.db.runInteraction("pangea_managed_account_removal", write)
+        return await self.db.runInteraction("pangea_managed_account_present", write)
 
     async def record_managed(
         self,
@@ -916,34 +837,6 @@ class StudentInvitationStore:
 
         return await self.db.runInteraction("pangea_managed_account_graduates", select)
 
-    async def asked_courses(self, user_id: str) -> List[str]:
-        """The courses whose question the student has not answered yet."""
-        await self.ensure()
-
-        def select(txn: Any) -> List[str]:
-            txn.execute(
-                "SELECT course_room_id FROM pangea_managed_account"
-                " WHERE user_id = ? AND status = 'asked' ORDER BY course_room_id",
-                (user_id,),
-            )
-            return [room_id for (room_id,) in txn.fetchall()]
-
-        return await self.db.runInteraction("pangea_managed_account_asked", select)
-
-    async def withdraw_asks(self, room_id: str) -> None:
-        """Take back the questions of a deleted course: it can manage nobody,
-        and no answer means anything any more."""
-        await self.ensure()
-
-        def write(txn: Any) -> None:
-            txn.execute(
-                "DELETE FROM pangea_managed_account"
-                " WHERE course_room_id = ? AND status = 'asked'",
-                (room_id,),
-            )
-
-        await self.db.runInteraction("pangea_managed_account_withdraw", write)
-
     async def unseen_graduations(self, user_id: str) -> List[Dict[str, Any]]:
         await self.ensure()
 
@@ -976,6 +869,41 @@ class StudentInvitationStore:
 
         return await self.db.runInteraction("pangea_managed_account_seen", write)
 
+    async def untold_courses(self, user_id: str) -> List[Dict[str, Any]]:
+        """The courses managing the student since they were made Protected
+        with the student in them, and by whom, that the app has not told
+        them about."""
+        await self.ensure()
+
+        def select(txn: Any) -> List[Dict[str, Any]]:
+            txn.execute(
+                "SELECT course_room_id, protected_by FROM pangea_managed_account"
+                " WHERE user_id = ? AND status = 'managed'"
+                " AND protected_by IS NOT NULL AND told_ms IS NULL"
+                " ORDER BY created_at_ms, course_room_id",
+                (user_id,),
+            )
+            keys = ("room_id", "protected_by")
+            return [dict(zip(keys, raw)) for raw in txn.fetchall()]
+
+        return await self.db.runInteraction("pangea_managed_account_untold", select)
+
+    async def tell_protected(self, user_id: str, room_id: str, now_ms: int) -> bool:
+        """The student has read that this course manages them; False when there
+        was nothing to tell. The first time is kept."""
+        await self.ensure()
+
+        def write(txn: Any) -> bool:
+            txn.execute(
+                "UPDATE pangea_managed_account SET told_ms = COALESCE(told_ms, ?)"
+                " WHERE user_id = ? AND course_room_id = ?"
+                " AND protected_by IS NOT NULL",
+                (now_ms, user_id, room_id),
+            )
+            return bool(txn.rowcount == 1)
+
+        return await self.db.runInteraction("pangea_managed_account_told", write)
+
     async def move_managed(
         self, user_id: str, from_room: str, to_room: str, actor: str, now_ms: int
     ) -> bool:
@@ -1001,7 +929,7 @@ class StudentInvitationStore:
                 " VALUES (?, ?, ?, 'managed', ?, ?)"
                 " ON CONFLICT (user_id, course_room_id) DO UPDATE"
                 " SET status = 'managed', created_at_ms = ?, joined_via = ?,"
-                " joined_at_ms = ?",
+                " joined_at_ms = ?, protected_by = NULL",
                 (user_id, to_room, now_ms, via, joined_at, now_ms, via, joined_at),
             )
             for room_id, detail in ((from_room, "to"), (to_room, "from")):
@@ -1769,7 +1697,7 @@ class StudentInvitationStore:
                 # After the claim, so its event follows the claim's. A record
                 # kept from an earlier claim in this course (the student left
                 # and was invited again) stays as it is, with no new event; an
-                # asked or declined one is managed by this new claim.
+                # record not managing is managed by this new claim.
                 _insert_managed(
                     txn,
                     user_id,
@@ -1816,8 +1744,9 @@ def migrate(txn: Any) -> None:
       (nullable, so no row is rewritten) and the partial index of rows
       waiting to send, which is empty at this point;
     - managed records gain ``status`` (existing ones are ``managed``),
-      ``joined_via``, ``joined_at_ms`` and the graduation columns, and their
-      ledger ``detail``;
+      ``joined_via``, ``joined_at_ms``, the graduation columns and, for
+      telling the student, ``protected_by`` and ``told_ms`` (nullable), and
+      their ledger ``detail``;
     - the ledger's ``user_id`` and ``via`` become nullable, for the
       course-level row of a control change: on Postgres in place, on SQLite
       (the local stack) by rebuilding the table once, rows kept, as SQLite
@@ -1849,6 +1778,8 @@ def migrate(txn: Any) -> None:
         ("pangea_managed_account", "graduated_by", "TEXT"),
         ("pangea_managed_account", "graduated_at_ms", "BIGINT"),
         ("pangea_managed_account", "graduation_seen_ms", "BIGINT"),
+        ("pangea_managed_account", "protected_by", "TEXT"),
+        ("pangea_managed_account", "told_ms", "BIGINT"),
         ("pangea_managed_account_event", "detail", "TEXT"),
     ):
         existing = _columns(txn, table)
@@ -1930,42 +1861,48 @@ def _record(txn: Any, user_id: str, room_id: str) -> Optional[Dict[str, Any]]:
     return dict(zip(RECORD_COLUMNS, raw)) if raw is not None else None
 
 
-def _ask(
+def _manage_present(
     txn: Any,
     room_id: str,
     user_id: str,
     via: str,
     joined_at_ms: Optional[int],
-    actor: str,
-    now_ms: int,
+    protected_by: str,
     since: int,
+    now_ms: int,
 ) -> bool:
-    """Ask one member (``ask``): a new ``asked`` record, or a managed one
-    made before ``since`` made asked, with a ``management_asked`` row. Returns whether they were asked now.
-    """
+    """Manage one member (``manage_present``). Returns whether management
+    started now."""
+    # Someone who joined after it became Protected joined a Protected course,
+    # and is told nothing.
+    present = joined_at_ms is None or joined_at_ms <= since
+    tell = protected_by if present else None
     txn.execute(
         "INSERT INTO pangea_managed_account (user_id, course_room_id,"
-        " created_at_ms, status, joined_via, joined_at_ms)"
-        " VALUES (?, ?, ?, 'asked', ?, ?)"
+        " created_at_ms, status, joined_via, joined_at_ms, protected_by)"
+        " VALUES (?, ?, ?, 'managed', ?, ?, ?)"
         " ON CONFLICT (user_id, course_room_id) DO NOTHING",
-        (user_id, room_id, now_ms, via, joined_at_ms),
+        (user_id, room_id, now_ms, via, joined_at_ms, tell),
     )
     if txn.rowcount != 1:
         txn.execute(
-            "UPDATE pangea_managed_account SET status = 'asked'"
-            " WHERE user_id = ? AND course_room_id = ? AND status = 'managed'"
-            " AND created_at_ms < ?",
-            (user_id, room_id, since),
+            "UPDATE pangea_managed_account SET status = 'managed',"
+            " created_at_ms = ?, protected_by = ?, told_ms = NULL"
+            " WHERE user_id = ? AND course_room_id = ?"
+            " AND (status IN ('asked', 'declined')"
+            " OR (status = 'managed' AND created_at_ms < ?))",
+            (now_ms, tell, user_id, room_id, since),
         )
     if txn.rowcount != 1:
         return False
+    record = _record(txn, user_id, room_id)
     record_managed_event(
         txn,
         room_id=room_id,
         user_id=user_id,
-        actor=actor,
-        action=MANAGEMENT_ASKED,
-        via=via,
+        actor=protected_by,
+        action=MANAGEMENT_STARTED,
+        via=(record or {}).get("joined_via") or VIA_UNKNOWN,
         now_ms=now_ms,
     )
     return True
@@ -1982,11 +1919,12 @@ def _insert_managed(
     at: Optional[int] = None,
     start: bool = False,
 ) -> bool:
-    """Insert the managed record if missing and, with ``start``, make an
-    asked or declined one managed; only then write its ``management_started``
+    """Insert the managed record if missing and, with ``start``, make one
+    that is not managing managed; only then write its ``management_started``
     event. ``start`` is a decision to manage: a new join of a Protected
-    course, a new claim, an accepted ask or the team's; never a repair, which
-    must not overrule an ask or a decline. ``via`` and ``at`` (when joined,
+    course or a new claim; never a repair, which must not overrule a
+    graduation. Whoever joins is told nothing, so an untold notice is
+    dropped. ``via`` and ``at`` (when joined,
     default now) replace the record's when given. Returns whether management
     started."""
     joined_at = at if at is not None else now_ms
@@ -2002,7 +1940,8 @@ def _insert_managed(
             return False
         txn.execute(
             "UPDATE pangea_managed_account SET status = 'managed',"
-            " created_at_ms = ?, joined_via = COALESCE(?, joined_via),"
+            " created_at_ms = ?, protected_by = NULL,"
+            " joined_via = COALESCE(?, joined_via),"
             " joined_at_ms = CASE WHEN ? IS NULL THEN joined_at_ms ELSE ? END"
             " WHERE user_id = ? AND course_room_id = ? AND status <> 'managed'",
             (now_ms, via, via, joined_at, user_id, room_id),

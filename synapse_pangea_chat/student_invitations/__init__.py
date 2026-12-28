@@ -243,18 +243,6 @@ def register_student_invitations(
             "student",
             p.verified,
         ),
-        "course_management_answer": (
-            "course_management/answer",
-            "POST",
-            "student",
-            p.answer,
-        ),
-        "course_management_manage_members": (
-            "course_management/manage_members",
-            "POST",
-            "student",
-            p.manage,
-        ),
         "course_management_graduate": (
             "course_management/graduate",
             "POST",
@@ -266,6 +254,12 @@ def register_student_invitations(
             "POST",
             "student",
             p.graduation_seen,
+        ),
+        "course_management_protected_seen": (
+            "course_management/protected_seen",
+            "POST",
+            "student",
+            p.protected_seen,
         ),
         "course_management_move": (
             "course_management/move",

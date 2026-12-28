@@ -1,13 +1,15 @@
 """The Protected course routes (pangeachat/.github#799), served as the
 student invitation routes are: ``course_management/set`` and ``/members``
-(course admin), ``/answer`` (the member asked), ``/mine`` (the caller's
-managing courses, effective controls, unseen graduations and the courses
-asking them), ``/verified`` (whether the caller is a verified educator),
-``/graduate`` (course admin, one or all), ``/graduation_seen`` (the student),
-``/suspend`` and ``/suspension`` (``suspension.py``)
-and the Pangea team's, a Synapse server admin's: ``/manage_members``
-(manages without asking) and ``/move`` (moves a student's management to
-another Protected course)."""
+(course admin), ``/mine`` (the caller's managing courses, effective controls,
+unseen graduations and the courses made Protected with them in it),
+``/verified`` (whether the caller is a verified educator), ``/graduate``
+(course admin, one or all), ``/graduation_seen`` and ``/protected_seen`` (the
+student), ``/suspend`` and ``/suspension`` (``suspension.py``) and the Pangea
+team's, a Synapse server admin's: ``/move`` (moves a student's management to
+another Protected course).
+
+No student is asked: everyone in a course made Protected is managed at once,
+and their app tells them (managed-accounts.instructions.md)."""
 
 from __future__ import annotations
 
@@ -38,16 +40,11 @@ from synapse_pangea_chat.student_invitations.protected import (
     PROTECTED_START,
     REQUIRE_ANALYTICS,
     how_joined,
+    made_protected,
     management,
-    protected_since,
 )
 from synapse_pangea_chat.student_invitations.report import report_failure
-from synapse_pangea_chat.student_invitations.store import (
-    ASKED,
-    DECLINED,
-    MANAGED,
-    StudentInvitationStore,
-)
+from synapse_pangea_chat.student_invitations.store import StudentInvitationStore
 from synapse_pangea_chat.student_invitations.verified_educators import (
     VerificationUnavailable,
 )
@@ -109,7 +106,7 @@ class ProtectedCourseHandlers:
         verified: Callable[[str], Awaitable[bool]],
         controls: Controls,
         graduation: Graduation,
-        share: Callable[[str, str], None] = lambda _room, _user: None,
+        share: Callable[..., None] = lambda _room, *_users: None,
         suspensions: Any = None,
     ) -> None:
         self._api = api
@@ -123,7 +120,7 @@ class ProtectedCourseHandlers:
         self._controls = controls
         self._graduation = graduation
         # Shares a student's analytics with the course's admins once they are
-        # managed by an answer, the team, or a move (``course_share``).
+        # managed here or by a move (``course_share``).
         self._share = share
         # Whether each account is suspended (``suspension.py``), for the
         # roster and the student's own read.
@@ -221,10 +218,11 @@ class ProtectedCourseHandlers:
         if changes:
             await self._store.record_control_change(room_id, caller, now_ms(), changes)
         # Last, and on every update of a Protected course, not only the one
-        # turning it on: asking is the one step derived from state, so a
-        # retry finishes a setup that failed after the flag.
-        asked = await self._ask(room_id, caller) if wanted["protected"] else []
-        return 200, {"management": wanted, "asked": asked}
+        # turning it on: managing the members is the one step derived from
+        # state, so a retry finishes a setup that failed after the flag.
+        managed = await self._manage_present(room_id)
+        # ``asked`` is the name the dashboard reads for who became managed.
+        return 200, {"management": wanted, "asked": managed}
 
     async def _is_verified(self, caller: str, room_id: str = "") -> Optional[bool]:
         """Whether the caller is a verified educator; None, reported, when
@@ -243,15 +241,17 @@ class ProtectedCourseHandlers:
             return VERIFICATION_UNAVAILABLE
         return 200, {"verified": verified}
 
-    async def _ask(self, room_id: str, caller: str) -> List[str]:
-        """Ask each member already in the course when it became Protected
-        (``store.ask``). Members are asked after the flag, so the join hook
-        covers anyone joining from then on; records made since are the
-        hook's or an answer's, and are left alone."""
+    async def _manage_present(self, room_id: str) -> List[str]:
+        """Manage each member already in the course when it became Protected
+        (``store.manage_present``). Members are read
+        after the flag, so the join hook covers anyone joining from then on;
+        records made since are the hook's, and are left alone."""
         state = await self._api.get_room_state(
             room_id, [("m.room.member", None), (COURSE_MANAGEMENT, "")]
         )
-        since = await protected_since(self._main, state.get((COURSE_MANAGEMENT, "")))
+        made = await made_protected(self._main, state.get((COURSE_MANAGEMENT, "")))
+        if made is None:
+            return []
         members: List[Tuple[str, str, Optional[int]]] = []
         for (kind, user_id), member in state.items():
             if kind != "m.room.member" or member.content.get("membership") != "join":
@@ -260,7 +260,12 @@ class ProtectedCourseHandlers:
                 continue
             via, joined_at_ms = await how_joined(self._main, member)
             members.append((user_id, via, joined_at_ms))
-        return await self._store.ask(room_id, members, caller, now_ms(), since)
+        managed = await self._store.manage_present(
+            room_id, members, made.sender, made.origin_server_ts, now_ms()
+        )
+        if managed:
+            self._share(room_id, *managed)
+        return managed
 
     async def members(self, caller: str, query: Any) -> Result:
         room_id = self._room(query)
@@ -293,71 +298,16 @@ class ProtectedCourseHandlers:
         count, newest = await self._store.left_since(room_id, int(raw))
         return 200, {"count": count, "newest_ts_ms": newest}
 
-    async def answer(self, caller: str, body: Any) -> Result:
-        room_id = self._room(body)
-        if room_id is None or not isinstance(body.get("accept"), bool):
-            return _bad("'room_id' and 'accept' are required")
-        accept = body["accept"]
-        if accept and not await self._in_course(caller, room_id):
-            return 404, NOT_FOUND
-        # A decline may be repeated, so one whose removal failed finishes it.
-        status = await self._store.answer(
-            room_id,
-            caller,
-            accept=accept,
-            actor=caller,
-            now_ms=now_ms(),
-            from_statuses=(ASKED,) if accept else (ASKED, DECLINED),
-        )
-        if status is None:
-            return 404, NOT_FOUND
-        if status == MANAGED:
-            self._share(room_id, caller)
-        if status == DECLINED and not await self._unmanaged(room_id, caller):
-            # Being in a Protected course means being managed (owner,
-            # 2026-11-30): declining removes the member from the course and
-            # its rooms, recorded once they are out; a later join by code or
-            # link manages them. A course admin is never managed, so their
-            # decline is only recorded. After the reply: a course's rooms
-            # outlast the app's wait (client#10030).
-            self._api.run_as_background_process(
-                "pangea_course_management_remove_declined",
-                self._remove_declined,
-                caller,
-                room_id,
-            )
-        return 200, {"status": status}
-
-    async def _in_course(self, user_id: str, room_id: str) -> bool:
-        """A course's question stands only while the student is in it. One who
-        left, was removed, or whose course was deleted has nothing to accept."""
-        return await self._accounts.membership(room_id, user_id) == "join"
-
-    async def _remove_declined(self, user_id: str, room_id: str) -> None:
-        """Take a declined member out of the course, then record it. Never
-        raises: a failure is reported, and declining again finishes it
-        (``remove_from_course`` and ``record_removal`` are both safe to
-        repeat)."""
-        try:
-            # Under the course's lock, which the team's ``manage`` takes too,
-            # and read now: a student managed again is not removed.
-            async with self._locks.queue(room_id):
-                record = await self._store.managed_record(user_id, room_id)
-                if record is None or record["status"] != DECLINED:
-                    return
-                await self._controls.remove_from_course(user_id, room_id)
-                await self._store.record_removal(room_id, user_id, now_ms())
-        except Exception as error:
-            report_failure("declined member removal", error, room=room_id)
-
     async def mine(self, caller: str) -> Result:
         status = await self._controls.status(caller)
         status["graduations"] = await self._store.unseen_graduations(caller)
-        # The courses waiting on the caller's answer, so the app can ask.
-        status["asked"] = [
-            {"room_id": room_id}
-            for room_id in await self._store.asked_courses(caller)
-            if await self._in_course(caller, room_id)
+        # Only a course whose controls apply: not one the student now admins,
+        # nor one deleted.
+        managing = {c["room_id"] for c in status["courses"] if not c["admin"]}
+        status["made_protected"] = [
+            course
+            for course in await self._store.untold_courses(caller)
+            if course["room_id"] in managing
         ]
         if self._suspensions is not None:
             _, status["suspension"] = await self._suspensions.mine(caller)
@@ -395,6 +345,15 @@ class ProtectedCourseHandlers:
             return 404, NOT_FOUND
         return 200, {}
 
+    async def protected_seen(self, caller: str, body: Any) -> Result:
+        """The student has read the notice that this course manages them."""
+        room_id = self._room(body)
+        if room_id is None:
+            return _bad("'room_id' must be a valid Matrix room ID")
+        if not await self._store.tell_protected(caller, room_id, now_ms()):
+            return 404, NOT_FOUND
+        return 200, {}
+
     async def move(self, caller: str, body: Any) -> Result:
         """The team moves a student's management to another Protected course
         in one step; their memberships are moved with the existing tools."""
@@ -418,32 +377,3 @@ class ProtectedCourseHandlers:
             return 404, NOT_FOUND
         self._share(target, user_id)
         return 200, {"moved": True}
-
-    async def manage(self, caller: str, body: Any) -> Result:
-        room_id = self._room(body)
-        user_ids = body.get("user_ids") if isinstance(body, dict) else None
-        if (
-            room_id is None
-            or not isinstance(user_ids, list)
-            or not 1 <= len(user_ids) <= MAX_MEMBERS
-            or not all(isinstance(u, str) for u in user_ids)
-        ):
-            return _bad(f"'room_id' and 1 to {MAX_MEMBERS} 'user_ids' are required")
-        if not await self._accounts.is_server_admin(caller):
-            return TEAM_ONLY
-        managed = []
-        # The course's lock: a declined member's removal holds it too.
-        async with self._locks.queue(room_id):
-            for user_id in user_ids:
-                status = await self._store.answer(
-                    room_id,
-                    user_id,
-                    accept=True,
-                    actor=caller,
-                    now_ms=now_ms(),
-                    from_statuses=(ASKED, DECLINED),
-                )
-                if status is not None:
-                    managed.append(user_id)
-                    self._share(room_id, user_id)
-        return 200, {"managed": managed}
