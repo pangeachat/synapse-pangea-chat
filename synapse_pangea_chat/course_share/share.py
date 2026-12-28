@@ -111,7 +111,11 @@ JOIN = "join"
 INVITE = "invite"
 KNOCK = "knock"
 LEAVE = "leave"
+#: The step a record is written in. The other steps are the membership each
+#: writes (``_step``).
+RECORD = "record"
 _LOCK = "pangea_course_share"
+_STEP = "_pangea_course_share_step"
 # How many profile changes back a member event is followed to its invite.
 _MAX_PRIOR = 20
 
@@ -123,6 +127,23 @@ WasAdmin = Optional[Tuple[str, str]]
 def _names(value: Any) -> FrozenSet[str]:
     names = value if isinstance(value, (list, tuple)) else ()
     return frozenset(name for name in names if isinstance(name, str))
+
+
+@contextmanager
+def _step(name: str) -> Iterator[None]:
+    """Notes on what a write raises which write it was, for the report made
+    further up (``_failed_step``): Synapse's error does not say, and two
+    writes can be refused with the same errcode (SYNAPSE-FB)."""
+    try:
+        yield
+    except Exception as error:
+        setattr(error, _STEP, name)
+        raise
+
+
+def _failed_step(error: BaseException) -> Optional[str]:
+    """The write that failed, or None when it was not one of them."""
+    return getattr(error, _STEP, None)
 
 
 @attr.s(auto_attribs=True, frozen=True)
@@ -241,7 +262,13 @@ class CourseShare:
             if room_id is not None:
                 await self._start(course, room_id, student, Share(MANAGED))
         except Exception as error:
-            report_failure("course share", error, room=course, user=student)
+            report_failure(
+                "course share",
+                error,
+                step=_failed_step(error),
+                room=course,
+                user=student,
+            )
 
     async def member_joined(self, course: str, member: Any) -> None:
         """Someone below admin joined the course: when it requires sharing,
@@ -305,7 +332,7 @@ class CourseShare:
         waiting and are not in the room; a refused one changes nothing."""
         if await self._membership(room_id, admin) not in (None, LEAVE):
             return
-        with self._refusals(room_id, admin):
+        with self._refusals(room_id, admin), _step(KNOCK):
             await set_membership(
                 self._api,
                 admin,
@@ -525,7 +552,7 @@ class CourseShare:
         # through a method only the main process's store has, and both the
         # follower and the analytics forwarder run on a worker.
         newest = (await self._main.get_prev_events_for_room(room.room_id))[0]
-        with module_write():
+        with module_write(), _step(RECORD):
             await self._events.create_and_send_new_client_events(
                 requester,
                 room.room_id,
@@ -696,7 +723,7 @@ class CourseShare:
                 logger.info("The student is not in %s to let anyone in", room.room_id)
                 return
             await ensure_analytics_invite_push_rule(self._api, person)
-            with module_write():
+            with module_write(), _step(INVITE):
                 await set_membership(
                     self._api,
                     room.student,
@@ -707,13 +734,14 @@ class CourseShare:
                     ratelimit=False,
                     by_server=True,
                 )
-        await server_initiated_join(
-            self._api, room.room_id, person, ratelimit=False, by_server=True
-        )
+        with _step(JOIN):
+            await server_initiated_join(
+                self._api, room.room_id, person, ratelimit=False, by_server=True
+            )
         logger.info("Course share: %s joined %s", person, room.room_id)
 
     async def _put_out(self, room_id: str, person: str) -> None:
-        with module_write():
+        with module_write(), _step(LEAVE):
             await set_membership(
                 self._api,
                 person,
@@ -734,7 +762,13 @@ class CourseShare:
         except SynapseError as error:
             if error.code >= 500 or error.code == 429:
                 raise
-            report_failure("course share", error, room=room_id, user=person)
+            report_failure(
+                "course share",
+                error,
+                step=_failed_step(error),
+                room=room_id,
+                user=person,
+            )
 
     # -- reads ---------------------------------------------------------------
 

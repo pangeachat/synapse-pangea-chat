@@ -14,7 +14,7 @@ which here hold addresses.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from synapse.api.errors import SynapseError
 
@@ -43,11 +43,17 @@ def _matrix_tags(error: BaseException) -> Dict[str, str]:
     return {"http_status": str(error.code), "errcode": str(errcode)}
 
 
-def report_failure(what: str, error: BaseException, **ids: Any) -> None:
+def report_failure(
+    what: str, error: BaseException, *, step: Optional[str] = None, **ids: Any
+) -> None:
+    """``step`` names which part of ``what`` failed, as a tag: a fixed value of
+    the caller's, never anything read from the error's message."""
     if "invitation" in ids:
         ids["invitation"] = log_id(ids["invitation"])
     cause = f"{what} failed ({type(error).__name__})"
     tags = _matrix_tags(error)
+    if step is not None:
+        tags["step"] = step
     detail = " ".join(
         f"{key}={value}" for key, value in [*tags.items(), *sorted(ids.items())]
     )
