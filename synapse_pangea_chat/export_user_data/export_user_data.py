@@ -332,7 +332,9 @@ class ExportUserData(Resource):
                 )
                 return
 
-            schedule = await self._schedule.get(target_user_id)
+            # Claimed before the export, as the background job does: left in the
+            # table, that job would export the same account at the same time.
+            schedule = await self._schedule.claim(target_user_id)
             if schedule is None:
                 respond_with_json(
                     request,
@@ -342,8 +344,11 @@ class ExportUserData(Resource):
                 )
                 return
 
-            await self._export_user_now(target_user_id)
-            await self._schedule.delete(target_user_id)
+            try:
+                await self._export_user_now(target_user_id)
+            except Exception:
+                await self._schedule.put_back(schedule)
+                raise
 
             respond_with_json(
                 request,

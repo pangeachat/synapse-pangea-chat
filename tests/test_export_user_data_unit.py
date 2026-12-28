@@ -26,7 +26,9 @@ from synapse_pangea_chat.export_user_data.export_user_data import (
     _looping_call_interval_seconds,
     _media_type_to_ext,
 )
+from synapse_pangea_chat.user_schedule import UserScheduleStore
 from tests.mock_cms_server import _parse_multipart_export_body
+from tests.moderation_doubles import DbPoolDouble
 
 LOGGER_NAME = "synapse.module.synapse_pangea_chat.export_user_data"
 
@@ -328,6 +330,130 @@ class TestProcessScheduledExportsRetries(unittest.IsolatedAsyncioTestCase):
         await handler._process_scheduled_exports()
 
         self.assertEqual(handler._export_user_now.await_count, 2)
+
+
+class TestForceAgainstTheBackgroundJob(unittest.IsolatedAsyncioTestCase):
+    """A forced export and the background job share the real schedule store, as
+    two Synapse processes do."""
+
+    USER = "@student:my.domain.name"
+
+    async def asyncSetUp(self) -> None:
+        self.handler = _make_handler()
+        api: Any = self.handler._api
+        api._hs.is_mine_id.return_value = True
+        api.is_user_admin = AsyncMock(return_value=True)
+        requester = MagicMock()
+        requester.user.to_string.return_value = "@admin:my.domain.name"
+        self.handler._auth = MagicMock()
+        self.handler._auth.get_user_by_req = AsyncMock(return_value=requester)
+
+        db = DbPoolDouble()
+        # The table as `ensure_table` leaves it. SQLite cannot run its
+        # `ADD COLUMN IF NOT EXISTS`.
+        db.connection.execute("""
+            CREATE TABLE pangea_export_user_data_schedule (
+                user_id TEXT PRIMARY KEY,
+                execute_at_ms BIGINT NOT NULL,
+                requested_at_ms BIGINT NOT NULL,
+                requested_by TEXT NOT NULL,
+                requested_by_admin BOOLEAN NOT NULL DEFAULT FALSE,
+                attempts INTEGER NOT NULL DEFAULT 0
+            )
+            """)
+        self.db = db
+        self.clock = MagicMock()
+        self.clock.time_msec.return_value = 900_000
+        self.store = UserScheduleStore(db, self.clock, "pangea_export_user_data")
+        self.store._table_ready = True
+        self.handler._schedule = self.store
+        await self.store.upsert(
+            user_id=self.USER,
+            execute_at_ms=900_000,
+            requested_by=self.USER,
+            requested_by_admin=False,
+            attempts=2,
+        )
+        # Later than the request, so a row written anew shows.
+        self.clock.time_msec.return_value = 1_000_000
+
+    def _rows(self) -> list:
+        return self.db.connection.execute(
+            "SELECT * FROM pangea_export_user_data_schedule"
+        ).fetchall()
+
+    async def _force(self) -> tuple[int, dict]:
+        with (
+            patch.object(export_module, "is_rate_limited", return_value=False),
+            patch.object(
+                export_module,
+                "extract_body_json",
+                AsyncMock(return_value={"action": "force", "user_id": self.USER}),
+            ),
+            patch.object(export_module, "respond_with_json") as respond,
+        ):
+            await self.handler._async_render_POST(MagicMock())
+        respond.assert_called_once()
+        return respond.call_args.args[1], respond.call_args.args[2]
+
+    async def test_the_background_job_does_not_repeat_a_running_forced_export(
+        self,
+    ) -> None:
+        exported: list[str] = []
+
+        async def export(user_id: str) -> None:
+            exported.append(user_id)
+            if len(exported) == 1:
+                await self.handler._process_scheduled_exports()
+
+        self.handler._export_user_now = export  # type: ignore[method-assign]
+
+        code, body = await self._force()
+
+        self.assertEqual((code, body["message"]), (200, "Export completed"))
+        self.assertEqual(exported, [self.USER])
+        self.assertEqual(self._rows(), [])
+
+    async def test_a_failed_forced_export_puts_the_schedule_back(self) -> None:
+        before = self._rows()
+        self.handler._export_user_now = AsyncMock(  # type: ignore[method-assign]
+            side_effect=RuntimeError("boom")
+        )
+
+        with self.assertLogs(LOGGER_NAME, "ERROR"):
+            code, _ = await self._force()
+
+        self.assertEqual(code, 500)
+        self.assertEqual(self._rows(), before)
+
+    async def test_a_newer_schedule_is_kept_when_a_forced_export_fails(self) -> None:
+        async def export(user_id: str) -> None:
+            await self.store.upsert(
+                user_id=user_id,
+                execute_at_ms=1_000_000,
+                requested_by=user_id,
+                requested_by_admin=False,
+            )
+            raise RuntimeError("boom")
+
+        self.handler._export_user_now = export  # type: ignore[method-assign]
+
+        with self.assertLogs(LOGGER_NAME, "ERROR"):
+            await self._force()
+
+        self.assertEqual(
+            self._rows(), [(self.USER, 1_000_000, 1_000_000, self.USER, 0, 0)]
+        )
+
+    async def test_force_without_a_schedule_exports_nothing(self) -> None:
+        await self.store.delete(self.USER)
+        export = AsyncMock()
+        self.handler._export_user_now = export  # type: ignore[method-assign]
+
+        code, _ = await self._force()
+
+        self.assertEqual(code, 400)
+        export.assert_not_awaited()
 
 
 class TestCmsUploadDeadline(unittest.TestCase):

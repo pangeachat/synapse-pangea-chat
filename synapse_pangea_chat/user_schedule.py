@@ -124,6 +124,63 @@ class UserScheduleStore:
 
         return await self._db_pool.runInteraction(f"{self._label}_get_schedule", _get)
 
+    async def claim(self, user_id: str) -> Optional[Dict[str, Any]]:
+        """Take one user's job out of the table, due or not, and return it, so
+        no other process runs it. ``None`` when the user has none."""
+
+        def _claim(txn: Any) -> Optional[Dict[str, Any]]:
+            txn.execute(
+                f"""
+                DELETE FROM {self._table}
+                WHERE user_id = ?
+                RETURNING user_id, execute_at_ms, requested_at_ms, requested_by,
+                    requested_by_admin, attempts
+                """,
+                (user_id,),
+            )
+            row = txn.fetchone()
+            if row is None:
+                return None
+            return {
+                "user_id": row[0],
+                "execute_at_ms": row[1],
+                "requested_at_ms": row[2],
+                "requested_by": row[3],
+                "requested_by_admin": bool(row[4]),
+                "attempts": int(row[5] or 0),
+            }
+
+        return await self._db_pool.runInteraction(
+            f"{self._label}_claim_schedule", _claim
+        )
+
+    async def put_back(self, schedule: Dict[str, Any]) -> None:
+        """Return a job taken by ``claim`` unchanged. One scheduled since then
+        is newer and is kept instead."""
+
+        def _put_back(txn: Any) -> None:
+            txn.execute(
+                f"""
+                INSERT INTO {self._table}
+                    (user_id, execute_at_ms, requested_at_ms, requested_by,
+                     requested_by_admin, attempts)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (user_id) DO NOTHING
+                """,
+                (
+                    schedule["user_id"],
+                    schedule["execute_at_ms"],
+                    schedule["requested_at_ms"],
+                    schedule["requested_by"],
+                    schedule["requested_by_admin"],
+                    schedule["attempts"],
+                ),
+            )
+
+        await self._db_pool.runInteraction(
+            f"{self._label}_put_back_schedule", _put_back
+        )
+
     async def claim_due(self, now_ms: int) -> List[Dict[str, Any]]:
         """Take every job that is due out of the table and return them, so no
         other process runs the same one."""
