@@ -785,10 +785,11 @@ class CourseInvitationStore:
 
         # When the mail server took the share kit, and how many sends were started:
         # more than one means an earlier send failed or timed out, and one that timed
-        # out may still have arrived. Only a claimed course has one, and its claim
-        # row's table exists because completing the claim wrote to it.
+        # out may still have arrived. Only a claimed course has one, revoked since or
+        # not, and its claim row's table exists because completing the claim wrote to
+        # it.
         sent = None
-        if result["kind"] == "course" and result["status"] == "completed":
+        if result["kind"] == "course" and result["completed_at_ms"] is not None:
             sent = await self.db.runInteraction(
                 "pangea_invitation_share_kit", share_kit
             )

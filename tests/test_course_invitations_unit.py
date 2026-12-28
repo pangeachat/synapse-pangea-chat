@@ -126,6 +126,10 @@ class TestInvitations(unittest.IsolatedAsyncioTestCase):
         await self.claims.reserve_notice("!room:x", "@teacher:x", 200, 100)
         await self.claims.mark_notice_sent("!room:x", "@teacher:x", 210)
         self.assertEqual(await self._share_kit(self.ident), (210, 2))
+        # Revoking a claimed invitation takes back no email.
+        await self.store.revoke(self.ident)
+        self.assertEqual((await self.store.status(self.ident))["status"], "revoked")
+        self.assertEqual(await self._share_kit(self.ident), (210, 2))
 
     async def test_an_instructor_invitation_never_reports_the_courses_share_kit(self):
         await self.store.reserve_creation(self.ident, "@teacher:x")
