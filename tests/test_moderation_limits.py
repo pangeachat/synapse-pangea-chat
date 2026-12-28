@@ -1017,6 +1017,37 @@ class TestSeverityGatesTheRedaction(unittest.IsolatedAsyncioTestCase):
             set(severity.DEFAULT_CATEGORY_THRESHOLDS),
         )
 
+    def test_a_learners_own_injury_story_is_left_standing(self) -> None:
+        """#292. The scores are the highest and lowest measured on staging on
+        2026-12-24: first-person injury sentences were flagged `violence` at
+        up to 0.85 and nothing else that redacts."""
+        thresholds = severity.DEFAULT_CATEGORY_THRESHOLDS
+        for score in (0.52, 0.73, 0.85):
+            with self.subTest(score=score):
+                decision = severity.decide(
+                    ["violence"], {"violence": score}, thresholds
+                )
+                self.assertFalse(decision.redact)
+
+    def test_a_threat_is_still_removed(self) -> None:
+        """The other side of the same measurement: every threat scored 0.94 or
+        more on `violence`, and tripped `harassment/threatening` at 0.46 or
+        more. Either alone removes it."""
+        thresholds = severity.DEFAULT_CATEGORY_THRESHOLDS
+        for categories, scores in (
+            (["violence"], {"violence": 0.94}),
+            (
+                ["harassment/threatening", "violence"],
+                {"harassment/threatening": 0.46, "violence": 0.85},
+            ),
+            (
+                ["violence/graphic", "violence"],
+                {"violence/graphic": 0.6, "violence": 0.85},
+            ),
+        ):
+            with self.subTest(categories=categories):
+                self.assertTrue(severity.decide(categories, scores, thresholds).redact)
+
     def test_child_safety_is_the_strictest_setting_in_the_table(self) -> None:
         """A property of the defaults rather than a restatement of one value:
         an edit that loosened `sexual/minors` past any other category fails
