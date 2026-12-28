@@ -71,6 +71,7 @@ class TestActivitySessionPreviewsE2E(BaseSynapseE2ETest):
             member_id, member_token, outsider_token, space_id
         )
         await self._test_live_only(member_id, member_token, outsider_id)
+        await self._test_unjoinable_session_hidden(member_token)
 
     # --- scenario helpers -------------------------------------------------
 
@@ -267,6 +268,107 @@ class TestActivitySessionPreviewsE2E(BaseSynapseE2ETest):
             timeout=10,
         )
         self.assertEqual(response.status_code, 400)
+
+    async def _test_unjoinable_session_hidden(self, teacher_token: str) -> None:
+        """Once the only member who may invite leaves a session, a coursemate
+        who is not in it stops being offered it (their join could only fail),
+        while the member still inside and the course's admin keep it (#125)."""
+        _, host_token = await self.new_user("host")
+        peer_id, peer_token = await self.new_user("peer")
+        _, learner_token = await self.new_user("coursemate")
+        space = await self._create_space(teacher_token)
+        for user_token in (host_token, peer_token, learner_token):
+            self._invite_and_join(teacher_token, user_token, space)
+
+        response = requests.post(
+            f"{self.server_url}/_matrix/client/v3/createRoom",
+            headers={"Authorization": f"Bearer {host_token}"},
+            json={
+                "visibility": "private",
+                "preset": "private_chat",
+                "power_level_content_override": {"invite": 50},
+                "initial_state": [
+                    {
+                        "type": "pangea.activity_plan",
+                        "state_key": "",
+                        "content": {"activity_id": "act-stuck"},
+                    },
+                    {
+                        "type": "pangea.activity_roles",
+                        "state_key": "",
+                        "content": {"roles": {"r1": {"user_id": peer_id}}},
+                    },
+                    {
+                        "type": "m.room.join_rules",
+                        "state_key": "",
+                        "content": {
+                            "join_rule": "restricted",
+                            "allow": [{"type": "m.room_membership", "room_id": space}],
+                        },
+                    },
+                ],
+            },
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 200)
+        session = response.json()["room_id"]
+        self._add_child(teacher_token, space, session)
+        self._join(peer_token, session)
+
+        # The host is in the room and may invite: a coursemate is offered it.
+        self.assertEqual(set(self._get_previews(learner_token, rooms=space)), {session})
+
+        response = requests.post(
+            f"{self.server_url}/_matrix/client/v3/rooms/{session}/leave",
+            headers={"Authorization": f"Bearer {host_token}"},
+            json={},
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 200)
+
+        # Nobody left may invite, so the coursemate's join can only fail...
+        response = requests.post(
+            f"{self.server_url}/_matrix/client/v3/join/{session}",
+            headers={"Authorization": f"Bearer {learner_token}"},
+            json={},
+            timeout=10,
+        )
+        self.assertNotEqual(response.status_code, 200)
+        # ...and neither read offers it to them.
+        self.assertEqual(self._get_previews(learner_token, rooms=space), {})
+        body = self._get_body(learner_token, rooms=space, live="true", active_since="0")
+        self.assertEqual(body["rooms"], {})
+        self.assertEqual(body["followed_rooms"], [session])
+        # The member inside and the course's admin still see it, live.
+        for token in (peer_token, teacher_token):
+            self.assertEqual(set(self._get_previews(token, rooms=space)), {session})
+            body = self._get_body(token, rooms=space, live="true")
+            self.assertEqual(set(body["rooms"]), {session})
+
+    def _join(self, token: str, room_id: str) -> None:
+        response = requests.post(
+            f"{self.server_url}/_matrix/client/v3/join/{room_id}",
+            headers={"Authorization": f"Bearer {token}"},
+            json={},
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def _invite_and_join(self, inviter_token: str, token: str, room_id: str) -> None:
+        whoami = requests.get(
+            f"{self.server_url}/_matrix/client/v3/account/whoami",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        self.assertEqual(whoami.status_code, 200)
+        response = requests.post(
+            f"{self.server_url}/_matrix/client/v3/rooms/{room_id}/invite",
+            headers={"Authorization": f"Bearer {inviter_token}"},
+            json={"user_id": whoami.json()["user_id"]},
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 200)
+        self._join(token, room_id)
 
     # --- request helpers --------------------------------------------------
 

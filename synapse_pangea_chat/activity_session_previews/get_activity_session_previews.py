@@ -5,6 +5,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple
 from synapse.module_api import ModuleApi
 from synapse.storage.databases.main.room import RoomStore
 
+from synapse_pangea_chat.activity_session_previews.joinable import (
+    unjoinable_session_ids,
+)
 from synapse_pangea_chat.room_preview.constants import (
     EVENT_TYPE_M_ROOM_MEMBER,
     MEMBERSHIP_JOIN,
@@ -78,8 +81,18 @@ async def _child_room_ids(
 ) -> List[str]:
     """Direct m.space.child room ids across space_ids, excluding removed
     children (no valid via) and the spaces themselves."""
+    return list(await _child_spaces(space_ids, room_store))
+
+
+async def _child_spaces(
+    space_ids: List[str],
+    room_store: RoomStore,
+) -> Dict[str, List[str]]:
+    """Each direct m.space.child room id across space_ids, with the spaces
+    among them that list it, excluding removed children (no valid via) and the
+    spaces themselves."""
     if not space_ids:
-        return []
+        return {}
 
     query = f"""
         SELECT cse.room_id, cse.state_key, ej.json
@@ -97,18 +110,19 @@ async def _child_room_ids(
         EVENT_TYPE_M_SPACE_CHILD,
     )
 
-    child_ids: List[str] = []
-    seen: set = set(space_ids)
-    for _, state_key, json_data in rows:
-        if not state_key or state_key in seen:
+    children: Dict[str, List[str]] = {}
+    spaces = set(space_ids)
+    for space_id, state_key, json_data in rows:
+        if not state_key or state_key in spaces:
             continue
         event_data = json.loads(json_data) if isinstance(json_data, str) else json_data
         content = event_data.get("content") if isinstance(event_data, dict) else None
         if not has_valid_via(content):
             continue
-        seen.add(state_key)
-        child_ids.append(state_key)
-    return child_ids
+        listing = children.setdefault(state_key, [])
+        if space_id not in listing:
+            listing.append(space_id)
+    return children
 
 
 async def _activity_session_ids(
@@ -272,6 +286,33 @@ async def _live_session_ids(
     return live, changed
 
 
+async def _without_unjoinable(
+    session_ids: List[str],
+    child_spaces: Mapping[str, List[str]],
+    requester_id: str,
+    bot_user_id: Optional[str],
+    api: ModuleApi,
+    room_store: RoomStore,
+) -> List[str]:
+    """session_ids less the sessions this requester could never join
+    (``unjoinable_session_ids``)."""
+    try:
+        hidden = await unjoinable_session_ids(
+            {room_id: child_spaces.get(room_id, []) for room_id in session_ids},
+            requester_id,
+            bot_user_id,
+            api,
+            room_store,
+        )
+    # silent-ok: discovery must not fail because this extra check did; the
+    # session is offered as it was before the check existed, and the failure
+    # is logged with its traceback for Sentry.
+    except Exception:
+        logger.exception("Could not tell which sessions are unjoinable")
+        return session_ids
+    return [room_id for room_id in session_ids if room_id not in hidden]
+
+
 async def get_activity_session_previews(
     space_ids: List[str],
     activity_id: Optional[str],
@@ -295,6 +336,10 @@ async def get_activity_session_previews(
     survivors to get_room_preview — inheriting its projection, caching, and
     invalidation. See activity-session-previews.instructions.md.
 
+    An unfinished session no new member could join is left out for a
+    requester who is not in it, invited to it, or an admin of a course
+    listing it (``joinable.py``).
+
     With ``live``, only live sessions are previewed (``is_live_session``),
     and with ``active_since`` (ms) too, only those whose seats changed since
     then; the body then also lists ``followed_rooms``, every session whose
@@ -311,18 +356,23 @@ async def get_activity_session_previews(
         or after this time (ms).
     """
     member_ids = await _member_space_ids(space_ids, requester_id, room_store)
-    child_ids = await _child_room_ids(member_ids, room_store)
-    session_ids = await _activity_session_ids(child_ids, activity_id, room_store)
+    child_spaces = await _child_spaces(member_ids, room_store)
+    session_ids = await _activity_session_ids(
+        list(child_spaces), activity_id, room_store
+    )
+    bot_user_id = config.user_activity_notification_bot_user_id
     body: Dict[str, Any] = {}
     if live:
         session_ids, changed = await _live_session_ids(
-            session_ids,
-            active_since,
-            config.user_activity_notification_bot_user_id,
-            room_store,
+            session_ids, active_since, bot_user_id, room_store
         )
         if active_since is not None:
+            # Every session whose seats changed, hidden ones included: the
+            # dashboard follows these to hear of a later change.
             body["followed_rooms"] = changed
+    session_ids = await _without_unjoinable(
+        session_ids, child_spaces, requester_id, bot_user_id, api, room_store
+    )
     body["rooms"] = (
         await get_room_preview(
             session_ids, api, room_store, config, invited_for=requester_id
