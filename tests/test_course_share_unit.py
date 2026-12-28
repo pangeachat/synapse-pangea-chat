@@ -7,7 +7,7 @@ from __future__ import annotations
 import unittest
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Awaitable, Dict, List, Optional, Set, Tuple
 from unittest import mock
 
 from synapse.api.errors import Codes, SynapseError
@@ -189,6 +189,106 @@ class TestWritingARecord(unittest.IsolatedAsyncioTestCase):
         self.managing = {COURSE}
         await self.share.graduated(COURSE, STUDENT, 10)
         self.assertEqual(self.records[COURSE], Share(MANAGED))
+
+
+class TestTheStepThatFailed(unittest.IsolatedAsyncioTestCase):
+    """SYNAPSE-FB: Synapse refuses a record and an invite with the same
+    errcode, so the report says which write it was, in a tag of its own."""
+
+    def setUp(self) -> None:
+        self.refused = SynapseError(403, f"refused {ADMIN}", Codes.FORBIDDEN)
+        share: Any = CourseShare.__new__(CourseShare)
+        share._api = SimpleNamespace(server_name="hs", is_mine=lambda _person: True)
+        share._main = SimpleNamespace(
+            get_prev_events_for_room=mock.AsyncMock(return_value=["$newest"])
+        )
+        share._events = SimpleNamespace(
+            create_and_send_new_client_events=mock.AsyncMock(side_effect=self.refused)
+        )
+        share._locks = _Locks()
+        share._room_for = mock.AsyncMock(return_value=ROOM)
+        share._manages = mock.AsyncMock(return_value=True)
+        self.share = share
+        self.room(Share(JOINED))
+
+    def room(self, record: Share, admin_is: Optional[str] = None) -> None:
+        """The student's room, with ``admin_is`` the admin's place in it."""
+
+        async def membership(room_id: str, person: str) -> Optional[str]:
+            return admin_is if (room_id, person) == (ROOM, ADMIN) else "join"
+
+        self.share._membership = membership
+        self.share._room = mock.AsyncMock(
+            return_value=StudentRoom(ROOM, STUDENT, True, "es", {COURSE: record})
+        )
+        self.share.is_admin = mock.AsyncMock(return_value=True)
+
+    async def reported(
+        self, failing: Awaitable[None], *, refuses: Optional[str] = None
+    ) -> Dict[str, str]:
+        """The tags of the one report ``failing`` makes, while Synapse refuses
+        the membership ``refuses``."""
+
+        async def set_membership(*args: Any, **_kwargs: Any) -> None:
+            if args[4] == refuses:
+                raise self.refused
+
+        module = "synapse_pangea_chat.course_share.share"
+        with (
+            mock.patch(f"{module}.set_membership", set_membership),
+            mock.patch(
+                f"{module}.server_initiated_join",
+                mock.AsyncMock(side_effect=self.refused if refuses == "join" else None),
+            ),
+            mock.patch(f"{module}.ensure_analytics_invite_push_rule", mock.AsyncMock()),
+            mock.patch.object(report, "sentry_sdk") as sentry,
+            self.assertLogs(report.logger, "WARNING"),
+        ):
+            await failing
+        sentry.capture_message.assert_called_once()
+        call = sentry.capture_message.call_args
+        # The title is the same for every step, so they stay one issue.
+        self.assertEqual(call.args, ("course share failed (SynapseError)",))
+        self.assertNotIn("refused", str(call))
+        return call.kwargs["tags"]
+
+    async def test_letting_an_admin_in(self) -> None:
+        for refuses in ("invite", "join"):
+            tags = await self.reported(self.share._settle(ROOM, ADMIN), refuses=refuses)
+            self.assertEqual(
+                tags,
+                {"http_status": "403", "errcode": "M_FORBIDDEN", "step": refuses},
+            )
+
+    async def test_putting_someone_out(self) -> None:
+        self.room(ENDED, admin_is="join")
+        tags = await self.reported(self.share._settle(ROOM, ADMIN), refuses="leave")
+        self.assertEqual(tags["step"], "leave")
+
+    async def test_a_knock(self) -> None:
+        tags = await self.reported(
+            self.share._knock(COURSE, ROOM, ADMIN), refuses="knock"
+        )
+        self.assertEqual(tags["step"], "knock")
+
+    async def test_a_record_from_either_place_that_reports(self) -> None:
+        self.share.store = SimpleNamespace(rooms=mock.AsyncMock(return_value=[ROOM]))
+        self.share._language = mock.AsyncMock(return_value=None)
+        for writes in (
+            self.share.managed(COURSE, STUDENT),
+            self.share.member_left(COURSE, STUDENT, left_ms=1),
+        ):
+            tags = await self.reported(writes)
+            self.assertEqual(tags["step"], "record")
+
+    async def test_a_failure_of_no_known_step_is_still_reported(self) -> None:
+        self.share._room = mock.AsyncMock(side_effect=self.refused)
+        for fails in (
+            self.share.managed(COURSE, STUDENT),
+            self.share._settle(ROOM, ADMIN),
+        ):
+            tags = await self.reported(fails)
+            self.assertEqual(tags, {"http_status": "403", "errcode": "M_FORBIDDEN"})
 
 
 class TestSendingFromAWorker(unittest.IsolatedAsyncioTestCase):
