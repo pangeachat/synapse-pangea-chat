@@ -66,7 +66,7 @@ from synapse_pangea_chat.cms_http import cms_request, service_headers
 from synapse_pangea_chat.sentry_capture import capture_message
 
 COURSE_MISSIONS_STATE_EVENT_TYPE = "pangea.course_missions"
-# Only a course admin may write the list; a list from anyone else is ignored.
+# A course admin's power level: what a course asks for to send the list.
 COURSE_ADMIN_POWER = 100
 
 # The whole read (both CMS requests) is bounded: course creation and a claim

@@ -19,7 +19,7 @@ course meanwhile may have been left with no list by the app, and the old
 quest's Can-Dos must not land in the new course. A
 rebuild has no one waiting on it, so its read gets ``REBUILD_BUDGET_SECONDS``.
 The list is sent by the course's strongest joined local instructor, as
-set_course_plan sends one: readers ignore a list sent below power level 100.
+set_course_plan sends one: a course takes a list only from power level 100.
 
 The attempts are timers in this process: a restart before they finish drops
 them. The claim's capture is what tells an operator to build the list

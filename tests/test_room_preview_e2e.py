@@ -50,8 +50,7 @@ JOIN_RULES_MODULE_CONFIG = {
 COURSE_PLAN_MODULE_CONFIG = {"room_preview_state_event_types": ["pangea.course_plan"]}
 
 COURSE_LIST_MODULE_CONFIG: Dict[str, Any] = {
-    # No power levels: the Can-Do list's sender check must not depend on the
-    # preview returning them.
+    # The Can-Do list is returned although the config does not name it.
     "room_preview_state_event_types": [],
     # The tests poll the preview while its cache catches up.
     "room_preview_requests_per_burst": 1000,

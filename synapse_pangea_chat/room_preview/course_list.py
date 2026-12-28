@@ -15,8 +15,6 @@ A preview shows the list the course's members see. The app refuses a whole
 list when one field fails its strict parse (``CourseMissionsEvent.tryParse``),
 a field the preview leaves out included, so the list is first checked as that
 parse checks it, and a list the app would refuse is previewed as no list.
-Whether its sender is a course admin is checked where the room's state is read
-(``get_room_preview``).
 """
 
 from __future__ import annotations
