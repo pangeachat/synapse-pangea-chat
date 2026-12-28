@@ -45,11 +45,13 @@ Two admin-adjacent Pangea endpoints extend Synapse with controlled account lifec
 - `export_user_data` produces a complete export payload from Synapse-side data and degrades gracefully when CMS is unavailable.
 - Failures in optional downstream cleanup or upload work must not silently disable the endpoint itself.
 
-## CMS Erase Cascade (PII on deletion)
+## CMS Erase Cascade (planned, not built)
 
-On account deletion, a CMS-native erase cascade removes the user's PII held in handler collections: it deletes the rating-comment text and redacts other user-authored text in those collections. The erase step is idempotent and decoupled from — and ordered before — the irreversible Synapse deactivation, so a CMS outage can't wedge the deletion retry loop while PII still lingers (a wedged retry against a dead CMS would otherwise leave PII undeleted with no path forward). The erase endpoint lives in CMS; this module calls it.
+Not built. Today account deletion reaches Synapse data only ([security#134](https://github.com/pangeachat/security/issues/134), [security#84](https://github.com/pangeachat/security/issues/84)).
 
-Export reciprocally includes the user's rating-ledger rows. The generated export artifact has a 30-day retention and is cascade-deleted when the user is deleted, so a stale export can't outlive the account it describes.
+On account deletion, a CMS-native erase cascade will remove the user's PII held in handler collections: it will delete the rating-comment text and redact other user-authored text in those collections. The erase step will be idempotent and decoupled from — and ordered before — the irreversible Synapse deactivation, so a CMS outage can't wedge the deletion retry loop while PII still lingers (a wedged retry against a dead CMS would otherwise leave PII undeleted with no path forward). The erase endpoint will live in CMS; this module will call it.
+
+Export will include the user's rating-ledger rows. The generated export artifact will have a 30-day retention and will be cascade-deleted when the user is deleted, so a stale export can't outlive the account it describes.
 
 ## Registration
 
