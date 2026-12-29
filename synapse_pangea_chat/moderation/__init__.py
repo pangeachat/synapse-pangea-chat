@@ -30,7 +30,6 @@ Design doc: .github/instructions/moderation.instructions.md (repo-level) and
 the org trust-and-safety doc it descends from.
 """
 
-import inspect
 import re
 import uuid
 from functools import partial
@@ -71,6 +70,7 @@ from synapse_pangea_chat.moderation.choreo_client import (
     install_proxy_log_guard,
 )
 from synapse_pangea_chat.moderation.compat import (
+    background_process_args,
     looping_call_interval,
     reraise_if_cancelled,
 )
@@ -105,13 +105,14 @@ from synapse_pangea_chat.moderation.incidents import (
 from synapse_pangea_chat.moderation.log_safety import (
     error_site,
     new_digest_key,
+    report_failure,
     scrub_reachable_handlers,
     scrubbing_logger,
     sender_digest,
 )
 from synapse_pangea_chat.moderation.profanity import contains_profanity
 from synapse_pangea_chat.moderation.recheck import MAX_AGE_SECONDS, RecheckStore
-from synapse_pangea_chat.moderation.recorder import IncidentRecorder
+from synapse_pangea_chat.moderation.recorder import IncidentRecorder, ManagingCourses
 from synapse_pangea_chat.moderation.refusal import refusal_body
 from synapse_pangea_chat.moderation.refusal import (
     validate_messages as validate_refusal_messages,
@@ -120,26 +121,6 @@ from synapse_pangea_chat.moderation.tier1_prefilter import check_text
 from synapse_pangea_chat.room_preview import PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE
 
 logger = scrubbing_logger("synapse.modules.synapse_pangea_chat.moderation")
-
-# Synapse 1.159 inserted `server_name` as the second positional parameter of
-# `run_as_background_process`; 1.124 has no such parameter. Calling the 1.124
-# shape on 1.159 passes the coroutine function as `server_name` and the event
-# as `func`, which raises a TypeError that `on_new_event`'s fail-open handler
-# swallows - Tier 2 silently never runs. COMPAT.yml requires both pins, so
-# the call is adapted rather than pinned, using the pattern already in
-# delete_user.py, export_user_data.py and backfill_l2.py. Deduplicating the
-# four copies into a shared module is tracked separately; adding a fourth
-# copy that drifts is the failure this comment exists to prevent.
-_RUN_AS_BG_SUPPORTS_SERVER_NAME = (
-    "server_name" in inspect.signature(run_as_background_process).parameters
-)
-
-
-def _background_process_args(homeserver: Any, desc: str, func: Any) -> Tuple[Any, ...]:
-    if _RUN_AS_BG_SUPPORTS_SERVER_NAME:
-        return (desc, homeserver.hostname, func)
-    return (desc, func)
-
 
 # The relation type that makes an event a replacement. Per the Matrix spec a
 # replacement is `m.relates_to.rel_type == "m.replace"` and nothing else; the
@@ -743,6 +724,11 @@ class ChatModeration:
                 on_new_event=self.on_new_event,
             )
 
+    def route_to_managing_courses(self, managing: ManagingCourses) -> None:
+        """File each incident also under the Protected courses managing its
+        sender (`recorder`); called only while Protected courses are on."""
+        self._recorder.managing_courses = managing
+
     def _start_tier2(self) -> None:
         """Build the Tier-2 machinery, on the one instance that should run it.
 
@@ -874,7 +860,7 @@ class ChatModeration:
         self._clock.looping_call(
             cast(Any, run_as_background_process),
             cast(Any, looping_call_interval(RECHECK_INTERVAL_SECONDS)),
-            *_background_process_args(
+            *background_process_args(
                 homeserver, "pangea_moderation_tier2_recheck", self._recheck_pass
             ),
         )
@@ -1082,6 +1068,12 @@ class ChatModeration:
                 error_site(exc),
                 type(exc).__name__,
             )
+            report_failure(
+                "moderation.tier1.failed",
+                "tier1 pre-filter failed; the message was let through to Tier 2",
+                exc,
+                level="warning",
+            )
             return NOT_SPAM
 
     def _record_block(self, event: EventBase, rule: str, text: str) -> None:
@@ -1227,6 +1219,11 @@ class ChatModeration:
                 error_site(exc),
                 type(exc).__name__,
             )
+            report_failure(
+                "moderation.tier2.dispatch_failed",
+                "tier2 dispatch failed; the message will not be checked",
+                exc,
+            )
 
     @staticmethod
     def _room_has_activity_plan(
@@ -1344,6 +1341,11 @@ class ChatModeration:
                     job.room_id,
                     error_site(exc),
                     type(exc).__name__,
+                )
+                report_failure(
+                    "moderation.tier2.decision_failed",
+                    "tier2 decision failed; message queued for re-check",
+                    exc,
                 )
                 self._queue_recheck((job,))
 
@@ -1572,6 +1574,10 @@ class ChatModeration:
                 "no decision taken",
                 job.event_id,
                 job.room_id,
+            )
+            report_failure(
+                "moderation.tier2.unusable_verdict",
+                "tier2 flagged a message with no usable category; no decision taken",
             )
             return False
         category = _summarize_categories(categories)
@@ -1938,6 +1944,11 @@ class ChatModeration:
         )
         if claimed is None:
             metrics.record_redaction_skip("disposition_unknown")
+            report_failure(
+                "moderation.redaction.disposition_unknown",
+                "tier2 will not redact a flagged message: its disposition could "
+                "not be established",
+            )
             logger.warning(
                 "tier2 will not redact %s in %s: its disposition could not be "
                 "established, and an unknown disposition is never a redaction",
@@ -2069,6 +2080,11 @@ class ChatModeration:
             # it is not redacted, so the send did not happen and the claim
             # would otherwise turn a transient failure into a permanent one.
             metrics.record_redaction_failure(cause)
+            report_failure(
+                "moderation.redaction.failed",
+                "tier2 redaction did not land; the flagged message stays up",
+                counts={"cause": cause},
+            )
             await disposition.release_redaction_claim(job.event_id, claim_id)
             return
         if landed is True:
@@ -2102,7 +2118,7 @@ class ChatModeration:
         """Did the redaction reach the room? True, False, or None for "we
         could not find out".
 
-        A second reader of the same row as `_is_still_redactable`, and
+        A second reader of the same row as `_redaction_blocker`, and
         deliberately not the same function: the two want OPPOSITE things from
         an unknown. That one skips a redaction it cannot justify; this one
         keeps a claim it cannot justify giving back. One `except` cannot serve
@@ -2132,8 +2148,13 @@ class ChatModeration:
             return None
         return bool(existing.internal_metadata.is_redacted())
 
-    async def _is_still_redactable(self, job: ModerationJob) -> bool:
-        """Re-read the target immediately before sending the redaction.
+    async def _redaction_blocker(self, job: ModerationJob) -> Optional[str]:
+        """Re-read the target immediately before sending the redaction, and say
+        which skip cause, if any, stops it.
+
+        None when the event may be redacted. The cause is what the Safety
+        page's outcome needs: a message somebody already took down is
+        `removed`, and the other two are a redaction that did not happen.
 
         This is what makes the redaction idempotent, and the two guarantees
         are worth separating because only one of them is absolute:
@@ -2160,15 +2181,6 @@ class ChatModeration:
         further content is lost; the damage is noise in the DAG and a second
         notification.
         """
-        return await self._redaction_blocker(job) is None
-
-    async def _redaction_blocker(self, job: ModerationJob) -> Optional[str]:
-        """`_is_still_redactable`, saying WHICH skip cause stopped it.
-
-        None when the event may be redacted. The cause is what the Safety
-        page's outcome needs: a message somebody already took down is
-        `removed`, and the other two are a redaction that did not happen.
-        """
         try:
             store = self._api._hs.get_datastores().main
             existing = await store.get_event(job.event_id, allow_none=True)
@@ -2183,6 +2195,12 @@ class ChatModeration:
                 job.event_id,
                 error_site(exc),
                 type(exc).__name__,
+            )
+            report_failure(
+                "moderation.redaction.lookup_failed",
+                "tier2 could not re-read a flagged message before redacting; "
+                "it stays up",
+                exc,
             )
             return "lookup_failed"
         if existing is None:
@@ -2284,6 +2302,11 @@ class ChatModeration:
                     error_site(exc),
                     type(exc).__name__,
                 )
+                report_failure(
+                    "moderation.recheck.read_failed",
+                    "tier2 could not read the re-check list",
+                    exc,
+                )
                 return
             for event_id, room_id, queued_at_ms in rows:
                 try:
@@ -2328,6 +2351,10 @@ class ChatModeration:
                 event_id,
                 room_id,
                 MAX_AGE_SECONDS // 86400,
+            )
+            report_failure(
+                "moderation.recheck.expired",
+                "tier2 gave up re-checking a message; it was never checked",
             )
             return
         if self._breaker is not None and self._breaker.is_shedding():

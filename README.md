@@ -14,9 +14,12 @@ Unified [Synapse](https://github.com/element-hq/synapse) module that bundles all
 | [Delete Room](#delete-room)                   | `synapse_pangea_chat/delete_room/`          | `POST /_synapse/client/pangea/v1/delete_room`             | Room deletion for highest-power-level members     |
 | [Delete User](#delete-user)                   | `synapse_pangea_chat/delete_user/`          | `POST /_synapse/client/pangea/v1/delete_user`             | Delete user associations then deactivate account   |
 | [Find User By Email](#find-user-by-email)     | `synapse_pangea_chat/find_user_by_email/`   | `POST /_synapse/client/pangea/v1/find_user_by_email`      | Server-admin lookup of the account holding an email |
-| [Course Member Emails](#course-member-emails) | `synapse_pangea_chat/course_member_emails/` | `POST /_synapse/client/pangea/v1/course_member_emails`    | A course admin reads their joined students' sign-in emails (off by default) |
+| [Remove Email Pusher](#remove-email-pusher)   | `synapse_pangea_chat/remove_email_pusher/`  | `POST /_synapse/client/pangea/v1/remove_email_pusher`     | Server-admin removal of an account's missed-message email to one address |
+| [Course Member Emails](#course-member-emails) | `synapse_pangea_chat/course_member_emails/` | `POST /_synapse/client/pangea/v1/course_member_emails`    | A course admin reads their joined members' sign-in emails (off by default)  |
 | [Direct Message](#direct-message)             | `synapse_pangea_chat/direct_message/`       | `POST /_synapse/client/pangea/v1/ensure_direct_message`   | Create or repair a 1:1 DM for two local users     |
 | [Analytics Forward](#analytics-forward)       | `synapse_pangea_chat/analytics_forward/`    | `GET /_synapse/client/pangea/v1/analytics_forward/head`, `POST /_synapse/client/pangea/v1/analytics_state` | Pushes the dashboard's Matrix inputs from course and analytics rooms to admin-dash-api (runs when configured) |
+| [Unread Counts](#unread-counts)               | `synapse_pangea_chat/unread_counts/`        | `POST /_synapse/client/pangea/v1/unread_counts`           | The caller's own unread count for each room they ask about |
+| [Scheduled Announcements](#scheduled-announcements) | `synapse_pangea_chat/scheduled_announcements/` | `GET`, `POST /_synapse/client/pangea/v1/scheduled_announcements`, `POST …/change`, `…/send`, `…/delete` | A course admin's announcements, posted to the course's Announcements chat at the time they chose |
 | [Delayed Push](#delayed-push)                 | `synapse_pangea_chat/delayed_push/`         | _(HttpPusher monkey patch)_                               | Delay HTTP pushes while users are active          |
 | [Limit User Directory](#limit-user-directory) | `synapse_pangea_chat/limit_user_directory/` | _(spam checker)_                                          | Filter user directory by public profile attribute |
 
@@ -39,7 +42,11 @@ modules:
       public_courses_requests_per_burst: 120 # default: 120
       course_plan_state_event_type: "pangea.course_plan" # default: null (falls back to pangea.course_plan)
       public_courses_cms_cache_ttl_seconds: 5 # default: 5s — short burst cache; refreshes quickly
-      central_course_admin_user_ids: [] # default: [] (trusts @support:<server name>)
+
+      # --- Protected Courses ---
+      protected_courses_always_reachable: # default: [] (a managed student reaches only their course's admins past the controls)
+        - "@bot:example.com"
+        - "@support:example.com"
 
       # --- Room Preview ---
       room_preview_state_event_types: # additional state event types to expose
@@ -66,6 +73,10 @@ modules:
       # --- Find User By Email ---
       find_user_by_email_requests_per_burst: 10 # default: 10
       find_user_by_email_burst_duration_seconds: 60 # default: 60
+
+      # --- Remove Email Pusher ---
+      remove_email_pusher_requests_per_burst: 10 # default: 10
+      remove_email_pusher_burst_duration_seconds: 60 # default: 60
 
       # --- Course Member Emails (disabled by default) ---
       course_member_emails_enabled: false # default: false
@@ -317,6 +328,41 @@ Requester must be a Synapse server admin. The endpoint accepts exactly two disti
 
 ---
 
+## Unread Counts
+
+The caller's own unread count for each room they ask about. It is the `notification_count` plain `/sync` gives them for that room, threads included, read from the same Synapse function.
+
+**Route:** `POST /_synapse/client/pangea/v1/unread_counts`
+
+**Body:** `{"rooms": ["!room:example.com"]}`, at most 1,000 room IDs. Anything else is a 400.
+
+**Response:** `{"counts": {"!room:example.com": 3}}`
+
+- Only rooms the caller is joined to now are answered. Any other ID is left out, with no reason given.
+- It is read-only, has no config, and has no rate limit of its own.
+
+---
+
+## Scheduled Announcements
+
+A course admin writes an announcement and a time; the server posts it to the course's Announcements chat then, as them. Once posted it is an ordinary message. Every route takes the caller's own token and refuses anyone who is not an admin of the course.
+
+| Route | Body | Response |
+|---|---|---|
+| `GET /_synapse/client/pangea/v1/scheduled_announcements?room_id=` | | `{"announcements": [...]}`, soonest first |
+| `POST …/scheduled_announcements` | `room_id`, `chat_room_id`, `messages`, `send_at_ms` | the announcement |
+| `POST …/scheduled_announcements/change` | `room_id`, `id`, `version`, and `send_at_ms` or `messages` | the announcement |
+| `POST …/scheduled_announcements/send` | `room_id`, `id`, `version` | `{"outcome": "sent"}`, or `{"outcome": "kept", "announcement": {...}}` when it could not be sent |
+| `POST …/scheduled_announcements/delete` | `room_id`, `id`, `version` | `{}` |
+
+- An announcement is `waiting`, `sending`, `not_sent` (with a `reason`: `late`, `not_admin`, `chat_changed`, `refused` or `writer_gone`) or `check`: it may have been posted, so it is never posted again. It is deleted once posted.
+- It is 1 to 11 text, image or file messages, 128 KB in all, for a time within 366 days. A course has at most 50 waiting.
+- Any admin of the course can move, send or delete it. Only its writer can edit the messages.
+- Every action names the `version` the caller saw, and gets a 409 when someone else acted first.
+- Deleting an account removes its words, files and name from its announcements. They are in the account's data export until then.
+
+---
+
 ## Delayed Push
 
 Optionally delays normal Matrix HTTP push notifications while the target user is actively using Synapse. This is disabled by default because it monkey-patches Synapse's private `HttpPusher` internals and must be re-audited for every Synapse version upgrade.
@@ -407,9 +453,35 @@ Matching is case-insensitive and whole-address only — no domain or substring s
 
 ---
 
+## Remove Email Pusher
+
+Stop Synapse's missed-message email to one address of an account, for an address that hard-bounces. Synapse's admin API lists an account's pushers but cannot remove one.
+
+**Route:** `POST /_synapse/client/pangea/v1/remove_email_pusher`
+
+**Server admins only**: other callers get `403`. Rate limited per caller (default 10 calls per 60 seconds, `429` beyond).
+
+**Body:**
+
+```json
+{ "user_id": "@jdoe:example.com", "address": "person@school.edu" }
+```
+
+**Response (200):**
+
+```json
+{ "user_id": "@jdoe:example.com", "removed": 1 }
+```
+
+`removed` is `0` when the account has no email pusher for the address, or when there is no such account, so a repeated call is safe. The address is matched whole and case-insensitively. It stays on the account, because password reset is sent to it, and the account's other pushers are untouched.
+
+The app adds the pusher back when the person next signs in, unless they have refused missed-message email, or when they turn that email on in settings, so a caller must expect to remove the same one again.
+
+---
+
 ## Course Member Emails
 
-A course admin reads the sign-in email of each student currently in their course, for the teacher dashboard's Students page. Off by default (`course_member_emails_enabled`); when off, the route does not exist. Design: [course-member-emails.instructions.md](.github/instructions/course-member-emails.instructions.md).
+A course admin reads the sign-in email of each member currently in their course, students and other admins alike, for the teacher dashboard. Off by default (`course_member_emails_enabled`); when off, the route does not exist. Design: [course-member-emails.instructions.md](.github/instructions/course-member-emails.instructions.md).
 
 **Route:** `POST /_synapse/client/pangea/v1/course_member_emails`
 
@@ -427,7 +499,7 @@ A course admin reads the sign-in email of each student currently in their course
 { "members": [{ "user_id": "@student:example.com", "email": "student@school.edu" }] }
 ```
 
-Lists members whose current membership is `join`, excluding the caller, bots, and other course admins. A member with no bound email is omitted. Addresses are never logged.
+Lists members whose current membership is `join`, the caller and other course admins included, bots excluded. A member with no bound email is omitted. Addresses are never logged.
 
 ---
 
@@ -584,7 +656,7 @@ synapse_pangea_chat/
 ├── config.py                    # Unified PangeaChatConfig
 ├── public_courses.py            # Public courses endpoint
 ├── get_public_courses.py        # Public courses query logic
-├── is_rate_limited.py           # Public courses rate limiter
+├── rate_limit.py                # The rate limiters every endpoint shares
 ├── types.py                     # Shared types
 ├── room_preview/                # Room preview module
 ├── room_code/                   # Room code module

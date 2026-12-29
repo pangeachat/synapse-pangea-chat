@@ -147,11 +147,6 @@ class TestQuestCoursesE2E(BaseSynapseE2ETest):
         )
         self.assertEqual(r.status_code, 200, r.text)
 
-    def leave(self, token: str, room: str) -> None:
-        path = f"/_matrix/client/v3/rooms/{quote(room, safe='')}/leave"
-        r = self.call("POST", path, token, {})
-        self.assertEqual(r.status_code, 200, r.text)
-
     def unclaimed(self, token: str) -> List[Dict[str, Any]]:
         return self.ok(self.call("GET", QUEST + "unclaimed", token))["courses"]
 
@@ -214,7 +209,7 @@ class TestQuestCoursesE2E(BaseSynapseE2ETest):
         self.assertEqual(followed["seen"][legacy]["l2"], None)
 
         # The last local member leaving is how a deleted space arrives.
-        self.leave(teacher, private)
+        self.pangea_delete_room(private, teacher)
         gone = self.changes_until(
             admin, followed["cursor"], {private: {"quest_id": None}}
         )
@@ -297,7 +292,7 @@ class TestQuestCoursesE2E(BaseSynapseE2ETest):
         )
         claimed = self.create_room(bot, "Claimed course", {"uuid": f"qc-{self.tag}"})
         deleted = self.create_room(bot, "Deleted course", {"uuid": f"qd-{self.tag}"})
-        self.leave(bot, deleted)
+        self.pangea_delete_room(deleted, bot)
         self.unclaimed(admin)  # creates the invitation and claim tables
         with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
             # A claim still being built, and bot-held legacy courses.

@@ -15,6 +15,18 @@ import attr
 
 from synapse_pangea_chat.analytics_forward.config import AnalyticsForwardConfig
 from synapse_pangea_chat.delayed_push.delayed_push import AUDITED_SYNAPSE_VERSION
+from synapse_pangea_chat.name_checks.hook import (
+    AUDITED_SYNAPSE_VERSION as NAME_CHECKS_AUDITED_SYNAPSE_VERSION,
+)
+from synapse_pangea_chat.name_checks.hook import (
+    DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS,
+)
+from synapse_pangea_chat.name_checks.hook import (
+    DEFAULT_REQUEST_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS,
+)
+from synapse_pangea_chat.name_checks.rule import (
+    DEFAULT_SCORE_LIMITS as NAME_CHECKS_DEFAULT_SCORE_LIMITS,
+)
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.lti.keys import LtiSettings
@@ -44,9 +56,6 @@ class PangeaChatConfig:
     # the plan id key). Off by default: the operator turns it on, deploys,
     # watches the summary log, and turns it off again.
     public_courses_backfill_l2: bool = False
-    # Accounts whose `central` mark on pangea.course_settings the catalog
-    # trusts. Empty means `@support:<server name>`.
-    central_course_admin_user_ids: List[str] = attr.Factory(list)
 
     # --- room_preview config ---
     room_preview_state_event_types: List[str] = attr.Factory(list)
@@ -64,6 +73,9 @@ class PangeaChatConfig:
     # --- room_code config ---
     knock_with_code_requests_per_burst: int = 10
     knock_with_code_burst_duration_seconds: int = 60
+    # How long knock_with_code holds its answer after a claim creates a course
+    # (see KnockWithCode._hold_after_creation). 0 turns the hold off.
+    course_claim_response_hold_seconds: float = 5.0
 
     # --- preview_with_code config ---
     preview_with_code_requests_per_burst: int = 5
@@ -103,7 +115,9 @@ class PangeaChatConfig:
 
     # --- discussion_room config ---
     # Students a discussion room takes before the next student gets a new room.
-    discussion_room_capacity: int = 12
+    # Four, the roleplay maximum: three students and the bot already felt
+    # crowded in the pilot (pangeachat/.github#977).
+    discussion_room_capacity: int = 4
     # The facilitator bot is user_activity_notification_bot_user_id (above),
     # shared with the user-activity filter: it creates every discussion room
     # and is the only writer of its seats. Unset, the endpoint answers 503.
@@ -142,8 +156,12 @@ class PangeaChatConfig:
     # engagement runner's bot). Still server-admin only.
     find_user_by_email_rate_limit_exempt_user_ids: List[str] = attr.Factory(list)
 
+    # --- remove_email_pusher config ---
+    remove_email_pusher_requests_per_burst: int = 10
+    remove_email_pusher_burst_duration_seconds: int = 60
+
     # --- course_member_emails config ---
-    # A course admin reads the sign-in email of each student in the course.
+    # A course admin reads the sign-in email of each member of the course.
     # Off by default: turning it on is an owner decision (privacy).
     course_member_emails_enabled: bool = False
     course_member_emails_requests_per_burst: int = 20
@@ -196,16 +214,22 @@ class PangeaChatConfig:
     notice_missed_message_unsubscribe_enabled: bool = False
     # Install the per-user push rule that keeps Synapse's own mailer and
     # rule-driven push off p.room.notice events (the bot delivers those itself).
+    # Turning it off stops new installs; rules already installed stay.
     notice_suppress_notice_push_rules: bool = True
     # HMAC key for unsubscribe and click links; falls back to the homeserver's
     # macaroon secret when unset.
     notice_token_secret: Optional[str] = None
+    # How long an emailed link works: past CAN-SPAM's 30 days and CASL's 60.
     notice_token_ttl_days: int = 90
     # Shown in the email footer; a CAN-SPAM requirement for marketing-classified
-    # categories, harmless on the rest.
+    # categories, harmless on the rest. Required once notice_email_enabled is on.
     notice_email_postal_address: Optional[str] = None
+    # Per client address, on the signed-out unsubscribe pages and on click links
+    # that fail verification (a valid click link is not limited).
     notice_public_requests_per_burst: int = 30
     notice_public_burst_duration_seconds: int = 60
+    # Per calling admin, each admin endpoint counted on its own (prepare, deliver,
+    # unsubscribe-link mint); none spends the send_push allowance.
     notice_admin_requests_per_minute: int = 600
     notice_admin_burst: int = 100
     # Hosts an `external` notice destination may link to; re-checked when the
@@ -228,10 +252,34 @@ class PangeaChatConfig:
     delayed_push_max_delay_ms: int = 600_000
     delayed_push_require_synapse_version: str = AUDITED_SYNAPSE_VERSION
 
+    # --- name_checks config (client#10023) ---
+    # Off until configured. The limits wait on moderation's owner; see
+    # name_checks/rule.py.
+    name_checks_enabled: bool = False
+    name_checks_require_synapse_version: str = NAME_CHECKS_AUDITED_SYNAPSE_VERSION
+    name_checks_refuse_on_full_word_list: bool = True
+    name_checks_record_self_harm_incidents: bool = False
+    name_checks_score_limits: Mapping[str, float] = attr.Factory(
+        lambda: dict(NAME_CHECKS_DEFAULT_SCORE_LIMITS)
+    )
+    name_checks_request_timeout_seconds: float = NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS
+    name_checks_names_check_timeout_seconds: float = (
+        NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS
+    )
+
     # --- blocked_join_gate config ---
     # Refuse knocks/joins from users every room admin has blocked. Off switch
     # only; the rule itself is fixed by design.
     blocked_join_gate_enabled: bool = True
+
+    # --- protected courses (#799) ---
+    # Only a verified educator makes a course Protected, asked of the CMS
+    # (student_invitations/verified_educators.py). The ``protected_courses_enabled``
+    # key that stood in for that check is retired: an old config naming it
+    # still boots, since unknown top-level keys are ignored.
+    # Accounts a managed student can always message and call: Pangea's bot
+    # and support.
+    protected_courses_always_reachable: List[str] = attr.Factory(list)
 
     # --- course_default_chats config ---
     # Keeps a space's default chats complete (every member joined, space

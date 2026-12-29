@@ -130,8 +130,8 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
 
     async def test_records_move_to_merged_can_dos_as_each_learner(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (teacher_id, teacher) = await self.new_user("teacher")
+        _, admin = await self.new_user("op", admin=True)
+        teacher_id, teacher = await self.new_user("teacher")
         tag = self.tag
         old1, old2, merged = f"x1-{tag}", f"x2-{tag}", f"M-{tag}"
         can_do_map = {old1: merged, old2: merged}
@@ -139,7 +139,7 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
 
         # Ana's app already rewrote her record under the merged id, without
         # the date; her earlier record holds it under the old id.
-        (ana_id, ana) = await self.new_user("ana")
+        ana_id, ana = await self.new_user("ana")
         ana_room = self._analytics_room(ana, ana_id, teacher_id)
         self._join(teacher, ana_room)
         self._put(
@@ -161,7 +161,7 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
         )
 
         # Ben's app has not written since the switch.
-        (ben_id, ben) = await self.new_user("ben")
+        ben_id, ben = await self.new_user("ben")
         ben_room = self._analytics_room(ben)
         self._put(
             ben,
@@ -173,15 +173,15 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
         )
 
         # Cy is deactivated; Dee's record was sent by someone else; Eve left.
-        (cy_id, cy) = await self.new_user("cy")
+        cy_id, cy = await self.new_user("cy")
         cy_room = self._analytics_room(cy, cy_id, teacher_id)
         self._join(teacher, cy_room)
         self._put(cy, cy_room, course, _record({old1: _entry(1, SEEN)}))
-        (dee_id, dee) = await self.new_user("dee")
+        dee_id, dee = await self.new_user("dee")
         dee_room = self._analytics_room(dee, dee_id, teacher_id, 100)
         self._join(teacher, dee_room)
         self._put(teacher, dee_room, course, _record({old1: _entry(1, SEEN)}))
-        (eve_id, eve) = await self.new_user("eve")
+        eve_id, eve = await self.new_user("eve")
         eve_room = self._analytics_room(eve, eve_id, teacher_id)
         self._join(teacher, eve_room)
         self._put(eve, eve_room, course, _record({old1: _entry(1, SEEN)}))
@@ -209,7 +209,7 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
         before = {name: self._current(admin, *key) for name, key in mine.items()}
 
         # Only server admins may call it.
-        body = {"can_do_map": can_do_map, "dry_run": True}
+        body: Dict[str, Any] = {"can_do_map": can_do_map, "dry_run": True}
         resp = requests.post(f"{self.server_url}{_PATH}", json=body)
         self.assertEqual(resp.status_code, 401)
         resp = requests.post(
@@ -306,8 +306,8 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
 
     async def test_the_operator_script_runs_every_page(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (fay_id, fay) = await self.new_user("fay")
+        _, admin = await self.new_user("op", admin=True)
+        fay_id, fay = await self.new_user("fay")
         tag = self.tag
         can_do_map = {f"x1-{tag}": f"M-{tag}"}
         course = f"!course-{tag}:localhost"
@@ -352,7 +352,7 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
 
     async def test_completions_only_history_holds_come_back(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
+        _, admin = await self.new_user("op", admin=True)
         tag = self.tag
         old1, old2, merged = f"x1-{tag}", f"x2-{tag}", f"M-{tag}"
         can_do_map = {old1: merged, old2: merged}
@@ -360,7 +360,7 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
 
         # Gil completed x1 (dated) and x2 (flagged, no date: an early app);
         # then an app with a reduced outline wrote a record with neither.
-        (gil_id, gil) = await self.new_user("gil")
+        gil_id, gil = await self.new_user("gil")
         room = self._analytics_room(gil)
         self._put(gil, room, course, _record({old1: _entry(300, SEEN)}))
         self._put(gil, room, course, _record({old1: _entry(310, SEEN)}))
@@ -370,7 +370,7 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
         self._put(gil, room, course, _record({}))
 
         # Hal's only completion was flagged with no date, and then dropped.
-        (_, hal) = await self.new_user("hal")
+        _, hal = await self.new_user("hal")
         hal_room = self._analytics_room(hal)
         self._put(
             hal, hal_room, course, _record({old2: {**_entry(90), "completed": True}})
@@ -407,18 +407,18 @@ class TestMigrateCourseProgress(BaseSynapseE2ETest):
 
     async def test_every_page_counts_what_it_left(self) -> None:
         await self.homeserver()
-        (_, admin) = await self.new_user("op", admin=True)
-        (teacher_id, teacher) = await self.new_user("teacher")
+        _, admin = await self.new_user("op", admin=True)
+        teacher_id, teacher = await self.new_user("teacher")
         tag = self.tag
         can_do_map = {f"x1-{tag}": f"M-{tag}"}
         course = f"!course-{tag}:localhost"
         # A record someone else sent, naming no old id, is not left undone.
-        (ivy_id, ivy) = await self.new_user("ivy")
+        ivy_id, ivy = await self.new_user("ivy")
         ivy_room = self._analytics_room(ivy, ivy_id, teacher_id, 100)
         self._join(teacher, ivy_room)
         self._put(teacher, ivy_room, course, _record({"other": _entry(1)}))
         # An unreadable record is counted, not passed over.
-        (_, jo) = await self.new_user("jo")
+        _, jo = await self.new_user("jo")
         jo_room = self._analytics_room(jo)
         self._put(jo, jo_room, course, {"can_dos": "nonsense"})
 

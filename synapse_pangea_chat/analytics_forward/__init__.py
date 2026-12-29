@@ -48,11 +48,17 @@ PENDING_INVITE_SCAN_SECONDS = 24 * 60 * 60
 
 
 class AnalyticsForward:
-    def __init__(self, api: Any, config: AnalyticsForwardConfig) -> None:
+    def __init__(
+        self,
+        api: Any,
+        config: AnalyticsForwardConfig,
+        course_share: Any,
+        discussion_bot_user_id: Optional[str],
+    ) -> None:
         self._api = api
         homeserver = api._hs
         clock = homeserver.get_clock()
-        self._store = ForwardStore(homeserver)
+        self._store = ForwardStore(homeserver, discussion_bot_user_id)
 
         def clock_ms() -> int:
             return int(clock.time_msec())
@@ -91,7 +97,7 @@ class AnalyticsForward:
                 config.secret,
                 clock,
             ),
-            consent=ConsentAcceptor(api),
+            consent=ConsentAcceptor(api, course_share),
             clock_ms=clock_ms,
             sleep=api.sleep,
             run_in_background=lambda f: api.run_as_background_process(

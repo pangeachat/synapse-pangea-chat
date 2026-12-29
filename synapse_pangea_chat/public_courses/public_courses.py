@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from synapse.api.errors import (
     AuthError,
@@ -16,18 +16,19 @@ from synapse.module_api import ModuleApi
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.config import PangeaChatConfig
+from synapse_pangea_chat.protected_refusal import CONTROL_BY_FIELD, CONTROL_FIELD, YOU
 from synapse_pangea_chat.public_courses.get_public_courses import (
     InvalidCatalogParamError,
-    central_course_admins,
     get_public_courses,
 )
-from synapse_pangea_chat.public_courses.is_rate_limited import (
-    RateLimitError,
-    is_rate_limited,
-)
 from synapse_pangea_chat.public_courses.types import CourseFilters
+from synapse_pangea_chat.rate_limit import is_rate_limited
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.public_courses")
+
+
+async def _none(_: str) -> Optional[str]:
+    return None
 
 
 class PublicCourses(Resource):
@@ -39,9 +40,9 @@ class PublicCourses(Resource):
         self._config = config
         self._auth = self._api._hs.get_auth()
         self._datastores = self._api._hs.get_datastores()
-        self._central_course_admins = central_course_admins(
-            config.central_course_admin_user_ids, api.server_name
-        )
+        # The Protected course control refusing the caller, if any
+        # (student_invitations.controls); set by PangeaChat.
+        self.browse_refusal: Callable[[str], Awaitable[Optional[str]]] = _none
 
     def render_GET(self, request: SynapseRequest):
         run_in_background(self._async_render_GET, request)
@@ -52,7 +53,30 @@ class PublicCourses(Resource):
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
 
-            is_rate_limited(requester_id, self._config)
+            if is_rate_limited("public_courses", requester_id, self._config):
+                respond_with_json(
+                    request,
+                    429,
+                    {"error": "Rate limited"},
+                    send_cors=True,
+                )
+                return
+
+            control = await self.browse_refusal(requester_id)
+            if control is not None:
+                respond_with_json(
+                    request,
+                    403,
+                    {
+                        "error": "Browsing courses is off for this account",
+                        "errcode": "M_FORBIDDEN",
+                        CONTROL_FIELD: control,
+                        # Browsing is refused only by the caller's own course.
+                        CONTROL_BY_FIELD: YOU,
+                    },
+                    send_cors=True,
+                )
+                return
 
             def _get_raw_arg(key: str):
                 # Synapse/Twisted request arg keys may be bytes or str depending on code path.
@@ -114,21 +138,12 @@ class PublicCourses(Resource):
                 limit,
                 since_value,
                 filters=filters if filters else None,
-                central_course_admins=self._central_course_admins,
             )
 
             respond_with_json(
                 request,
                 200,
                 public_courses,
-                send_cors=True,
-            )
-        # silent-ok: rate limit answered 429 - the intended result
-        except RateLimitError:
-            respond_with_json(
-                request,
-                429,
-                {"error": "Rate limited"},
                 send_cors=True,
             )
         # silent-ok: the caller's bad cursor or filter, answered 400 (comment below)

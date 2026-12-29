@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, List
 
 from synapse.api.errors import (
     AuthError,
@@ -25,12 +25,13 @@ from synapse_pangea_chat.delete_room.constants import (
     ROOM_DELETED_CONTENT_KEY,
     ROOM_DELETED_REASON,
 )
-from synapse_pangea_chat.delete_room.extract_body_json import extract_body_json
 from synapse_pangea_chat.delete_room.get_room_members import get_room_members
-from synapse_pangea_chat.delete_room.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.delete_room.user_has_highest_power_level import (
     user_has_highest_power_level,
 )
+from synapse_pangea_chat.joined_via import module_write
+from synapse_pangea_chat.rate_limit import is_rate_limited
+from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -53,11 +54,35 @@ class DeleteRoom(Resource):
         run_in_background(self._async_render_POST, request)
         return server.NOT_DONE_YET
 
+    async def _leave(self, user: str, room_id: str) -> bool:
+        """Whether ``user`` left the room, as themselves. A module write: the
+        caller's power was checked, and a managed student, who may not leave a
+        Protected course on their own, must still leave a deleted one
+        (``ProtectedRules``)."""
+        try:
+            with module_write():
+                await self._api.update_room_membership(
+                    user,
+                    user,
+                    room_id,
+                    MEMBERSHIP_LEAVE,
+                    content={
+                        "reason": ROOM_DELETED_REASON,
+                        ROOM_DELETED_CONTENT_KEY: True,
+                    },
+                )
+            return True
+        except Exception as e:
+            logger.warning(
+                "Failed to remove membership for %s in %s: %s", user, room_id, e
+            )
+            return False
+
     async def _async_render_POST(self, request: SynapseRequest):
         try:
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("delete_room", requester_id, self._config):
                 respond_with_json(
                     request,
                     429,
@@ -126,24 +151,29 @@ class DeleteRoom(Resource):
             # Clean up space relationships before purging the room
             await cleanup_space_relationships(self._api, room_id, requester_id)
 
-            for user in room_members_ids:
-                try:
-                    # Only works for local users; remote members can't be
-                    # removed from here (accepted: single-homeserver deployment)
-                    await self._api.update_room_membership(
-                        user,
-                        user,
-                        room_id,
-                        MEMBERSHIP_LEAVE,
-                        content={
-                            "reason": ROOM_DELETED_REASON,
-                            ROOM_DELETED_CONTENT_KEY: True,
-                        },
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "Failed to remove membership for %s in %s: %s", user, room_id, e
-                    )
+            # The requester last: they may ask again when a restart cuts this
+            # short, which only a member may. A leave that failed is tried once
+            # more; members of other servers can't be removed from here
+            # (accepted: single-homeserver deployment).
+            others = sorted(room_members_ids - {requester_id})
+            stayed: List[str] = []
+            for users in (others, [requester_id]):
+                failed = [
+                    user
+                    for user in users
+                    if not await self._leave(user, room_id) and self._api.is_mine(user)
+                ]
+                stayed += [
+                    user for user in failed if not await self._leave(user, room_id)
+                ]
+            if stayed:
+                # The requester is told it is deleted, yet it lives on. One
+                # event for Sentry; the warnings before it say who and why.
+                logger.error(
+                    "Room %s outlives its deletion: %d members could not leave",
+                    room_id,
+                    len(stayed),
+                )
 
             # Defer the purge so the leave events stay available for members'
             # clients to sync; without force, the purge fails safe if a local
@@ -175,7 +205,7 @@ class DeleteRoom(Resource):
             InvalidClientCredentialsError,
             AuthError,
         ) as e:
-            logger.error("Forbidden: %s", e)
+            logger.info("Forbidden: %s", e)
             respond_with_json(
                 request,
                 403,

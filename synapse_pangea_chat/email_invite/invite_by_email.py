@@ -26,6 +26,7 @@ from synapse.module_api import ModuleApi
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.email_invite.build_join_url import build_join_url
+from synapse_pangea_chat.email_invite.course_missions import COURSE_ADMIN_POWER
 from synapse_pangea_chat.room_code.code_lookup import new_unique_code
 from synapse_pangea_chat.room_code.constants import (
     ACCESS_CODE_JOIN_RULE_CONTENT_KEY,
@@ -37,6 +38,8 @@ from synapse_pangea_chat.room_code.constants import (
     USERS_POWER_LEVEL_KEY,
 )
 from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.sentry_capture import capture_throttled
+from synapse_pangea_chat.smtp_refusal import recipient_refused
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.email_invite.invite_by_email"
@@ -49,6 +52,10 @@ EVENT_TYPE_M_ROOM_AVATAR = "m.room.avatar"
 
 # Power level required to use this endpoint (moderator level, so the bot at PL 50 can call it)
 REQUIRED_POWER_LEVEL = 50
+
+# A failure that repeats for every address in a list reaches Sentry at most once
+# in this window per process, by its reason code and error type only.
+FAILURE_REPORT_EVERY_SECONDS = 900.0
 
 
 class InviteByEmail(Resource):
@@ -196,6 +203,17 @@ class InviteByEmail(Resource):
                         )
                 except Exception as e:
                     logger.warning("Failed to send invite to %s: %s", email, e)
+                    if not recipient_refused(e):
+                        # Ours to fix (the mail service, the store, a
+                        # template). An address the mail server refused at
+                        # RCPT is the caller's to correct and is not reported.
+                        capture_throttled(
+                            "invite_by_email_send_failed",
+                            "invite by email send failed",
+                            level="error",
+                            every_seconds=FAILURE_REPORT_EVERY_SECONDS,
+                            tags={"error_type": type(e).__name__},
+                        )
                     errors.append({"email": email, "error": str(e)})
 
             respond_with_json(
@@ -316,7 +334,7 @@ class InviteByEmail(Resource):
         return None
 
     async def _get_inviter_names(self, room_id: str) -> List[str]:
-        """Get display names of all human users at the highest power level."""
+        """Get display names of the joined human users at course-admin level or above."""
         # Get power levels
         pl_events = await self._api.get_room_state(
             room_id=room_id,
@@ -349,12 +367,12 @@ class InviteByEmail(Resource):
             if display_name:
                 member_display_names[user_id] = display_name
 
-        # Find highest power level among joined human users (exclude bots by convention: @bot*)
-        highest_pl = -1
+        # Name every joined human at course-admin level or above: the owner (150) and the
+        # co-teachers (100) all teach the course. Bots are excluded by convention (@bot*).
+        names: List[str] = []
         for user_id, pl in users_power.items():
             if user_id not in joined_members:
                 continue
-            # Skip bot users (localpart starts with "bot")
             localpart = user_id.split(":")[0].lstrip("@")
             if localpart.startswith("bot"):
                 continue
@@ -368,27 +386,7 @@ class InviteByEmail(Resource):
                     room_id,
                 )
                 continue
-            if pl_int > highest_pl:
-                highest_pl = pl_int
-
-        if highest_pl < 0:
-            return []
-
-        # Collect all human users at that power level
-        names: List[str] = []
-        for user_id, pl in users_power.items():
-            if user_id not in joined_members:
-                continue
-            localpart = user_id.split(":")[0].lstrip("@")
-            if localpart.startswith("bot"):
-                continue
-            try:
-                pl_int = int(pl)
-            # silent-ok: already reported by the first pass above
-            except (ValueError, TypeError):
-                continue
-            if pl_int == highest_pl:
-                name = member_display_names.get(user_id, localpart)
-                names.append(name)
+            if pl_int >= COURSE_ADMIN_POWER:
+                names.append(member_display_names.get(user_id, localpart))
 
         return names

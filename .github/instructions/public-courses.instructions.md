@@ -56,10 +56,6 @@ There are no `language_of_instructions` or `cefr_level` filters. They had no cal
 and serving them would put a CMS lookup back on the read path. A client that wants a
 course's L1 or level reads them from the plan it already fetches to render the card.
 
-## The central mark
-
-Where a learner lands is the org [course spaces](../../../.github/.github/instructions/course-spaces.instructions.md#where-a-learner-lands) doc's, and nothing routes on a catalog mark any more. The catalog still reports a `central` field for every course, true only when the course's own settings event says so and that event was written by a central admin's account; a mark from anyone else is ignored rather than refused, and the catalog reports the course as not central. Retiring the field is later work.
-
 ## Pagination
 
 Filtering happens before pagination, so a page is full unless the catalog is

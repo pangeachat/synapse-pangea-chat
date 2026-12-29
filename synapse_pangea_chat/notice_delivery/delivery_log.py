@@ -21,6 +21,23 @@ class DeliveryConflict(DeliveryLogError):
     """A run/person is already reserved or belongs to another notice."""
 
 
+def _cms_error(payload: Any) -> str:
+    """The CMS's own words for a refusal, so the log names the cause. Only its
+    error messages are read, never the request; one that holds an "@" is
+    withheld, since it could be quoting an address back."""
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    messages = [
+        str(error["message"])[:200]
+        for error in (errors if isinstance(errors, list) else [])[:3]
+        if isinstance(error, dict) and error.get("message")
+    ]
+    if not messages:
+        return "no error message"
+    return "; ".join(
+        "[withheld: holds an @]" if "@" in message else message for message in messages
+    )
+
+
 class DeliveryLog:
     def __init__(self, api: ModuleApi, config: PangeaChatConfig):
         self._http = api.http_client
@@ -100,11 +117,7 @@ class DeliveryLog:
             raise DeliveryLogError(f"CMS reservation failed ({status})")
         # Read after any conflict-shaped response. A failed create must never be
         # retried here: a timeout could have committed the reservation already.
-        key = json.dumps(
-            [log.run["run_id"], req.user_id],
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
+        key = self._decision_key(log.run["run_id"], req.user_id)
         code, found = await self._request(
             "GET", "?" + urlencode({"where[decision_key][equals]": key, "limit": 1})
         )
@@ -131,14 +144,47 @@ class DeliveryLog:
             )
         return str(doc["id"]), delivery["response"]
 
-    async def finish(
-        self, record_id: str, req: NoticeRequest, result: Dict[str, Any]
-    ) -> None:
+    @staticmethod
+    def _decision_key(run_id: str, user_id: str) -> str:
+        # The CMS keys a row by its run and subject (computeDecisionKey); the
+        # subject of a row this module writes is the account.
+        return json.dumps([run_id, user_id], separators=(",", ":"), ensure_ascii=False)
+
+    async def get(self, record_id: str) -> Optional[Dict[str, Any]]:
+        """The row with this id, or None when the CMS has none."""
+        status, payload = await self._request(
+            "GET", "/" + quote(record_id, safe="") + "?depth=0"
+        )
+        if status == 404:
+            return None
+        if status != 200 or not isinstance(payload, dict):
+            raise DeliveryLogError(f"CMS row read failed ({status})")
+        return payload
+
+    async def find(self, run_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+        """The row this module reserved for a run and person, or None."""
+        key = self._decision_key(run_id, user_id)
+        status, found = await self._request(
+            "GET",
+            "?"
+            + urlencode({"where[decision_key][equals]": key, "limit": 1, "depth": 0}),
+        )
+        docs = found.get("docs") if isinstance(found, dict) else None
+        if status != 200 or not isinstance(docs, list):
+            raise DeliveryLogError(f"CMS row lookup failed ({status})")
+        return docs[0] if docs else None
+
+    @staticmethod
+    def finished(
+        decision: Dict[str, Any], result: Dict[str, Any], status: str
+    ) -> Dict[str, Any]:
+        """``decision`` as a delivery's result finishes it, with the record at ``status``."""
         # Device tokens, bodies and addresses must never enter Notification_Log.
+        # The recipient's id stays out too: the row's subject holds it, and the
+        # CMS refuses a delivery record holding any "@" (#414).
         safe = {
             key: result[key]
             for key in (
-                "user_id",
                 "category",
                 "channel",
                 "reason",
@@ -152,16 +198,30 @@ class DeliveryLog:
             if push
             else None
         )
-        decision = self._decision(req)
         sent = result["channel"] in {"email", "push", "in_app"}
-        decision.update(
-            outcome="send" if sent else "skip",
-            channel=result["channel"] if sent else "none",
-            no_send_reason=None if sent else result["reason"],
-            delivery={"status": result.get("log_status", "complete"), "response": safe},
-        )
-        status, _ = await self._request(
+        return {
+            **decision,
+            "outcome": "send" if sent else "skip",
+            "channel": result["channel"] if sent else "none",
+            "no_send_reason": None if sent else result["reason"],
+            "delivery": {"status": status, "response": safe},
+        }
+
+    async def update(self, record_id: str, decision: Dict[str, Any]) -> None:
+        status, payload = await self._request(
             "PATCH", "/" + quote(record_id, safe=""), {"decision": decision}
         )
         if not 200 <= status < 300:
-            raise DeliveryLogError(f"CMS delivery update failed ({status})")
+            raise DeliveryLogError(
+                f"CMS delivery update failed ({status}): {_cms_error(payload)}"
+            )
+
+    async def finish(
+        self, record_id: str, req: NoticeRequest, result: Dict[str, Any]
+    ) -> None:
+        await self.update(
+            record_id,
+            self.finished(
+                self._decision(req), result, result.get("log_status", "complete")
+            ),
+        )

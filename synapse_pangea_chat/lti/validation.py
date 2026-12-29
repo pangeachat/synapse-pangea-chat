@@ -89,15 +89,6 @@ def role_path(roles: Iterable[Any]) -> str:
     return PATH_LEARNER
 
 
-def require_connect_role(launch: Launch) -> Launch:
-    """Gate for starting or completing a course connect (B2 uses it at both
-    ends): a launch whose roles are not Instructor or Administrator is
-    refused."""
-    if role_path(launch.roles) != PATH_INSTRUCTOR:
-        raise LaunchRejected("not_instructor", status=403)
-    return launch
-
-
 def read_header(id_token: Any) -> str:
     """Check the token's header and return its `kid`."""
     if not isinstance(id_token, str) or not id_token:

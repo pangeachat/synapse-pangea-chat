@@ -1,3 +1,20 @@
+"""``POST /_synapse/client/pangea/v1/preview_with_code`` — what a code opens.
+
+Previewing reserves no claimant, creates no room and spends no code
+(knock-with-code.instructions.md, "Claiming a course"). For a requested
+course's claim code:
+
+- prepared or provisioning: 409 ``ORG.PANGEA.COURSE_NOT_CREATED``, with no
+  made-up room id, admin or state events;
+- completed: the room's preview only for the winning account while it is
+  still a joined admin; anyone else, and a revoked invitation, gets 404
+  ``ORG.PANGEA.CODE_NOT_FOUND`` with no invitation details.
+
+Ordinary class-code previews keep their original response (400 with no
+errcode when nothing matches). The app's join path does not depend on this
+endpoint.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -19,10 +36,11 @@ from twisted.web.resource import Resource
 
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
 from synapse_pangea_chat.preview_with_code.get_preview import get_room_preview_for_code
-from synapse_pangea_chat.preview_with_code.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.rate_limit import is_rate_limited
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.room_code.code_lookup import rooms_for_code
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
 from synapse_pangea_chat.room_code.instructor_access import is_joined_instructor
+from synapse_pangea_chat.sentry_capture import capture_throttled
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -30,6 +48,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.preview_with_code.preview_with_code"
 )
+
+# A store outage that fails every preview reaches Sentry at most once in this
+# window per process, by its reason code and error type only.
+FAILURE_REPORT_EVERY_SECONDS = 900.0
 
 
 class PreviewWithCode(Resource):
@@ -59,7 +81,7 @@ class PreviewWithCode(Resource):
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
 
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("preview_with_code", requester_id, self._config):
                 respond_with_json(
                     request,
                     429,
@@ -208,6 +230,17 @@ class PreviewWithCode(Resource):
                 send_cors=True,
             )
         except SynapseError as e:
+            if e.code >= 500:
+                # A server fault (a store error is a SynapseError) answered
+                # with its own status; the refusals above are 4xx and expected.
+                logger.warning("preview with code failed: %s", type(e).__name__)
+                capture_throttled(
+                    "preview_with_code_failed",
+                    "preview with code failed",
+                    level="error",
+                    every_seconds=FAILURE_REPORT_EVERY_SECONDS,
+                    tags={"error_type": type(e).__name__},
+                )
             respond_with_json(request, e.code, e.error_dict(None), send_cors=True)
         except Exception as e:
             logger.error("Error processing request: %s", e)

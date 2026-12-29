@@ -369,18 +369,19 @@ class TestCountsOnly(unittest.TestCase):
         secret = json.dumps({"username": "bot", "password": PASSWORD})
         response = io.BytesIO(json.dumps({"access_token": TOKEN}).encode())
         stdout, stderr = io.StringIO(), io.StringIO()
-        with mock.patch.object(
-            nightly.subprocess,
-            "run",
-            return_value=mock.Mock(returncode=0, stdout=secret),
-        ), mock.patch.object(
-            nightly.urllib.request,
-            "urlopen",
-            return_value=contextlib.nullcontext(response),
-        ) as urlopen, contextlib.redirect_stdout(
-            stdout
-        ), contextlib.redirect_stderr(
-            stderr
+        with (
+            mock.patch.object(
+                nightly.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout=secret),
+            ),
+            mock.patch.object(
+                nightly.urllib.request,
+                "urlopen",
+                return_value=contextlib.nullcontext(response),
+            ) as urlopen,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
         ):
             token = nightly.mint_token(STAGING)
         self.assertEqual(token, TOKEN)

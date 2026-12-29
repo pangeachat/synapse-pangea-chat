@@ -162,6 +162,27 @@ class RecordingClock:
         self.now += seconds
         self.drain()
 
+    def stop(self) -> None:
+        """Shut down the way Synapse's `Clock` does at process exit, then run
+        everything still parked on it to its end.
+
+        A background process parked on a timer that never fires is not inert:
+        it is collected later, at whatever moment the garbage collector picks,
+        and collecting it runs Synapse's `BackgroundProcessLoggingContext`
+        exit, which takes a non-reentrant metrics lock. Collected while
+        another background process holds that lock, it deadlocks the whole
+        test run. Run to its end here, it exits at a known point instead: a
+        retry loop fires its last attempt and, the clock refusing the next
+        wait, gives up.
+        """
+        self.shutdown = True
+        for _ in range(100):
+            if not self.pending:
+                return
+            self.now = max(entry[0] for entry in self.pending)
+            self.drain()
+        raise AssertionError(f"timers still pending after stop: {self.pending}")
+
 
 class StoredEvent:
     """What `get_event` gives back, as far as the redaction guard reads it."""
@@ -208,6 +229,12 @@ class _TransactionDouble:
     ) -> None:
         self._cursor = connection.cursor()
         self._on_statement = on_statement
+        self.after_callbacks: List[Tuple[Callable[..., Any], Tuple[Any, ...]]] = []
+
+    def call_after(self, callback: Callable[..., Any], *args: Any) -> None:
+        """`LoggingTransaction.call_after`: run once the transaction has
+        committed, never when it fails."""
+        self.after_callbacks.append((callback, args))
 
     def execute(self, sql: str, args: Any = ()) -> None:
         # The hook sees the ARGUMENTS as well as the statement, which is what
@@ -307,7 +334,29 @@ class DbPoolDouble:
         txn = _TransactionDouble(self.connection, self.on_statement)
         result = func(txn, *args, **kwargs)
         self.connection.commit()
+        for callback, callback_args in txn.after_callbacks:
+            callback(*callback_args)
         return result
+
+    async def simple_upsert(
+        self,
+        table: str,
+        keyvalues: Dict[str, Any],
+        values: Dict[str, Any],
+        desc: str = "simple_upsert",
+        **_: Any,
+    ) -> None:
+        """Synapse's ``simple_upsert``: insert the row, or update its ``values``."""
+        columns = {**keyvalues, **values}
+        sql = (
+            f"INSERT INTO {table} ({', '.join(columns)})"
+            f" VALUES ({', '.join('?' for _ in columns)})"
+            f" ON CONFLICT ({', '.join(keyvalues)}) DO UPDATE SET "
+            + ", ".join(f"{c} = excluded.{c}" for c in values)
+        )
+        await self.runInteraction(
+            desc, lambda txn: txn.execute(sql, tuple(columns.values()))
+        )
 
 
 class EventStoreDouble:

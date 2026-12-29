@@ -89,12 +89,12 @@ class TestMemberAnalyticsProfilesEndpoint(
             module_config=_module_config(),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (alice_id, alice) = await self.new_user("alice")
-        (bob_id, bob) = await self.new_user("bob")
-        (carol_id, carol) = await self.new_user("carol")
-        (_, dave) = await self.new_user("dave")
-        (eve_id, eve) = await self.new_user("eve")
-        (_, outsider) = await self.new_user("outsider")
+        alice_id, alice = await self.new_user("alice")
+        bob_id, bob = await self.new_user("bob")
+        carol_id, carol = await self.new_user("carol")
+        _, dave = await self.new_user("dave")
+        eve_id, eve = await self.new_user("eve")
+        _, outsider = await self.new_user("outsider")
 
         alice_profile = {"analytics": {"es": {"level": 3, "stars": 7}}}
         bob_profile = {"analytics": {"es": {"level": 5, "stars": 21}}}
@@ -152,10 +152,10 @@ class TestMemberAnalyticsProfilesEndpoint(
             module_config=_module_config(),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (_, alice) = await self.new_user("alice")
-        (frank_id, frank) = await self.new_user("frank")
-        (gina_id, gina) = await self.new_user("gina")
-        (_, outsider) = await self.new_user("outsider")
+        _, alice = await self.new_user("alice")
+        frank_id, frank = await self.new_user("frank")
+        gina_id, gina = await self.new_user("gina")
+        _, outsider = await self.new_user("outsider")
         room = self._create_room(alice)
         for token in (frank, gina):
             self._room_post(room, "join", token)
@@ -176,9 +176,9 @@ class TestMemberAnalyticsProfilesEndpoint(
             module_config=_module_config(),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (alice_id, alice) = await self.new_user("alice")
-        (hank_id, hank) = await self.new_user("hank")
-        (ivy_id, ivy) = await self.new_user("ivy")
+        alice_id, alice = await self.new_user("alice")
+        hank_id, hank = await self.new_user("hank")
+        ivy_id, ivy = await self.new_user("ivy")
         # The profile API accepts any JSON value for a custom field, so a
         # member can store one the app never writes.
         self._publish(hank_id, hank, None)
@@ -207,8 +207,8 @@ class TestMemberAnalyticsProfilesRateLimit(
             module_config=_module_config(requests_per_burst=2),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (_, alice) = await self.new_user("alice")
-        (_, bob) = await self.new_user("bob")
+        _, alice = await self.new_user("alice")
+        _, bob = await self.new_user("bob")
         room = self._create_room(alice)
         self._room_post(room, "join", bob)
         self.assertEqual(self._call({"room_id": room}, alice).status_code, 200)

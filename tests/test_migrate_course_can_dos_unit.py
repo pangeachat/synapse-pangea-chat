@@ -775,16 +775,17 @@ class TestPlanSpace(unittest.TestCase):
 
     def test_a_copy_readers_ignore_is_left_alone(self) -> None:
         old_copy = _copy([{"lo_id": "a1", "activity_ids": []}])
-        cases = {
-            "student sender": _event("$c", "@student:x", old_copy),
-            "malformed": _event("$c", "@teacher:x", {**old_copy, "version": 9}),
-        }
-        for name, event in cases.items():
-            with self.subTest(name):
-                plan = plan_space(_state(copy=event), MAP)
-                self.assertEqual(plan.writes, [])
-                self.assertEqual(plan.answer[COPY]["outcome"], "ignored_by_readers")
-                self.assertEqual(plan.answer["expected"][COPY], "$c")
+        event = _event("$c", "@teacher:x", {**old_copy, "version": 9})
+        plan = plan_space(_state(copy=event), MAP)
+        self.assertEqual(plan.writes, [])
+        self.assertEqual(plan.answer[COPY]["outcome"], "ignored_by_readers")
+        self.assertEqual(plan.answer["expected"][COPY], "$c")
+
+    def test_a_copy_whose_publisher_is_no_longer_an_admin_is_rewritten(self) -> None:
+        # Readers show it, so its old ids move too (client#10313).
+        event = _event("$c", "@left:x", _copy([{"lo_id": "a1", "activity_ids": []}]))
+        plan = plan_space(_state(copy=event), MAP)
+        self.assertEqual(plan.answer[COPY]["outcome"], "rewrite")
 
 
 class TestDueAtParity(unittest.TestCase):

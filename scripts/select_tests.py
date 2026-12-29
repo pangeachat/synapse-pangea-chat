@@ -35,6 +35,10 @@ TEST_SECONDS = 0.4
 # section of the E2E jobs' logs (a class's time is the sum of its tests').
 MEASURED_SECONDS = {
     "tests.test_scheduled_invitations_e2e.TestScheduledInvitationsE2E": 300,
+    # Waits three real ticks; measured locally, refresh from CI.
+    "tests.test_teacher_invitation_e2e.TestScheduledTeacherInvitationE2E": 250,
+    # Waits two real looks; measured locally, refresh from CI.
+    "tests.test_scheduled_announcements_e2e.TestScheduledAnnouncementsE2E": 170,
     "tests.test_activity_session_previews_e2e.TestActivitySessionPreviewsE2E": 35,
     # Measured locally (25 s); refresh from CI.
     "tests.test_discussion_room_e2e.TestDiscussionRoomE2E": 25,
@@ -45,9 +49,12 @@ MEASURED_SECONDS = {
     "tests.test_admin_code_e2e.TestAdminCodeE2E": 11,
     "tests.test_user_activity_e2e.TestUserActivityE2E": 11,
     "tests.test_export_user_data_e2e.TestExportUserDataProcessor": 10,
-    "tests.test_create_course_space_e2e.TestCreateCourseSpaceE2E": 8,
+    "tests.test_claimed_course_space_e2e.TestClaimedCourseSpaceE2E": 8,
     "tests.test_logcontext_e2e.TestModerationLogcontext": 6,
     "tests.test_analytics_forward_e2e.TestSafetyPushE2E": 20,
+    # Measured locally (71 s and 43 s); refresh from CI.
+    "tests.test_course_share_e2e.TestCourseShareScaleE2E": 75,
+    "tests.test_course_share_e2e.TestCourseShareE2E": 45,
 }
 
 
@@ -67,7 +74,9 @@ def classes() -> tuple[dict[str, int], list[str]]:
     loader = unittest.TestLoader()
     suite = loader.discover(str(ROOT / "tests"), top_level_dir=str(ROOT))
     if loader.errors:
-        raise SystemExit("Test discovery failed:\n" + "\n".join(loader.errors))
+        raise SystemExit(
+            "Test discovery failed:\n" + "\n".join(map(str, loader.errors))
+        )
     e2e: dict[str, int] = {}
     unit: dict[str, None] = {}
     for case in _cases(suite):

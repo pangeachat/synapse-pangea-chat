@@ -15,28 +15,22 @@ from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from synapse.types import RoomID, UserID
+from synapse.types import UserID
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.analytics_push_suppression import (
-    ANALYTICS_INVITE_REASON,
-    ANALYTICS_ROOM_TYPE,
-    ensure_analytics_invite_push_rule,
-)
-from synapse_pangea_chat.blocked_join_gate import server_initiated_join
-from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.analytics_push_suppression import ANALYTICS_ROOM_TYPE
+from synapse_pangea_chat.matrix_ids import is_valid_room_id
+from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
+    from synapse_pangea_chat.course_share import CourseShare
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.grant_instructor_analytics_access.grant_instructor_analytics_access"
 )
 
-MEMBERSHIP_INVITE = "invite"
 MEMBERSHIP_JOIN = "join"
-MEMBERSHIP_KNOCK = "knock"
 
 COURSE_SETTINGS_STATE_EVENT_TYPE = "pangea.course_settings"
 REQUIRE_ANALYTICS_ACCESS_KEY = "require_analytics_access"
@@ -45,13 +39,16 @@ REQUIRE_ANALYTICS_ACCESS_KEY = "require_analytics_access"
 class GrantInstructorAnalyticsAccess(Resource):
     isLeaf = True
 
-    def __init__(self, api: ModuleApi, config: PangeaChatConfig):
+    def __init__(
+        self, api: ModuleApi, config: PangeaChatConfig, course_share: CourseShare
+    ):
         super().__init__()
         self._api = api
         self._config = config
         self._auth = self._api._hs.get_auth()
         self._datastores = self._api._hs.get_datastores()
         self._storage_controllers = self._api._hs.get_storage_controllers()
+        self._course_share = course_share
 
     def render_POST(self, request: SynapseRequest):
         run_in_background(self._async_render_POST, request)
@@ -73,9 +70,7 @@ class GrantInstructorAnalyticsAccess(Resource):
                 return
 
             mx_course_id = body.get("mx_course_id")
-            if not isinstance(mx_course_id, str) or not self._is_valid_room_id(
-                mx_course_id
-            ):
+            if not isinstance(mx_course_id, str) or not is_valid_room_id(mx_course_id):
                 respond_with_json(
                     request,
                     400,
@@ -85,7 +80,7 @@ class GrantInstructorAnalyticsAccess(Resource):
                 return
 
             mx_analytics_room_id = body.get("mx_analytics_room_id")
-            if not isinstance(mx_analytics_room_id, str) or not self._is_valid_room_id(
+            if not isinstance(mx_analytics_room_id, str) or not is_valid_room_id(
                 mx_analytics_room_id
             ):
                 respond_with_json(
@@ -113,13 +108,7 @@ class GrantInstructorAnalyticsAccess(Resource):
                 )
                 return
 
-            (
-                caller_membership,
-                _,
-            ) = await self._datastores.main.get_local_current_membership_for_user_in_room(
-                requester_id, mx_course_id
-            )
-            if caller_membership != MEMBERSHIP_JOIN:
+            if await self._membership(mx_course_id, requester_id) != MEMBERSHIP_JOIN:
                 respond_with_json(
                     request,
                     403,
@@ -162,10 +151,11 @@ class GrantInstructorAnalyticsAccess(Resource):
 
             if mx_instructor_id is not None:
                 # Consent gate: the student is answering an instructor's standing
-                # request, and that request IS a knock on this analytics room, so
-                # the knock is the consent record the grant rides on. The
-                # course-level toggle is beside the point here.
-                if not await self._has_knocked(mx_analytics_room_id, mx_instructor_id):
+                # request for this course. The course-level toggle is beside the
+                # point here.
+                if not await self._course_share.has_asked(
+                    mx_course_id, mx_analytics_room_id, mx_instructor_id
+                ):
                     respond_with_json(
                         request,
                         403,
@@ -192,42 +182,21 @@ class GrantInstructorAnalyticsAccess(Resource):
                     )
                     return
 
-            # Both gates grant the same course-wide instructor cohort: a course
-            # usually has more than one teacher, only one of them has to ask, and
-            # leaving the others un-joined just reproduces the stuck-pending bug
-            # one teacher over. The instructor who asked is added on top, since
-            # they may sit below the cohort's power level.
-            instructor_ids = await self._get_course_instructor_ids(
-                mx_course_id=mx_course_id, caller_id=requester_id
+            # Both gates record the same thing: the student shares with the
+            # COURSE. The record's follower (course_share) puts every admin of
+            # it in the room, seconds after this answer, and any added later.
+            shares, instructors_joined, errors = await self._share(
+                mx_course_id, mx_analytics_room_id, requester_id, mx_instructor_id
             )
-            if mx_instructor_id is not None and mx_instructor_id not in instructor_ids:
-                instructor_ids = sorted([*instructor_ids, mx_instructor_id])
-
-            instructors_joined: list[dict[str, Any]] = []
-            errors: list[dict[str, str]] = []
-            for instructor_id in instructor_ids:
-                try:
-                    action = await self._force_join_instructor(
-                        mx_analytics_room_id=mx_analytics_room_id,
-                        instructor_id=instructor_id,
-                        inviter_id=requester_id,
-                    )
-                    instructors_joined.append(
-                        {"user_id": instructor_id, "action": action}
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "Failed force-joining %s into %s: %s",
-                        instructor_id,
-                        mx_analytics_room_id,
-                        e,
-                    )
-                    errors.append(
-                        {
-                            "user_id": instructor_id,
-                            "error": str(e) or "Force-join failed",
-                        }
-                    )
+            if not shares:
+                # Left the course, or the room, since the checks above.
+                respond_with_json(
+                    request,
+                    403,
+                    {"error": "Caller is not a joined member of mx_course_id"},
+                    send_cors=True,
+                )
+                return
 
             respond_with_json(
                 request,
@@ -260,13 +229,53 @@ class GrantInstructorAnalyticsAccess(Resource):
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
 
-    def _is_valid_room_id(self, room_id: str) -> bool:
-        try:
-            RoomID.from_string(room_id)
-        # silent-ok: validation only - the caller answers 400 for an invalid id
-        except Exception:
-            return False
-        return True
+    async def _share(
+        self, course: str, room_id: str, student: str, asker: str | None
+    ) -> tuple[bool, list[dict[str, Any]], list[dict[str, str]]]:
+        """Record the share. (whether it stands, instructors_joined, errors),
+        the last two as this endpoint has always answered them: ``joined`` for
+        an instructor the record is about to let in."""
+        errors: list[dict[str, str]] = []
+        admins = await self._course_share.admins(course)
+        let_in = {admin for admin in admins if admin != student}
+        if asker is None:
+            if student in admins:
+                # A teacher's own practice is not their course's to see.
+                return True, [], []
+            shares = await self._course_share.joined(course, room_id, student)
+        else:
+            also = []
+            if asker not in admins:
+                # Below admin, they are let in by name while in the course.
+                if await self._membership(course, asker) == MEMBERSHIP_JOIN:
+                    also.append(asker)
+                    let_in.add(asker)
+                else:
+                    errors.append(
+                        {"user_id": asker, "error": "Not a member of the course"}
+                    )
+            shares = await self._course_share.allowed(course, room_id, student, also)
+        joined = [
+            {
+                "user_id": user_id,
+                "action": (
+                    "already_joined"
+                    if await self._membership(room_id, user_id) == MEMBERSHIP_JOIN
+                    else "joined"
+                ),
+            }
+            for user_id in sorted(let_in)
+        ]
+        return shares, joined, errors
+
+    async def _membership(self, room_id: str, user_id: str) -> str | None:
+        (
+            membership,
+            _,
+        ) = await self._datastores.main.get_local_current_membership_for_user_in_room(
+            user_id, room_id
+        )
+        return membership
 
     def _is_valid_user_id(self, user_id: str) -> bool:
         try:
@@ -275,125 +284,3 @@ class GrantInstructorAnalyticsAccess(Resource):
         except Exception:
             return False
         return True
-
-    async def _has_knocked(self, room_id: str, user_id: str) -> bool:
-        member_event = await self._storage_controllers.state.get_current_state_event(
-            room_id, EventTypes.Member, user_id
-        )
-        return (
-            member_event is not None
-            and member_event.content.get("membership") == MEMBERSHIP_KNOCK
-        )
-
-    async def _get_course_instructor_ids(
-        self, mx_course_id: str, caller_id: str
-    ) -> list[str]:
-        room_state = await self._api.get_room_state(
-            room_id=mx_course_id,
-            event_filter=[
-                (EventTypes.Create, ""),
-                (EventTypes.PowerLevels, ""),
-                (EventTypes.Member, None),
-            ],
-        )
-
-        create_event = room_state.get((EventTypes.Create, ""))
-        power_levels_event = room_state.get((EventTypes.PowerLevels, ""))
-
-        joined_members: set[str] = set()
-        for state_event in room_state.values():
-            if state_event.type != EventTypes.Member:
-                continue
-            if state_event.content.get("membership") != MEMBERSHIP_JOIN:
-                continue
-            user_id = state_event.state_key
-            if not isinstance(user_id, str):
-                continue
-            joined_members.add(user_id)
-
-        if not joined_members:
-            return []
-
-        users_default = 0
-        users_power_levels: dict[str, Any] = {}
-        creator_power_users: set[str] = set()
-
-        if power_levels_event is not None:
-            users_default = self._coerce_int(
-                power_levels_event.content.get("users_default"), 0
-            )
-            raw_users_power_levels = power_levels_event.content.get("users", {})
-            if isinstance(raw_users_power_levels, dict):
-                users_power_levels = dict(raw_users_power_levels)
-
-        if create_event is not None and getattr(
-            create_event.room_version, "msc4289_creator_power_enabled", False
-        ):
-            creators = create_event.content.get("additional_creators", []) + [
-                create_event.sender
-            ]
-            for creator in creators:
-                if isinstance(creator, str) and creator in joined_members:
-                    creator_power_users.add(creator)
-
-        member_powers: dict[str, int] = {}
-        for member_id in joined_members:
-            if member_id in creator_power_users:
-                member_powers[member_id] = 100
-            elif member_id in users_power_levels:
-                member_powers[member_id] = self._coerce_int(
-                    users_power_levels[member_id], users_default
-                )
-            else:
-                member_powers[member_id] = users_default
-
-        caller_power = member_powers.get(caller_id, users_default)
-
-        candidates = [
-            (user_id, power)
-            for user_id, power in member_powers.items()
-            if power > caller_power
-            and user_id != caller_id
-            and self._api.is_mine(user_id)
-            and not is_probable_bot_user_id(user_id)
-        ]
-        if not candidates:
-            return []
-
-        max_power = max(power for _, power in candidates)
-        return sorted(user_id for user_id, power in candidates if power == max_power)
-
-    async def _force_join_instructor(
-        self, mx_analytics_room_id: str, instructor_id: str, inviter_id: str
-    ) -> str:
-        (
-            current_membership,
-            _,
-        ) = await self._datastores.main.get_local_current_membership_for_user_in_room(
-            instructor_id, mx_analytics_room_id
-        )
-
-        if current_membership == MEMBERSHIP_JOIN:
-            return "already_joined"
-
-        if current_membership != MEMBERSHIP_INVITE:
-            await ensure_analytics_invite_push_rule(self._api, instructor_id)
-            await self._api.update_room_membership(
-                sender=inviter_id,
-                target=instructor_id,
-                room_id=mx_analytics_room_id,
-                new_membership=MEMBERSHIP_INVITE,
-                content={"reason": ANALYTICS_INVITE_REASON},
-            )
-
-        await server_initiated_join(self._api, mx_analytics_room_id, instructor_id)
-        return "joined"
-
-    def _coerce_int(self, value: Any, default: int) -> int:
-        if value is None:
-            return default
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            logger.warning("Non-integer power level %r; using %d", value, default)
-            return default

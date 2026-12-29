@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterable, Optional
 from synapse.module_api import ModuleApi
 from synapse.util.async_helpers import Linearizer
 
+from synapse_pangea_chat.email_pushers import remove_email_pushers
 from synapse_pangea_chat.notice_delivery.categories import (
     COMMUNICATION_PREFERENCES_ACCOUNT_DATA_TYPE,
     MISSED_MESSAGE_CATEGORY,
@@ -26,8 +27,6 @@ from synapse_pangea_chat.notice_delivery.common import now_ms
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.notice_delivery.refusal_store"
 )
-
-EMAIL_PUSHER_APP_ID = "m.email"
 
 
 class RefusalStore:
@@ -64,26 +63,13 @@ class RefusalStore:
                 user_id, COMMUNICATION_PREFERENCES_ACCOUNT_DATA_TYPE, updated
             )
         if MISSED_MESSAGE_CATEGORY in refused:
-            await self._remove_email_pushers(user_id)
+            removed = await remove_email_pushers(self._api, user_id)
+            logger.info(
+                "removed %d email pusher(s) after a missed-message refusal", removed
+            )
         logger.info(
             "communication preference updated via unsubscribe link: categories=%s all_off=%s",
             sorted(refused),
             all_off,
         )
         return updated
-
-    async def _remove_email_pushers(self, user_id: str) -> None:
-        hs = self._api._hs
-        pusher_pool = hs.get_pusherpool()
-        removed = 0
-        for pusher in await hs.get_datastores().main.get_pushers_by_user_id(user_id):
-            if pusher.app_id != EMAIL_PUSHER_APP_ID:
-                continue
-            await pusher_pool.remove_pusher(pusher.app_id, pusher.pushkey, user_id)
-            removed += 1
-        # What Synapse's own unsubscribe does after removing a pusher, so the
-        # pusher worker stops it too.
-        hs.get_notifier().on_new_replication_data()
-        logger.info(
-            "removed %d email pusher(s) after a missed-message refusal", removed
-        )

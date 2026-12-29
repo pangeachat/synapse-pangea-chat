@@ -15,14 +15,32 @@ from synapse_pangea_chat.room_preview.constants import (
     MEMBERSHIP_JOIN,
     PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE,
     PANGEA_ACTIVITY_ROLE_STATE_EVENT_TYPE,
+    PANGEA_COURSE_MANAGEMENT_STATE_EVENT_TYPE,
+    PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE,
     PANGEA_COURSE_PLAN_STATE_EVENT_TYPE,
+    PANGEA_TEACHER_MODE_STATE_EVENT_TYPE,
+)
+from synapse_pangea_chat.room_preview.course_list import (
+    course_missions_preview,
+    teacher_mode_preview,
 )
 
 # Reference keys safe to expose for pangea.activity_plan in the unauthenticated
 # room preview. Under activities-v2 the event carries only a reference, but
 # legacy rooms still embed the full plan body (title, description, goals, vocab,
 # media) in this state event; only the reference is exposed publicly.
-ACTIVITY_PLAN_PREVIEW_KEYS = ("activity_id", "version_id", "source_course_id")
+# play_level is the session's play choice (easy, medium or hard), written once at
+# session creation, so the open-session list can show it and match on it.
+# goal_xp (what one goal pays in the session) and can_do_id (the Can-Do it counts
+# toward) are written with it; the dashboard reads them here (.github#1091).
+ACTIVITY_PLAN_PREVIEW_KEYS = (
+    "activity_id",
+    "version_id",
+    "source_course_id",
+    "play_level",
+    "goal_xp",
+    "can_do_id",
+)
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -116,8 +134,9 @@ def _filter_activity_plan_content(event_data: Dict[str, Any]) -> Dict[str, Any]:
     unauthenticated preview (mirrors _filter_join_rules_content).
 
     Legacy activity rooms embed the full plan body in this state event; only the
-    reference (activity_id, version_id, source_course_id) is ever exposed in the
-    public preview, never the activity body, goals, or media.
+    reference (activity_id, version_id, source_course_id) and the session's
+    play_level, goal_xp and can_do_id are ever exposed in the public preview,
+    never the activity body, goals, or media.
     """
     if not isinstance(event_data, dict):
         return event_data
@@ -133,6 +152,30 @@ def _filter_activity_plan_content(event_data: Dict[str, Any]) -> Dict[str, Any]:
     filtered_event["content"] = filtered_content
 
     return filtered_event
+
+
+def _course_missions_event(room_id: str, event_data: Dict[str, Any]) -> Dict[str, Any]:
+    """The course's Can-Do list, projected for the preview (course_list.py).
+    Empty content stays empty: it is how a list is cleared, and the app reads
+    it as no list. A list the app would refuse is previewed as no list."""
+    content = event_data.get("content")
+    if not content:
+        return {**event_data, "content": {}}
+    preview = course_missions_preview(content) if isinstance(content, dict) else None
+    if preview is None:
+        logger.warning(
+            "Can-Do list in %s is malformed; previewed as no list, as the app reads it",
+            room_id,
+        )
+        return {**event_data, "content": {}}
+    return {**event_data, "content": preview}
+
+
+def _teacher_mode_event(event_data: Dict[str, Any]) -> Dict[str, Any]:
+    """The course's teacher settings, projected to the activity pins."""
+    content = event_data.get("content")
+    pins = teacher_mode_preview(content if isinstance(content, dict) else {})
+    return {**event_data, "content": pins}
 
 
 async def _get_membership_summary(
@@ -396,6 +439,16 @@ async def get_room_preview(
         # room's embedded plan body never reaches the unauthenticated preview.
         elif event_type == PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE:
             event_data = _filter_activity_plan_content(event_data)
+        # Only the Protected flag: the controls are the course admin's.
+        elif event_type == PANGEA_COURSE_MANAGEMENT_STATE_EVENT_TYPE:
+            content = event_data.get("content")
+            protected = isinstance(content, dict) and content.get("protected") is True
+            event_data = {**event_data, "content": {"protected": protected}}
+        # The course's own Can-Do list and its pins, without its schedule.
+        elif event_type == PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE:
+            event_data = _course_missions_event(room_id, event_data)
+        elif event_type == PANGEA_TEACHER_MODE_STATE_EVENT_TYPE:
+            event_data = _teacher_mode_event(event_data)
 
         fetched_room_data[room_id][event_type][key] = event_data
 

@@ -19,7 +19,7 @@ non-default restore path reads.
 import asyncio
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import psycopg2
 import requests
@@ -350,7 +350,7 @@ class TestModerationE2E(BaseSynapseE2ETest):
         )
         user_id, token = await self.new_user("caller")
         room_id = await self.create_private_room(token)
-        segments = [
+        segments: List[Dict[str, Any]] = [
             {"text": "call me at 415-555-2671", "at_ms": 0},
             {"text": f"something awful {FLAG_MARKER}", "at_ms": 1000},
         ]

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, Mock, patch
 
-from synapse.api.errors import Codes
+from synapse.api.errors import Codes, SynapseError
 from synapse.module_api import NOT_SPAM
 
 from synapse_pangea_chat.config import PangeaChatConfig
@@ -21,7 +21,9 @@ from synapse_pangea_chat.discussion_room.discussion_room import (
     ERRCODE_UNKNOWN_VERSION,
     ChoreoUnavailable,
     DiscussionRoom,
+    _Discussion,
     _Refused,
+    _Reservation,
     _Version,
     _version_id,
 )
@@ -58,7 +60,7 @@ OTHER_COURSE = "!other-course:example.com"
 ROOM = "!room:example.com"
 ACTIVITY = "act-1"
 TEACHER = "@teacher:example.com"
-CAPACITY = 12
+CAPACITY = 4
 COURSE_MISSIONS_LOGGER = (
     "synapse.module.synapse_pangea_chat.email_invite.course_missions"
 )
@@ -381,15 +383,15 @@ class TestRoomCount(unittest.TestCase):
 
 
 class TestPickRoom(unittest.TestCase):
-    def test_eleven_admits_one_more(self):
-        self.assertEqual(pick_room([("!a", 11)], CAPACITY), "!a")
+    def test_three_admits_one_more(self):
+        self.assertEqual(pick_room([("!a", 3)], CAPACITY), "!a")
 
-    def test_twelve_opens_a_new_room(self):
-        self.assertIsNone(pick_room([("!a", 12)], CAPACITY))
+    def test_four_opens_a_new_room(self):
+        self.assertIsNone(pick_room([("!a", 4)], CAPACITY))
         self.assertIsNone(pick_room([], CAPACITY))
 
     def test_the_fullest_room_with_space_ties_to_the_first_listed(self):
-        rooms = [("!a", 3), ("!b", 12), ("!c", 7), ("!d", 7)]
+        rooms = [("!a", 1), ("!b", 4), ("!c", 2), ("!d", 2)]
         self.assertEqual(pick_room(rooms, CAPACITY), "!c")
 
 
@@ -480,9 +482,7 @@ def _can_do_list_content(*lo_ids: str, **fields: Any) -> Dict[str, Any]:
 
 def _course_state(
     can_do_list: Optional[Dict[str, Any]] = None,
-    list_sender: str = TEACHER,
     plan: Optional[Dict[str, Any]] = None,
-    creator_power: bool = False,
 ) -> Dict[Tuple[str, str], Any]:
     """A course space's state: the teacher at 100, a student at the default,
     and the course plan and Can-Do list when given."""
@@ -490,7 +490,7 @@ def _course_state(
         ("m.room.create", ""): SimpleNamespace(
             content={},
             sender=TEACHER,
-            room_version=SimpleNamespace(msc4289_creator_power_enabled=creator_power),
+            room_version=SimpleNamespace(msc4289_creator_power_enabled=False),
         ),
         ("m.room.power_levels", ""): SimpleNamespace(
             content={"users": {TEACHER: 100}, "users_default": 0}, sender=TEACHER
@@ -502,14 +502,14 @@ def _course_state(
         )
     if can_do_list is not None:
         state[("pangea.course_missions", "")] = SimpleNamespace(
-            content=can_do_list, sender=list_sender, room_id=COURSE
+            content=can_do_list, sender=TEACHER, room_id=COURSE
         )
     return state
 
 
 class TestCanDoListLoIds(unittest.TestCase):
     """The Missions a course's own Can-Do list names, read as the client
-    reads it: a course admin's well-formed record, or nothing."""
+    reads it: a well-formed record, or nothing."""
 
     def test_shown_and_removed_can_dos_of_an_admins_list(self):
         can_do_list = _can_do_list_content(
@@ -524,18 +524,10 @@ class TestCanDoListLoIds(unittest.TestCase):
             ["lo-1", "lo-added", "lo-gone"],
         )
 
-    def test_a_can_do_list_a_student_wrote_names_nothing(self):
-        state = _course_state(_can_do_list_content("lo-added"), list_sender=_student(1))
-        self.assertEqual(can_do_list_lo_ids(state), [])
-
-    def test_a_can_do_list_whose_writer_is_no_longer_an_admin_names_nothing(self):
+    def test_a_can_do_list_whose_writer_is_no_longer_an_admin_still_counts(self):
+        # client#10313: the list is the course's, not its publisher's.
         state = _course_state(_can_do_list_content("lo-added"))
-        state[("m.room.power_levels", "")].content["users"][TEACHER] = 50
-        self.assertEqual(can_do_list_lo_ids(state), [])
-
-    def test_a_room_version_12_creator_counts_as_an_admin(self):
-        state = _course_state(_can_do_list_content("lo-added"), creator_power=True)
-        state[("m.room.power_levels", "")].content["users"] = {}
+        state[("m.room.power_levels", "")].content["users"][TEACHER] = 0
         self.assertEqual(can_do_list_lo_ids(state), ["lo-added"])
 
     def test_no_can_do_list_names_nothing(self):
@@ -610,7 +602,10 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
     async def test_a_catalog_discussion_under_a_mission_of_the_quest(self):
         plan = _discussion_plan()
         cms = self._cms(200, [_row(plan, learningObjectiveRefs=["lo-2"])])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-2"),
+        )
         url = cms.await_args.args[2]
         self.assertIn("/api/activities-v2?", url)
         self.assertIn("limit=2", url)
@@ -618,12 +613,12 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_catalog_discussion_outside_the_quest_is_not_found(self):
         self._cms(200, [_row(_discussion_plan(), learningObjectiveRefs=["lo-9"])])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
 
     async def test_a_course_with_no_quest_uses_no_catalog_discussion(self):
         self.api.get_room_state.return_value = {}
         self._cms(200, [_row(_discussion_plan(), learningObjectiveRefs=["lo-1"])])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
         self.quest_lo_ids.assert_not_awaited()
 
     async def test_an_older_space_naming_its_quest_as_course_plan_id(self):
@@ -632,7 +627,10 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
         )
         plan = _discussion_plan()
         self._cms(200, [_row(plan, learningObjectiveRefs=["lo-2"])])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-2"),
+        )
         self.quest_lo_ids.assert_awaited_once_with("quest-1")
 
     async def test_uuid_wins_over_course_plan_id_and_empty_is_absent(self):
@@ -640,14 +638,14 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
             plan={"uuid": "", "course_plan_id": "quest-old"}
         )
         self._cms(200, [_row(_discussion_plan(), learningObjectiveRefs=["lo-2"])])
-        await self.resource._fetch_plan(COURSE, ACTIVITY)
+        await self.resource._fetch_discussion(COURSE, ACTIVITY)
         self.quest_lo_ids.assert_awaited_once_with("quest-old")
         self.quest_lo_ids.reset_mock()
         self.resource._plans.clear()
         self.api.get_room_state.return_value = _course_state(
             plan={"uuid": "quest-1", "course_plan_id": "quest-old"}
         )
-        await self.resource._fetch_plan(COURSE, ACTIVITY)
+        await self.resource._fetch_discussion(COURSE, ACTIVITY)
         self.quest_lo_ids.assert_awaited_once_with("quest-1")
 
     async def test_a_mission_the_courses_own_list_adds(self):
@@ -657,22 +655,14 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
         )
         plan = _discussion_plan()
         self._cms(200, [_row(plan, learningObjectiveRefs=["lo-added"])])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-added"),
+        )
         # The Can-Do list answered: the quest is not read.
         self.quest_lo_ids.assert_not_awaited()
         state_filter = self.api.get_room_state.await_args.kwargs["event_filter"]
         self.assertIn(("pangea.course_missions", ""), state_filter)
-        self.assertIn(("m.room.power_levels", ""), state_filter)
-        self.assertIn(("m.room.create", ""), state_filter)
-
-    async def test_a_mission_only_a_students_list_adds_is_not_the_courses(self):
-        self.api.get_room_state.return_value = _course_state(
-            can_do_list=_can_do_list_content("lo-added"),
-            list_sender=_student(1),
-            plan={"uuid": "quest-1"},
-        )
-        self._cms(200, [_row(_discussion_plan(), learningObjectiveRefs=["lo-added"])])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
 
     async def test_a_quest_mission_the_list_leaves_out_is_still_the_courses(self):
         self.api.get_room_state.return_value = _course_state(
@@ -680,7 +670,10 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
         )
         plan = _discussion_plan()
         self._cms(200, [_row(plan, learningObjectiveRefs=["lo-2"])])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-2"),
+        )
 
     async def test_a_course_with_a_list_and_no_quest(self):
         self.api.get_room_state.return_value = _course_state(
@@ -688,43 +681,76 @@ class TestFetchPlan(unittest.IsolatedAsyncioTestCase):
         )
         plan = _discussion_plan()
         self._cms(200, [_row(plan, learningObjectiveRefs=["lo-added"])])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, "lo-added"),
+        )
         self.resource._plans.clear()
         self._cms(200, [_row(plan, learningObjectiveRefs=["lo-9"])])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
         self.quest_lo_ids.assert_not_awaited()
 
     async def test_the_courses_own_copy_and_never_another_courses(self):
         plan = _discussion_plan()
         self._cms(200, [_row(plan, course_room_id=COURSE)])
-        self.assertEqual(await self.resource._fetch_plan(COURSE, ACTIVITY), plan)
-        self.assertIsNone(await self.resource._fetch_plan(OTHER_COURSE, ACTIVITY))
+        self.assertEqual(
+            await self.resource._fetch_discussion(COURSE, ACTIVITY),
+            _Discussion(plan, None),
+        )
+        self.assertIsNone(await self.resource._fetch_discussion(OTHER_COURSE, ACTIVITY))
         self.quest_lo_ids.assert_not_awaited()
+
+    async def test_one_can_do_the_first_the_course_shows_it_under(self):
+        """As the client picks it for a session (pangeachat/client#10087)."""
+        plan = _discussion_plan()
+        tied = ["lo-3", "lo-2", "lo-1"]
+        shown_under_3 = _can_do_list_content("lo-1", "lo-3")
+        shown_under_3["missions"][1]["activity_ids"] = [ACTIVITY]
+        shown_under_1 = _can_do_list_content("lo-1", "lo-3")
+        shown_under_1["missions"][0]["activity_ids"] = [ACTIVITY]
+        for case, state, row, can_do in (
+            ("the list shows it", shown_under_3, {}, "lo-3"),
+            ("the list has two", _can_do_list_content("lo-1", "lo-2"), {}, "lo-1"),
+            ("the quest's order", None, {}, "lo-1"),
+            ("a copy in the list", shown_under_1, {"course_room_id": COURSE}, "lo-1"),
+            ("a copy out of it", None, {"course_room_id": COURSE}, "lo-3"),
+        ):
+            with self.subTest(case):
+                self.api.get_room_state.return_value = _course_state(
+                    can_do_list=state, plan={"uuid": "quest-1"}
+                )
+                self._cms(200, [_row(plan, learningObjectiveRefs=tied, **row)])
+                self.assertEqual(
+                    await self.resource._fetch_discussion(COURSE, ACTIVITY),
+                    _Discussion(plan, can_do),
+                )
+        # Only the catalog's own needed the quest: a copy opens without it.
+        self.quest_lo_ids.assert_awaited_once_with("quest-1")
 
     async def test_an_activity_not_shaped_as_a_discussion_is_not_found(self):
         roleplay = _discussion_plan(mode="Roleplay")
         self._cms(200, [_row(roleplay, learningObjectiveRefs=["lo-1"])])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
 
     async def test_an_unknown_activity_is_not_found(self):
         self._cms(200, [])
-        self.assertIsNone(await self.resource._fetch_plan(COURSE, ACTIVITY))
+        self.assertIsNone(await self.resource._fetch_discussion(COURSE, ACTIVITY))
 
     async def test_failures_to_ask_raise(self):
         self._cms(500, [])
         with self.assertRaises(ValueError):
-            await self.resource._fetch_plan(COURSE, ACTIVITY)
+            await self.resource._fetch_discussion(COURSE, ACTIVITY)
 
     async def test_two_rows_for_one_activity_raise(self):
         row = _row(_discussion_plan(), learningObjectiveRefs=["lo-1"])
         self._cms(200, [row, row])
         with self.assertRaises(ValueError):
-            await self.resource._fetch_plan(COURSE, ACTIVITY)
+            await self.resource._fetch_discussion(COURSE, ACTIVITY)
 
     async def test_a_row_without_a_plan_raises(self):
         self._cms(200, [{"id": "row-1", "res": {}}])
         with self.assertRaises(ValueError):
-            await self.resource._fetch_plan(COURSE, ACTIVITY)
+            await self.resource._fetch_discussion(COURSE, ACTIVITY)
 
 
 # --- Placement and the preview ---------------------------------------------------
@@ -794,7 +820,7 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
             _student(1),
             COURSE,
             ACTIVITY,
-            _discussion_plan(),
+            _Discussion(_discussion_plan(), "lo-1"),
             version or _Version(SIGNATURE),
             None,
             BOT,
@@ -829,6 +855,49 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
         self.room_state = {(ACTIVITY_ROLES_EVENT, ""): _roles(_student(1))}
         reservation = await self._reserve()
         self.assertEqual((reservation.room_id, reservation.own), (ROOM, True))
+
+    async def test_a_protected_course_refusal_answers_403_naming_the_control(self):
+        # A Protected course managing the student refuses the join: it would
+        # refuse every room, so no other room is tried and the seat this
+        # request wrote is written out of the room's roles.
+        reservation = _Reservation(ROOM, False, False, True, False)
+        self.room_state = {(ACTIVITY_ROLES_EVENT, ""): _roles(_student(1), _student(2))}
+        refusal = SynapseError(
+            403,
+            "Not allowed to join this room",
+            Codes.FORBIDDEN,
+            additional_fields={"org.pangea.control": "in_course.other_courses"},
+        )
+        reserve = AsyncMock(return_value=reservation)
+        join = AsyncMock(side_effect=refusal)
+        with (
+            patch.object(self.resource, "_reserve", reserve),
+            patch.object(self.resource, "_join", join),
+            patch.object(discussion_room, "capture_exception") as capture,
+        ):
+            with self.assertRaises(_Refused) as refused:
+                await self.resource._place(
+                    _student(1),
+                    COURSE,
+                    ACTIVITY,
+                    _Discussion(_discussion_plan(), "lo-1"),
+                    _Version(SIGNATURE),
+                    None,
+                    BOT,
+                )
+        self.assertEqual(refused.exception.status, 403)
+        self.assertEqual(refused.exception.body["errcode"], "M_FORBIDDEN")
+        self.assertEqual(
+            refused.exception.body["org.pangea.control"], "in_course.other_courses"
+        )
+        self.assertEqual(refused.exception.body["org.pangea.control_by"], "you")
+        join.assert_awaited_once()
+        # The roles written back hold the other student's seat, not theirs.
+        self.resource._send_roles.assert_awaited_once()
+        room_id, content, _ = self.resource._send_roles.await_args.args
+        self.assertEqual(room_id, ROOM)
+        self.assertEqual(seat_holders(content), {_student(2)})
+        capture.assert_not_called()
 
     async def test_an_own_room_without_its_bot_is_skipped(self):
         member = _member(_student(1), "join")
@@ -937,8 +1006,9 @@ class TestPlacement(unittest.IsolatedAsyncioTestCase):
             ({"version_id": SIGNATURE, "used_fallback_version": True}, False),
         ):
             cms = AsyncMock(return_value=(200, json.dumps(body).encode()))
-            with self.subTest(body=body), patch.object(
-                discussion_room, "cms_request", cms
+            with (
+                self.subTest(body=body),
+                patch.object(discussion_room, "cms_request", cms),
             ):
                 self.assertEqual(
                     await self.resource._choreo_knows(ACTIVITY, SIGNATURE, "tok"),
@@ -1033,8 +1103,9 @@ class TestDirectJoinCheck(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_broken_check_fails_open_and_is_captured(self):
         self.read_state.side_effect = RuntimeError("state unavailable")
-        with patch.object(join_check, "capture_exception") as capture, self.assertLogs(
-            join_check.logger, "ERROR"
+        with (
+            patch.object(join_check, "capture_exception") as capture,
+            self.assertLogs(join_check.logger, "WARNING"),
         ):
             self.assertEqual(await self._may_join(_student(2)), NOT_SPAM)
         capture.assert_called_once()

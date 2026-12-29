@@ -342,6 +342,7 @@ class BatchTransportTestCase(unittest.TestCase):
         reading the others positionally is exactly the move that misattributes
         a verdict.
         """
+        bad: object
         for bad in (
             {"categories": []},
             {"flagged": "yes"},
@@ -879,9 +880,11 @@ class BatchOrderingTestCase(unittest.TestCase):
                     200,
                     _body(
                         [
-                            _verdict(index in flagged_at, ["harassment"])
-                            if index in flagged_at
-                            else _verdict(False)
+                            (
+                                _verdict(index in flagged_at, ["harassment"])
+                                if index in flagged_at
+                                else _verdict(False)
+                            )
                             for index in range(32)
                         ]
                     ),

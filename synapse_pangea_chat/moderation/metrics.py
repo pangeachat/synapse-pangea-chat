@@ -523,7 +523,7 @@ REDACTION_SKIP_CAUSES = frozenset(
 
 # Which write of a safety incident failed. Closed for the same reason as the
 # sets above.
-INCIDENT_WRITE_KINDS = frozenset({"block", "verdict", "outcome"})
+INCIDENT_WRITE_KINDS = frozenset({"block", "verdict", "outcome", "name"})
 
 INCIDENT_WRITE_FAILED = _get_or_create(
     Counter,

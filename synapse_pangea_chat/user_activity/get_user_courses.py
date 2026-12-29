@@ -22,7 +22,7 @@ async def get_user_courses(
     page: int = 1,
     limit: int = 50,
 ) -> Dict[str, Any]:
-    """Return paginated list of courses/activity rooms a user is a member of.
+    """Return paginated list of courses/activity rooms a user is in now.
 
     Response shape:
         {
@@ -46,9 +46,14 @@ async def get_user_courses(
     """
 
     # --- 1. Find all course/activity rooms the user is a member of -----------
+    # `room_memberships` keeps a row for every membership event a user ever
+    # had, so the join to the current member event is what leaves out a room
+    # they joined once and have since left.
     memberships_query = """
     SELECT DISTINCT rm.room_id
     FROM room_memberships rm
+    INNER JOIN current_state_events cse_member
+        ON cse_member.event_id = rm.event_id
     INNER JOIN current_state_events cse_check
         ON cse_check.room_id = rm.room_id
     WHERE rm.user_id = ?

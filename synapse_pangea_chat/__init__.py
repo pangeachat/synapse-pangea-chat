@@ -8,6 +8,7 @@ from synapse.events import EventBase
 from synapse.module_api import ModuleApi
 
 from synapse_pangea_chat.activity_session_previews import ActivitySessionPreviews
+from synapse_pangea_chat.activity_usage import register_activity_usage
 from synapse_pangea_chat.analytics_forward import (
     CONFIG_KEY as ANALYTICS_FORWARD_CONFIG_KEY,
 )
@@ -35,6 +36,7 @@ from synapse_pangea_chat.delayed_push import configure_delayed_push
 from synapse_pangea_chat.delayed_push.delayed_push import AUDITED_SYNAPSE_VERSION
 from synapse_pangea_chat.delete_room import DeleteRoom
 from synapse_pangea_chat.delete_user import DeleteUser
+from synapse_pangea_chat.delete_user.only_teacher_leave import OnlyTeacherLeave
 from synapse_pangea_chat.direct_message import EnsureDirectMessage
 from synapse_pangea_chat.direct_push import DirectPush
 from synapse_pangea_chat.discussion_room import (
@@ -42,13 +44,17 @@ from synapse_pangea_chat.discussion_room import (
     DiscussionJoinCheck,
     DiscussionRoom,
 )
-from synapse_pangea_chat.email_invite import CreateCourseSpace, InviteByEmail
+from synapse_pangea_chat.email_invite import InviteByEmail
 from synapse_pangea_chat.email_invite.claim_by_email import ClaimByEmail
+from synapse_pangea_chat.email_invite.claim_hint import register_claim_hint
+from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
+    PATH as CLAIMED_COURSE_INVITATIONS_PATH,
+)
+from synapse_pangea_chat.email_invite.claimed_course_invitation_api import (
+    ClaimedCourseInvitationAPI,
+)
 from synapse_pangea_chat.email_invite.course_claim_emails import CourseClaimMailer
 from synapse_pangea_chat.email_invite.course_claim_notice import CourseClaimNotifier
-from synapse_pangea_chat.email_invite.course_claim_reminder import (
-    SendCourseClaimReminder,
-)
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
 from synapse_pangea_chat.email_invite.course_invitation_api import CourseInvitationAPI
 from synapse_pangea_chat.email_invite.course_missions import CourseMissionsReader
@@ -57,6 +63,16 @@ from synapse_pangea_chat.email_invite.instructor_invitations import (
 )
 from synapse_pangea_chat.email_invite.provision_course import CourseProvisioner
 from synapse_pangea_chat.email_invite.student_invitation_api import StudentInvitationAPI
+from synapse_pangea_chat.email_invite.teacher_invitations import (
+    PATH as TEACHER_INVITATIONS_PATH,
+)
+from synapse_pangea_chat.email_invite.teacher_invitations import (
+    RATE_LIMIT_ROUTE as TEACHER_INVITATIONS_RATE_LIMIT,
+)
+from synapse_pangea_chat.email_invite.teacher_invitations import (
+    TeacherInvitations,
+    TeacherInvitationsResource,
+)
 from synapse_pangea_chat.email_policy import EmailPolicy
 from synapse_pangea_chat.export_user_data import ExportUserData
 from synapse_pangea_chat.find_user_by_email import FindUserByEmail
@@ -75,16 +91,37 @@ from synapse_pangea_chat.moderation import ChatModeration, tier1_prefilter
 from synapse_pangea_chat.moderation import exempt as moderation_exempt
 from synapse_pangea_chat.moderation import refusal as moderation_refusal
 from synapse_pangea_chat.moderation import severity as moderation_severity
+from synapse_pangea_chat.moderation.log_safety import report_failure
+from synapse_pangea_chat.name_checks import configure_name_checks
+from synapse_pangea_chat.name_checks.hook import (
+    AUDITED_SYNAPSE_VERSION as NAME_CHECKS_AUDITED_SYNAPSE_VERSION,
+)
+from synapse_pangea_chat.name_checks.hook import (
+    DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS,
+)
+from synapse_pangea_chat.name_checks.hook import (
+    DEFAULT_REQUEST_TIMEOUT_SECONDS as NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS,
+)
+from synapse_pangea_chat.name_checks.rule import (
+    validate_score_limits as validate_name_score_limits,
+)
+from synapse_pangea_chat.name_checks.signup import SignupNameChecks
+from synapse_pangea_chat.name_checks.username_check import PATH as USERNAME_CHECK_PATH
+from synapse_pangea_chat.name_checks.username_check import UsernameCheck
 from synapse_pangea_chat.notice_delivery import (
     MISSED_MESSAGE_UNSUBSCRIBE_PATH,
+    ContactPreferences,
     DeliverNotice,
+    MintUnsubscribeLink,
     MissedMessageUnsubscribe,
     NoticeClick,
     NoticeUnsubscribe,
     OpenSessionNotice,
     PrepareNotice,
+    ReconcileNotices,
     RefusalStore,
 )
+from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.preview_with_code import (
     DEFAULT_PREVIEW_WITH_CODE_STATE_EVENT_TYPES,
     PreviewWithCode,
@@ -93,19 +130,35 @@ from synapse_pangea_chat.public_courses import PublicCourses
 from synapse_pangea_chat.public_courses.backfill_l2 import PublicCoursesL2Backfill
 from synapse_pangea_chat.quest_courses import register_quest_courses
 from synapse_pangea_chat.register_email import RegisterEmailRequestToken
+from synapse_pangea_chat.rejoin_as_member import RejoinAsMember
+from synapse_pangea_chat.remove_email_pusher import RemoveEmailPusher
 from synapse_pangea_chat.room_code import KnockWithCode, RequestRoomCode
 from synapse_pangea_chat.room_preview import (
     PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE,
     PANGEA_ACTIVITY_ROLE_STATE_EVENT_TYPE,
+    PANGEA_COURSE_MANAGEMENT_STATE_EVENT_TYPE,
+    PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE,
     PANGEA_COURSE_PLAN_STATE_EVENT_TYPE,
+    PANGEA_TEACHER_MODE_STATE_EVENT_TYPE,
     RoomPreview,
     invalidate_room_cache,
 )
 from synapse_pangea_chat.safety_incidents import register_safety_incidents
+from synapse_pangea_chat.scheduled_announcements import (
+    register_scheduled_announcements,
+)
 from synapse_pangea_chat.set_course_plan import SetCoursePlan
 from synapse_pangea_chat.stale_progress_guard import register_stale_progress_guard
 from synapse_pangea_chat.student_invitations import register_student_invitations
-from synapse_pangea_chat.student_invitations.rate_limits import parse_rate_limits
+from synapse_pangea_chat.student_invitations.rate_limits import (
+    limit_for,
+    parse_rate_limits,
+)
+from synapse_pangea_chat.student_invitations.rooms import (
+    ModuleCourseAdmins,
+    ModuleCourseRooms,
+)
+from synapse_pangea_chat.unread_counts import UnreadCounts
 from synapse_pangea_chat.user_activity import (
     CourseActivities,
     UserActivity,
@@ -337,6 +390,28 @@ def _validate_choreo_base_url(value: str) -> str:
     return raw
 
 
+#: Every key the `name_checks` block accepts.
+_NAME_CHECKS_KEYS = frozenset(
+    {
+        "enabled",
+        "require_synapse_version",
+        "refuse_on_full_word_list",
+        "record_self_harm_incidents",
+        "score_limits",
+        "request_timeout_seconds",
+        "names_check_timeout_seconds",
+    }
+)
+
+
+def _positive_seconds(block: dict, block_name: str, key: str, default: float) -> float:
+    """A positive number of seconds from a config block, or raise."""
+    value = block.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError(f'Config "{block_name}.{key}" must be a positive number')
+    return float(value)
+
+
 class PangeaChat:
     """
     Unified Pangea Chat module for Synapse.
@@ -355,6 +430,16 @@ class PangeaChat:
 
         # --- Delayed Push ---
         configure_delayed_push(config)
+
+        # --- Name checks ---
+        self.name_checker = configure_name_checks(config, api)
+        if self.name_checker is not None:
+            SignupNameChecks(api, self.name_checker).register()
+            # The Google sign-up username page's live check (only with checks on).
+            self._api.register_web_resource(
+                path=USERNAME_CHECK_PATH,
+                resource=UsernameCheck(api, self.name_checker),
+            )
 
         # --- Public Courses ---
         self.public_courses = PublicCourses(api, config)
@@ -417,7 +502,7 @@ class PangeaChat:
         )
 
         # --- Requested-course claim (shared by Room Code and Create Course Space) ---
-        # One store and one mailer: create_course_space records the requesting
+        # One store and one mailer: the v2 preparation records the requesting
         # address and sends the claim link; knock_with_code takes the claim and
         # sends the class link (knock-with-code.instructions.md).
         course_claim_store = CourseClaimStore(api._hs)
@@ -444,6 +529,10 @@ class PangeaChat:
         # and one resource serves the path, handing that read to it.
         self.student_invitations = register_student_invitations(
             api, config, base=StudentInvitationAPI(api, course_claim_store)
+        )
+        # Browse refuses a managed student while joining other courses is off.
+        self.public_courses.browse_refusal = (
+            self.student_invitations.controls.browse_refusal
         )
 
         # Registers its own sign-in and verified-address callbacks.
@@ -482,6 +571,37 @@ class PangeaChat:
                 api, config, course_claim_store, course_claim_store.invitations
             ),
         )
+        # A course admin's own teacher invitations (the dashboard's Add teachers):
+        # the same invitation, emailed by this module now or at the teacher's time.
+        teacher_invitations = TeacherInvitations(
+            api,
+            course_claim_store.invitations,
+            course_claim_store,
+            CourseInvitationAPI(
+                api,
+                config,
+                course_claim_store,
+                course_claim_store.invitations,
+                course_claim_mailer,
+                "reminder",
+            ),
+            ModuleCourseAdmins(api),
+            ModuleCourseRooms(api),
+        )
+        burst, seconds = limit_for(
+            config.student_invitation_rate_limits, TEACHER_INVITATIONS_RATE_LIMIT
+        )
+        api.register_web_resource(
+            path=TEACHER_INVITATIONS_PATH,
+            resource=TeacherInvitationsResource(
+                api,
+                teacher_invitations,
+                SlidingWindowRateLimiter(
+                    requests_per_burst=burst, burst_duration_seconds=seconds
+                ),
+            ),
+        )
+        teacher_invitations.start()
 
         # --- Room Code ---
 
@@ -507,28 +627,20 @@ class PangeaChat:
             resource=self.preview_with_code_resource,
         )
 
-        # --- Create Course Space ---
-        self.create_course_space_resource = CreateCourseSpace(
-            api, config, course_claim_store, course_claim_mailer
-        )
-        api.register_web_resource(
-            path="/_synapse/client/pangea/v1/create_course_space",
-            resource=self.create_course_space_resource,
-        )
-        self.send_course_claim_reminder_resource = SendCourseClaimReminder(
-            api, config, course_claim_store, course_claim_mailer
-        )
-        api.register_web_resource(
-            path="/_synapse/client/pangea/v1/send_course_claim_reminder",
-            resource=self.send_course_claim_reminder_resource,
-        )
-
         # --- Invite By Email ---
         self.invite_by_email_resource = InviteByEmail(api, config, course_claim_store)
         api.register_web_resource(
             path="/_synapse/client/pangea/v1/invite_by_email",
             resource=self.invite_by_email_resource,
         )
+        # The course invitations the caller claimed (the choreographer's
+        # promised-gift check reads it with the caller's own token).
+        api.register_web_resource(
+            path=CLAIMED_COURSE_INVITATIONS_PATH,
+            resource=ClaimedCourseInvitationAPI(api, course_claim_store.invitations),
+        )
+        # What the app shows a signed-out educator who opened a claim link.
+        register_claim_hint(api, config, course_claim_store.invitations)
         # Which invitations a course's students joined through (the dashboard
         # and the runner read it): served at `…/student_invitations` through
         # register_student_invitations above, which shares that path.
@@ -546,9 +658,24 @@ class PangeaChat:
             path="/_synapse/client/pangea/v1/delete_user",
             resource=self.delete_user_resource,
         )
+        # The only teacher of a course may not leave it, as she may not delete
+        # her account (#466).
+        self.only_teacher_leave = OnlyTeacherLeave(api)
+        # A role does not survive leaving a course: whoever comes back is
+        # lowered to what the join grants (rejoin_as_member). Once, on the
+        # main process, which sees every event: those it persists, and the
+        # rest through replication.
+        if api.worker_name is None:
+            self.rejoin_as_member = RejoinAsMember(api)
+
+        # --- Scheduled Announcements ---
+        # A person's waiting announcements are part of their data export.
+        scheduled_announcements = register_scheduled_announcements(api, config)
 
         # --- Export User Data ---
-        self.export_user_data_resource = ExportUserData(api, config)
+        self.export_user_data_resource = ExportUserData(
+            api, config, scheduled_announcements
+        )
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/export_user_data",
             resource=self.export_user_data_resource,
@@ -559,6 +686,12 @@ class PangeaChat:
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/find_user_by_email",
             resource=self.find_user_by_email_resource,
+        )
+
+        # --- Remove Email Pusher ---
+        self._api.register_web_resource(
+            path="/_synapse/client/pangea/v1/remove_email_pusher",
+            resource=RemoveEmailPusher(api, config),
         )
 
         # --- Set Course Plan ---
@@ -586,6 +719,11 @@ class PangeaChat:
         # the CMS content review (quest-courses.instructions.md).
         self.quest_courses = register_quest_courses(api, config, course_claim_store)
 
+        # --- Activity Usage ---
+        # Whether any session names an activity, and each activity's play and
+        # completion totals, read by the CMS (activity-usage.instructions.md).
+        self.activity_usage = register_activity_usage(api)
+
         # --- Course Member Emails ---
         # Registered only when enabled, so the path does not exist otherwise.
         if config.course_member_emails_enabled:
@@ -601,12 +739,27 @@ class PangeaChat:
         # runs only on the background-tasks instance, never in the send path.
         self.analytics_forward: Optional[AnalyticsForward] = None
         if config.analytics_forward is not None:
-            self.analytics_forward = AnalyticsForward(api, config.analytics_forward)
+            self.analytics_forward = AnalyticsForward(
+                api,
+                config.analytics_forward,
+                self.student_invitations.course_share,
+                # The bot that creates discussion rooms, as DiscussionRoom has it.
+                config.user_activity_notification_bot_user_id,
+            )
         else:
             logger.info(
                 "analytics_forward is not configured; the dashboard's Matrix "
                 "inputs are not forwarded"
             )
+            if config.moderation_tier1_enabled or config.moderation_tier2_enabled:
+                # Incidents are recorded but nothing carries them to the
+                # Safety page, which reads only the dashboard's copy.
+                report_failure(
+                    "safety.forward.unconfigured",
+                    "moderation is on but analytics_forward is not configured; "
+                    "no incident reaches the Safety page",
+                    level="warning",
+                )
 
         # --- Member Analytics Profiles ---
         self.member_analytics_profiles_resource = MemberAnalyticsProfiles(api, config)
@@ -615,10 +768,22 @@ class PangeaChat:
             resource=self.member_analytics_profiles_resource,
         )
 
+        # --- Unread Counts ---
+        self.unread_counts_resource = UnreadCounts(api)
+        self._api.register_web_resource(
+            path="/_synapse/client/pangea/v1/unread_counts",
+            resource=self.unread_counts_resource,
+        )
+
         # --- Safety page: reports and the incident read ---
         # Always registered: a report is recorded whether or not moderation is
-        # on, and the read is how a course admin sees both.
-        register_safety_incidents(api, config)
+        # on, and the read is how a course admin sees both. A report about a
+        # managed student also reaches their Protected courses.
+        register_safety_incidents(
+            api,
+            config,
+            managing_courses=self.student_invitations.controls.protected_courses,
+        )
 
         # --- User Activity ---
         # The route reads a table the module keeps (user-activity.instructions.md, "DB query strategy"):
@@ -672,7 +837,9 @@ class PangeaChat:
         )
 
         # --- Register Email ---
-        self.register_email_resource = RegisterEmailRequestToken(api, config)
+        self.register_email_resource = RegisterEmailRequestToken(
+            api, config, name_checker=self.name_checker
+        )
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/register/email/requestToken",
             resource=self.register_email_resource,
@@ -694,7 +861,9 @@ class PangeaChat:
 
         # --- Grant Instructor Analytics Access ---
         self.grant_instructor_analytics_access_resource = (
-            GrantInstructorAnalyticsAccess(api, config)
+            GrantInstructorAnalyticsAccess(
+                api, config, self.student_invitations.course_share
+            )
         )
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/grant_instructor_analytics_access",
@@ -773,15 +942,12 @@ class PangeaChat:
             path="/_synapse/client/pangea/v1/deliver_notice",
             resource=self.deliver_notice_resource,
         )
-        # Existing callers use these routes until their next deployment.
-        # Both names share the resource, including authentication and limits.
+        # Server admins finish the records scheduled notices left unfinished.
         self._api.register_web_resource(
-            path="/_synapse/client/pangea/v1/prepare_nudge",
-            resource=self.prepare_notice_resource,
-        )
-        self._api.register_web_resource(
-            path="/_synapse/client/pangea/v1/deliver_nudge",
-            resource=self.deliver_notice_resource,
+            path="/_synapse/client/pangea/v1/reconcile_notices",
+            resource=ReconcileNotices(
+                api, config, self.deliver_notice_resource.schedule
+            ),
         )
         self.notice_refusal_store = RefusalStore(api)
         self.notice_unsubscribe_resource = NoticeUnsubscribe(
@@ -790,6 +956,18 @@ class PangeaChat:
         self._api.register_web_resource(
             path="/_synapse/client/pangea/v1/unsubscribe",
             resource=self.notice_unsubscribe_resource,
+        )
+        # What the signed-in person refused as a CMS contact, for the app's
+        # email preferences, beside the account's own switches.
+        self._api.register_web_resource(
+            path="/_synapse/client/pangea/v1/contact_preferences",
+            resource=ContactPreferences(api, config),
+        )
+        # The same signed link, minted for account mail the engagement runner sends itself.
+        self.notice_unsubscribe_link_resource = MintUnsubscribeLink(api, config)
+        self._api.register_web_resource(
+            path="/_synapse/client/pangea/v1/notice_unsubscribe_link",
+            resource=self.notice_unsubscribe_link_resource,
         )
         if config.notice_missed_message_unsubscribe_enabled:
             # Module resources are attached after Synapse's own, so this
@@ -813,19 +991,27 @@ class PangeaChat:
         self.chat_moderation: Optional[ChatModeration] = None
         if config.moderation_tier1_enabled or config.moderation_tier2_enabled:
             self.chat_moderation = ChatModeration(api, config)
+            # A managed student's flags also reach their Protected courses.
+            self.chat_moderation.route_to_managing_courses(
+                self.student_invitations.controls.protected_courses
+            )
 
         # --- Limit User Directory ---
         if config.limit_user_directory_public_attribute_search_path is not None:
             # TODO(phase-out): Remove LimitUserDirectory spam-checker callback after
             # all clients are migrated to /_synapse/client/pangea/v1/user_directory/search.
             # Keeping both paths temporarily preserves backwards compatibility.
-            self.limit_user_directory = LimitUserDirectory(config, api)
+            self.limit_user_directory = LimitUserDirectory(
+                config, api, is_managed=self.student_invitations.controls.is_managed
+            )
 
         # --- User Directory Search ---
         if config.limit_user_directory_public_attribute_search_path is not None:
             # TODO(phase-out): Once migration is complete, make this endpoint the
             # only supported directory search path and delete legacy callback wiring.
-            self.user_directory_search_resource = UserDirectorySearch(api, config)
+            self.user_directory_search_resource = UserDirectorySearch(
+                api, config, ensure_managed_table=self.student_invitations.store.ensure
+            )
             self._api.register_web_resource(
                 path="/_synapse/client/pangea/v1/user_directory/search",
                 resource=self.user_directory_search_resource,
@@ -871,24 +1057,6 @@ class PangeaChat:
     @staticmethod
     def parse_config(config: Dict[str, Any]) -> PangeaChatConfig:
         config = dict(config)
-        for suffix in (
-            "email_enabled",
-            "suppress_notice_push_rules",
-            "token_secret",
-            "token_ttl_days",
-            "email_postal_address",
-            "public_requests_per_burst",
-            "public_burst_duration_seconds",
-        ):
-            legacy_key = f"nudge_{suffix}"
-            canonical_key = f"notice_{suffix}"
-            if legacy_key not in config:
-                continue
-            if canonical_key in config and config[canonical_key] != config[legacy_key]:
-                raise ValueError(
-                    f'Conflicting config keys "{legacy_key}" and "{canonical_key}"'
-                )
-            config[canonical_key] = config[legacy_key]
 
         # --- public_courses config ---
         public_courses_burst_duration_seconds = config.get(
@@ -908,15 +1076,6 @@ class PangeaChat:
         public_courses_backfill_l2 = config.get("public_courses_backfill_l2", False)
         if not isinstance(public_courses_backfill_l2, bool):
             raise ValueError('Config "public_courses_backfill_l2" must be a boolean')
-
-        central_course_admin_user_ids = config.get("central_course_admin_user_ids", [])
-        if not isinstance(central_course_admin_user_ids, list) or not all(
-            isinstance(u, str) and u.startswith("@") and ":" in u
-            for u in central_course_admin_user_ids
-        ):
-            raise ValueError(
-                "central_course_admin_user_ids must be a list of full Matrix user IDs"
-            )
 
         public_courses_cms_cache_ttl_seconds = config.get(
             "public_courses_cms_cache_ttl_seconds", 5
@@ -941,6 +1100,9 @@ class PangeaChat:
             PANGEA_COURSE_PLAN_STATE_EVENT_TYPE,
             PANGEA_ACTIVITY_PLAN_STATE_EVENT_TYPE,
             PANGEA_ACTIVITY_ROLE_STATE_EVENT_TYPE,
+            PANGEA_COURSE_MANAGEMENT_STATE_EVENT_TYPE,
+            PANGEA_COURSE_MISSIONS_STATE_EVENT_TYPE,
+            PANGEA_TEACHER_MODE_STATE_EVENT_TYPE,
         ]
         all_event_types = list(set(room_preview_state_event_types + pangea_types))
 
@@ -953,7 +1115,7 @@ class PangeaChat:
 
         # --- discussion_room config ---
         # Request limits are in the shared table (student_invitations/rate_limits.py).
-        discussion_room_capacity = config.get("discussion_room_capacity", 12)
+        discussion_room_capacity = config.get("discussion_room_capacity", 4)
         if (
             not isinstance(discussion_room_capacity, int)
             or isinstance(discussion_room_capacity, bool)
@@ -973,6 +1135,17 @@ class PangeaChat:
         knock_with_code_burst_duration_seconds = config.get(
             "knock_with_code_burst_duration_seconds", 60
         )
+        course_claim_response_hold_seconds = config.get(
+            "course_claim_response_hold_seconds", 5.0
+        )
+        if (
+            isinstance(course_claim_response_hold_seconds, bool)
+            or not isinstance(course_claim_response_hold_seconds, (int, float))
+            or not 0 <= course_claim_response_hold_seconds <= 15
+        ):
+            raise ValueError(
+                "course_claim_response_hold_seconds must be a number from 0 to 15"
+            )
 
         # --- preview_with_code config ---
         preview_with_code_requests_per_burst = config.get(
@@ -1198,6 +1371,28 @@ class PangeaChat:
                 "full Matrix user IDs"
             )
 
+        # --- remove_email_pusher config ---
+        remove_email_pusher_requests_per_burst = config.get(
+            "remove_email_pusher_requests_per_burst", 10
+        )
+        if (
+            not isinstance(remove_email_pusher_requests_per_burst, int)
+            or remove_email_pusher_requests_per_burst < 1
+        ):
+            raise ValueError(
+                "remove_email_pusher_requests_per_burst must be an integer >= 1"
+            )
+        remove_email_pusher_burst_duration_seconds = config.get(
+            "remove_email_pusher_burst_duration_seconds", 60
+        )
+        if (
+            not isinstance(remove_email_pusher_burst_duration_seconds, int)
+            or remove_email_pusher_burst_duration_seconds < 1
+        ):
+            raise ValueError(
+                "remove_email_pusher_burst_duration_seconds must be an integer >= 1"
+            )
+
         # --- course_member_emails config ---
         analytics_forward = parse_analytics_forward_config(
             config.get(ANALYTICS_FORWARD_CONFIG_KEY)
@@ -1414,6 +1609,16 @@ class PangeaChat:
         if not isinstance(blocked_join_gate_enabled, bool):
             raise ValueError('Config "blocked_join_gate_enabled" must be a boolean')
 
+        always_reachable = config.get("protected_courses_always_reachable", [])
+        if not isinstance(always_reachable, list) or not all(
+            isinstance(u, str) and u.startswith("@") and ":" in u
+            for u in always_reachable
+        ):
+            raise ValueError(
+                "protected_courses_always_reachable must be a list of full Matrix"
+                " user IDs"
+            )
+
         course_default_chats_enabled = config.get("course_default_chats_enabled", True)
         if not isinstance(course_default_chats_enabled, bool):
             raise ValueError('Config "course_default_chats_enabled" must be a boolean')
@@ -1561,9 +1766,7 @@ class PangeaChat:
                 moderation_exempt.legacy_key_error(
                     [str(value) for value in legacy_exempt]
                     if isinstance(legacy_exempt, (list, tuple))
-                    else []
-                    if legacy_exempt is None
-                    else [str(legacy_exempt)]
+                    else [] if legacy_exempt is None else [str(legacy_exempt)]
                 )
             )
 
@@ -1704,6 +1907,84 @@ class PangeaChat:
                 "would shorten the first cooldown rather than cap the last"
             )
 
+        # --- name_checks config (client#10023) ---
+        name_checks = config.get("name_checks", {})
+        if name_checks is None:
+            name_checks = {}
+        if not isinstance(name_checks, dict):
+            raise ValueError('Config "name_checks" must be an object')
+        # Unknown keys are refused for the same reason moderation's are: a
+        # misspelt switch would otherwise leave names unchecked in silence.
+        unknown_name_check_keys = sorted(set(name_checks) - _NAME_CHECKS_KEYS)
+        if unknown_name_check_keys:
+            raise ValueError(
+                f'Config "name_checks" has unknown keys {unknown_name_check_keys}'
+            )
+        name_checks_enabled = name_checks.get("enabled", False)
+        if not isinstance(name_checks_enabled, bool):
+            raise ValueError('Config "name_checks.enabled" must be a boolean')
+        name_checks_require_synapse_version = name_checks.get(
+            "require_synapse_version", NAME_CHECKS_AUDITED_SYNAPSE_VERSION
+        )
+        if (
+            not isinstance(name_checks_require_synapse_version, str)
+            or not name_checks_require_synapse_version.strip()
+        ):
+            raise ValueError(
+                'Config "name_checks.require_synapse_version" must be a '
+                "non-empty string"
+            )
+        name_checks_refuse_on_full_word_list = name_checks.get(
+            "refuse_on_full_word_list", True
+        )
+        if not isinstance(name_checks_refuse_on_full_word_list, bool):
+            raise ValueError(
+                'Config "name_checks.refuse_on_full_word_list" must be a boolean'
+            )
+        # Off until the dashboard accepts a name incident: until then the
+        # ingest refuses it, and one open refusal stops every course's Safety
+        # page from reading as up to date (synapse-pangea-chat#455).
+        name_checks_record_self_harm_incidents = name_checks.get(
+            "record_self_harm_incidents", False
+        )
+        if not isinstance(name_checks_record_self_harm_incidents, bool):
+            raise ValueError(
+                'Config "name_checks.record_self_harm_incidents" must be a boolean'
+            )
+        name_checks_score_limits = validate_name_score_limits(
+            name_checks.get("score_limits", None)
+        )
+        name_checks_request_timeout_seconds = _positive_seconds(
+            name_checks,
+            "name_checks",
+            "request_timeout_seconds",
+            NAME_CHECKS_DEFAULT_TIMEOUT_SECONDS,
+        )
+        name_checks_names_check_timeout_seconds = _positive_seconds(
+            name_checks,
+            "name_checks",
+            "names_check_timeout_seconds",
+            NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS,
+        )
+        if name_checks_enabled:
+            # The check calls the moderation service chat uses; refuse a
+            # half-configured one at startup rather than saving every name
+            # unverified later.
+            if (
+                not isinstance(moderation_choreo_base_url, str)
+                or not moderation_choreo_base_url.strip()
+                or not isinstance(moderation_choreo_access_token, str)
+                or not moderation_choreo_access_token.strip()
+            ):
+                raise ValueError(
+                    'Config "name_checks.enabled" needs '
+                    "moderation.choreo_base_url and "
+                    "moderation.choreo_access_token"
+                )
+            moderation_choreo_base_url = _validate_choreo_base_url(
+                moderation_choreo_base_url
+            )
+
         student_invitation_rate_limits = parse_rate_limits(config)
 
         # --- lti config ---
@@ -1727,7 +2008,6 @@ class PangeaChat:
             course_plan_state_event_type=course_plan_state_event_type,
             public_courses_cms_cache_ttl_seconds=public_courses_cms_cache_ttl_seconds,
             public_courses_backfill_l2=public_courses_backfill_l2,
-            central_course_admin_user_ids=central_course_admin_user_ids,
             room_preview_state_event_types=all_event_types,
             room_preview_burst_duration_seconds=room_preview_burst_duration_seconds,
             room_preview_requests_per_burst=room_preview_requests_per_burst,
@@ -1735,6 +2015,9 @@ class PangeaChat:
             discussion_room_choreo_base_url=discussion_room_choreo_base_url,
             knock_with_code_requests_per_burst=knock_with_code_requests_per_burst,
             knock_with_code_burst_duration_seconds=knock_with_code_burst_duration_seconds,
+            course_claim_response_hold_seconds=float(
+                course_claim_response_hold_seconds
+            ),
             preview_with_code_requests_per_burst=preview_with_code_requests_per_burst,
             preview_with_code_burst_duration_seconds=preview_with_code_burst_duration_seconds,
             preview_with_code_state_event_types=preview_with_code_state_event_types,
@@ -1765,6 +2048,8 @@ class PangeaChat:
             find_user_by_email_requests_per_burst=find_user_by_email_requests_per_burst,
             find_user_by_email_burst_duration_seconds=find_user_by_email_burst_duration_seconds,
             find_user_by_email_rate_limit_exempt_user_ids=find_user_by_email_rate_limit_exempt_user_ids,
+            remove_email_pusher_requests_per_burst=remove_email_pusher_requests_per_burst,
+            remove_email_pusher_burst_duration_seconds=remove_email_pusher_burst_duration_seconds,
             course_member_emails_enabled=course_member_emails_enabled,
             analytics_forward=analytics_forward,
             course_member_emails_requests_per_burst=course_member_emails_requests_per_burst,
@@ -1817,7 +2102,19 @@ class PangeaChat:
             delayed_push_delay_ms=delayed_push_delay_ms,
             delayed_push_max_delay_ms=delayed_push_max_delay_ms,
             delayed_push_require_synapse_version=delayed_push_require_synapse_version,
+            name_checks_enabled=name_checks_enabled,
+            name_checks_require_synapse_version=name_checks_require_synapse_version,
+            name_checks_refuse_on_full_word_list=name_checks_refuse_on_full_word_list,
+            name_checks_record_self_harm_incidents=(
+                name_checks_record_self_harm_incidents
+            ),
+            name_checks_score_limits=name_checks_score_limits,
+            name_checks_request_timeout_seconds=name_checks_request_timeout_seconds,
+            name_checks_names_check_timeout_seconds=(
+                name_checks_names_check_timeout_seconds
+            ),
             blocked_join_gate_enabled=blocked_join_gate_enabled,
+            protected_courses_always_reachable=always_reachable,
             course_default_chats_enabled=course_default_chats_enabled,
             course_session_admins_enabled=course_session_admins_enabled,
             moderation_tier1_enabled=moderation_tier1_enabled,

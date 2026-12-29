@@ -33,9 +33,9 @@ def _existing_room(
 ) -> ExistingDirectRoom:
     return ExistingDirectRoom(
         room_id=ROOM_ID,
-        first_user_direct=alice_direct
-        if alice_direct is not None
-        else {BOB: [ROOM_ID]},
+        first_user_direct=(
+            alice_direct if alice_direct is not None else {BOB: [ROOM_ID]}
+        ),
         second_user_direct=bob_direct if bob_direct is not None else {ALICE: [ROOM_ID]},
     )
 

@@ -1,12 +1,13 @@
-"""A course admin reads the sign-in email of each student in their course.
+"""A course admin reads the sign-in email of each member of their course.
 
 ``POST /_synapse/client/pangea/v1/course_member_emails`` with ``{"room_id"}``
 and the caller's own Matrix token.
 
 Only a course admin (power level 100 in the course space) may call it, and it
-answers only for members whose current membership is ``join``: a student who
-leaves drops out on the next call. The caller, bots, and other course admins
-are never listed. Members with no bound email are omitted from the response.
+answers only for members whose current membership is ``join``: a member who
+leaves drops out on the next call. Course admins, the caller included, are
+listed like students; bots never are. Members with no bound email are omitted
+from the response.
 
 Every refusal a caller could use to learn something about a room it is not in
 (unknown room, not a member, not a space, not an admin) is the same 403 with
@@ -31,17 +32,17 @@ from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from synapse.types import RoomID
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.course_member_emails.is_rate_limited import is_rate_limited
 from synapse_pangea_chat.course_member_emails.members import (
     COURSE_ADMIN_POWER_LEVEL,
     effective_power_levels,
     pick_email_per_user,
     visible_member_ids,
 )
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
+from synapse_pangea_chat.matrix_ids import is_valid_room_id
+from synapse_pangea_chat.rate_limit import is_rate_limited
+from synapse_pangea_chat.request_body import extract_body_json
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -77,7 +78,7 @@ class CourseMemberEmails(Resource):
             requester = await self._auth.get_user_by_req(request)
             caller_id = requester.user.to_string()
 
-            if is_rate_limited(caller_id, self._config):
+            if is_rate_limited("course_member_emails", caller_id, self._config):
                 respond_with_json(
                     request,
                     429,
@@ -97,7 +98,7 @@ class CourseMemberEmails(Resource):
                 return
 
             room_id = body.get("room_id")
-            if not isinstance(room_id, str) or not _is_valid_room_id(room_id):
+            if not isinstance(room_id, str) or not is_valid_room_id(room_id):
                 respond_with_json(
                     request,
                     400,
@@ -189,19 +190,14 @@ class CourseMemberEmails(Resource):
 
         power_event = state.get((EventTypes.PowerLevels, ""))
         levels = effective_power_levels(
-            [*joined, caller_id],
+            [caller_id],
             power_event.content if power_event is not None else None,
             creators,
         )
         if levels[caller_id] < COURSE_ADMIN_POWER_LEVEL:
             return None
 
-        return visible_member_ids(
-            joined_member_ids=joined,
-            power_levels=levels,
-            caller_id=caller_id,
-            is_mine=self._api.is_mine,
-        )
+        return visible_member_ids(joined_member_ids=joined, is_mine=self._api.is_mine)
 
     async def _emails_for(self, user_ids: List[str]) -> Dict[str, str]:
         if not user_ids:
@@ -217,12 +213,3 @@ class CourseMemberEmails(Resource):
         return pick_email_per_user(
             {"user_id": row[0], "address": row[1], "added_at": row[2]} for row in rows
         )
-
-
-def _is_valid_room_id(room_id: str) -> bool:
-    try:
-        RoomID.from_string(room_id)
-    # silent-ok: validation only - the caller answers 400 for an invalid id
-    except Exception:
-        return False
-    return True

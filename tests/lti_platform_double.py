@@ -271,9 +271,9 @@ class HttpsPlatformServer:
                 members = server.nrps_pages[page - 1] if server.nrps_pages else []
                 headers = {}
                 if page < len(server.nrps_pages):
-                    headers[
-                        "Link"
-                    ] = f'<{server.base_url}/nrps?page={page + 1}>; rel="next"'
+                    headers["Link"] = (
+                        f'<{server.base_url}/nrps?page={page + 1}>; rel="next"'
+                    )
                 self._json(
                     200,
                     {

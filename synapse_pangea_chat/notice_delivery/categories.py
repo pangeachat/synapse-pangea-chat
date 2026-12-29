@@ -48,7 +48,6 @@ DELIVERABLE_CATEGORIES: FrozenSet[str] = NUDGE_CATEGORIES | frozenset(
 )
 
 SOURCE_UNSUBSCRIBE_LINK = "unsubscribe_link"
-SOURCE_APP = "app"
 
 
 @attr.s(auto_attribs=True, frozen=True)

@@ -37,7 +37,6 @@ from synapse_pangea_chat.lti.store import LtiStore, Platform
 from synapse_pangea_chat.lti.validation import (
     LaunchRejected,
     read_header,
-    require_connect_role,
     role_path,
     verify_launch,
 )
@@ -405,36 +404,6 @@ class RolePathTests(unittest.TestCase):
             [INSTRUCTOR + "x"],
         ):
             self.assertEqual(role_path(roles), "learner", roles)
-
-    def test_learner_launch_cannot_start_or_complete_a_connect(self):
-        double = PlatformDouble(issuer=ISSUER)
-        token = double.sign(double.claims(nonce="n", launch_url=LAUNCH_URL))
-        launch = verify_launch(
-            token,
-            platform=_platform(),
-            key=_pyjwk(double),
-            expected_nonce="n",
-            known_deployments=frozenset({"deployment-1"}),
-            launch_url=LAUNCH_URL,
-        )
-        with self.assertRaises(LaunchRejected) as caught:
-            require_connect_role(launch)
-        self.assertEqual(caught.exception.code, "not_instructor")
-
-    def test_instructor_launch_may_connect(self):
-        double = PlatformDouble(issuer=ISSUER)
-        token = double.sign(
-            double.claims(nonce="n", launch_url=LAUNCH_URL, roles=[INSTRUCTOR])
-        )
-        launch = verify_launch(
-            token,
-            platform=_platform(),
-            key=_pyjwk(double),
-            expected_nonce="n",
-            known_deployments=frozenset({"deployment-1"}),
-            launch_url=LAUNCH_URL,
-        )
-        self.assertIs(require_connect_role(launch), launch)
 
 
 class ToolKeyConfigTests(unittest.TestCase):

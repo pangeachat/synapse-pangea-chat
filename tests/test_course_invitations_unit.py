@@ -1,4 +1,5 @@
 """Persistence contracts across retries and reconstructed module instances."""
+
 import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,6 +9,7 @@ from twisted.mail.smtp import SMTPDeliveryError
 
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
 from synapse_pangea_chat.email_invite.course_invitation_api import CourseInvitationAPI
+from tests import notice_cms_stub
 from tests.moderation_doubles import DbPoolDouble
 
 
@@ -103,6 +105,145 @@ class TestInvitations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.claims.outstanding_notices(200), [])
         self.assertIsNotNone(await self.store.for_code("ABC2DEF"))
         self.assertTrue(await self.claims.code_in_use("abc2def"))
+
+    async def _share_kit(self, ident):
+        status = await self.store.status(ident)
+        self.assertNotIn("@school.example", json.dumps(status))
+        return status["share_kit_sent_at_ms"], status["share_kit_attempts"]
+
+    async def test_status_says_when_the_share_kit_was_sent_and_in_how_many_attempts(
+        self,
+    ):
+        self.assertEqual(await self._share_kit(self.ident), (None, 0))
+        await self.store.reserve_creation(self.ident, "@teacher:x")
+        await self.store.associate(self.ident, "@teacher:x", "!room:x")
+        await self.store.complete(self.ident, "@teacher:x", "!room:x", 10)
+        # Owed, then tried and not known to be sent: a claim is never a send.
+        self.assertEqual(await self._share_kit(self.ident), (None, 0))
+        await self.claims.reserve_notice("!room:x", "@teacher:x", 12, 100)
+        self.assertEqual(await self._share_kit(self.ident), (None, 1))
+        # The first send timed out and the retry was accepted.
+        await self.claims.reserve_notice("!room:x", "@teacher:x", 200, 100)
+        await self.claims.mark_notice_sent("!room:x", "@teacher:x", 210)
+        self.assertEqual(await self._share_kit(self.ident), (210, 2))
+        # Revoking a claimed invitation takes back no email.
+        await self.store.revoke(self.ident)
+        self.assertEqual((await self.store.status(self.ident))["status"], "revoked")
+        self.assertEqual(await self._share_kit(self.ident), (210, 2))
+
+    async def test_an_instructor_invitation_never_reports_the_courses_share_kit(self):
+        await self.store.reserve_creation(self.ident, "@teacher:x")
+        await self.store.associate(self.ident, "@teacher:x", "!room:x")
+        await self.store.complete(self.ident, "@teacher:x", "!room:x", 10)
+        await self.claims.reserve_notice("!room:x", "@teacher:x", 12, 100)
+        await self.claims.mark_notice_sent("!room:x", "@teacher:x", 14)
+        instructor, _ = await self.store.prepare(
+            "@operator:x",
+            "instructor-1",
+            {"kind": "instructor", "course_plan_id": "quest", "title": "Course"},
+            "colleague@school.example",
+            "mno4pqr",
+            2,
+            room_id="!room:x",
+        )
+        await self.store.reserve_creation(instructor, "@colleague:x")
+        await self.store.associate(instructor, "@colleague:x", "!room:x")
+        await self.store.complete_instructor(instructor, "@colleague:x", "!room:x", 15)
+        self.assertEqual(await self._share_kit(instructor), (None, 0))
+
+    async def test_a_room_backed_claims_status_reports_its_share_kit_too(self):
+        await self.claims.record("!old:x", "teacher@school.example", "l3gacy1", 1)
+        await self.claims.claim("!old:x", "@teacher:x", 2)
+        await self.claims.mark_promoted("!old:x", "@teacher:x", 3)
+        await self.claims.reserve_notice("!old:x", "@teacher:x", 4, 100)
+        status = await self.claims.status("!old:x")
+        self.assertEqual(
+            (status["share_kit_sent_at_ms"], status["share_kit_attempts"]), (None, 1)
+        )
+        await self.claims.mark_notice_sent("!old:x", "@teacher:x", 5)
+        status = await self.claims.status("!old:x")
+        self.assertEqual(
+            (status["share_kit_sent_at_ms"], status["share_kit_attempts"]), (5, 1)
+        )
+
+    async def test_claimed_by_lists_only_the_callers_completed_course_claims(self):
+        self.assertEqual(await self.store.claimed_by("@teacher:x"), [])
+        await self.store.reserve_creation(self.ident, "@teacher:x")
+        # A claim still creating its course is not yet a claim.
+        self.assertEqual(await self.store.claimed_by("@teacher:x"), [])
+        await self.store.associate(self.ident, "@teacher:x", "!room:x")
+        await self.store.complete(self.ident, "@teacher:x", "!room:x", 10)
+        self.assertEqual(
+            await self.store.claimed_by("@teacher:x"),
+            [
+                {
+                    "invitation_id": self.ident,
+                    "room_id": "!room:x",
+                    "completed_at_ms": 10,
+                    "request_key": "request-1",
+                }
+            ],
+        )
+        self.assertEqual(await self.store.claimed_by("@other:x"), [])
+        # An additional-instructor claim into an existing course is not a course claim.
+        instructor, _ = await self.store.prepare(
+            "@operator:x",
+            "instructor-claimed",
+            {"kind": "instructor", "course_plan_id": "quest", "title": "Course"},
+            "colleague@school.example",
+            "mno4pqr",
+            2,
+            room_id="!room:x",
+        )
+        await self.store.reserve_creation(instructor, "@colleague:x")
+        await self.store.associate(instructor, "@colleague:x", "!room:x")
+        await self.store.complete_instructor(instructor, "@colleague:x", "!room:x", 11)
+        self.assertEqual(await self.store.claimed_by("@colleague:x"), [])
+        # A course invitation revoked after its claim no longer counts.
+        await self.store.revoke(self.ident)
+        self.assertEqual(await self.store.claimed_by("@teacher:x"), [])
+
+    async def test_a_request_key_that_could_hold_an_address_is_not_returned(self):
+        keyed, _ = await self.store.prepare(
+            "@operator:x",
+            "conference:someone@school.example",
+            self.spec,
+            "other@school.example",
+            "stu5vwx",
+            3,
+        )
+        await self.store.reserve_creation(keyed, "@claimant:x")
+        await self.store.associate(keyed, "@claimant:x", "!keyed:x")
+        await self.store.complete(keyed, "@claimant:x", "!keyed:x", 12)
+        [row] = await self.store.claimed_by("@claimant:x")
+        self.assertEqual(row["invitation_id"], keyed)
+        self.assertIsNone(row["request_key"])
+
+    async def test_a_delivery_address_redirects_mail_but_not_the_claim_identity(self):
+        """A corrected address (#936): later mail and the share kit go there, while
+        the requesting address stays the one an account claims by without a link."""
+        self.assertEqual(
+            await self.store.delivery_address(self.ident), "teacher@school.example"
+        )
+        self.assertTrue(
+            await self.store.set_delivery_address(self.ident, "new@school.example")
+        )
+        self.assertEqual(
+            await self.store.delivery_address(self.ident), "new@school.example"
+        )
+        self.assertEqual(
+            (await self.store.get(self.ident))["requested_email"],
+            "teacher@school.example",
+        )
+        await self.store.reserve_creation(self.ident, "@teacher:x")
+        await self.store.associate(self.ident, "@teacher:x", "!room:x")
+        self.assertFalse(
+            await self.store.set_delivery_address(self.ident, "late@school.example")
+        )
+        await self.store.complete(self.ident, "@teacher:x", "!room:x", 10)
+        reservation = await self.claims.reserve_notice("!room:x", "@teacher:x", 12, 100)
+        self.assertEqual(reservation.requested_email, "new@school.example")
+        self.assertIsNone(await self.store.delivery_address(self.ident))
 
     async def test_delivery_audit_is_private_and_ambiguous_attempt_survives_restart(
         self,
@@ -368,10 +509,22 @@ class TestCoursePlanReplacement(unittest.IsolatedAsyncioTestCase):
         )
         result = await self.resource.replace("@operator:x", self.body())
         request, operator = self.room_plan.apply.await_args.args
-        # A plan replacement never replaces a list in place (no event named).
+        # A plan replacement never replaces a list in place (no event named),
+        # so it neither keeps progress, follows a teacher's list nor restores.
         self.assertEqual(
             tuple(request),
-            ("!room:x", "quest-2", "quest", "Tailored", "Text", False, None),
+            (
+                "!room:x",
+                "quest-2",
+                "quest",
+                "Tailored",
+                "Text",
+                False,
+                None,
+                False,
+                False,
+                None,
+            ),
         )
         self.assertEqual(operator, "@operator:x")
         self.assertEqual(result["course_plan_id"], "quest-2")
@@ -532,3 +685,11 @@ class TestCoursePlanReplacement(unittest.IsolatedAsyncioTestCase):
             room_id="!room:x",
         )
         self.assertIsNone((await self.store.status(ident))["course_plan_id"])
+
+
+def setUpModule() -> None:
+    notice_cms_stub.start()
+
+
+def tearDownModule() -> None:
+    notice_cms_stub.stop()

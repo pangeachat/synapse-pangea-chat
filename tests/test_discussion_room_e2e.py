@@ -1,4 +1,4 @@
-"""Discussion rooms on a real homeserver: placement in rooms of 12, the room
+"""Discussion rooms on a real homeserver: placement in rooms of 4, the room
 the bot sets up, ending and reopening a seat, who is refused, and the rooms
 placement never uses.
 
@@ -150,11 +150,9 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
         self,
         teacher_token: str,
         plan: Optional[Dict[str, Any]] = None,
-        member_events: Tuple[str, ...] = (),
     ) -> str:
         """A course space as production has it: any member may link a child,
-        and its quest named in pangea.course_plan. ``member_events`` are
-        further state any member may write."""
+        and its quest named in pangea.course_plan."""
         response = requests.post(
             self._url("/_matrix/client/v3/createRoom"),
             headers=self._headers(teacher_token),
@@ -162,12 +160,7 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
                 "preset": "public_chat",
                 "visibility": "private",
                 "creation_content": {"type": "m.space"},
-                "power_level_content_override": {
-                    "events": {
-                        "m.space.child": 0,
-                        **{event_type: 0 for event_type in member_events},
-                    }
-                },
+                "power_level_content_override": {"events": {"m.space.child": 0}},
                 "initial_state": [
                     {
                         "type": "pangea.course_plan",
@@ -300,12 +293,12 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
 
     # -- tests ----------------------------------------------------------------------
 
-    async def test_thirteen_at_once_fill_rooms_of_twelve_and_one(self):
+    async def test_five_at_once_fill_rooms_of_four_and_one(self):
         teacher, course_id, activity_id = await self._setting()
-        students = await self._students(course_id, 13)
+        students = await self._students(course_id, 5)
         by_user = dict(students)
 
-        with ThreadPoolExecutor(max_workers=13) as pool:
+        with ThreadPoolExecutor(max_workers=5) as pool:
             responses = list(
                 pool.map(lambda s: self._place(s[1], course_id, activity_id), students)
             )
@@ -313,12 +306,12 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
             self.assertEqual(response.status_code, 200, response.text)
         answers = [r.json() for r in responses]
         sizes = Counter(answer["room_id"] for answer in answers)
-        self.assertEqual(sorted(sizes.values()), [1, 12])
+        self.assertEqual(sorted(sizes.values()), [1, 4])
         self.assertEqual(sum(answer["created"] for answer in answers), 2)
 
         # One seat each, keyed by student, in the room each was placed in;
         # everyone joined.
-        full_room = next(room for room, n in sizes.items() if n == 12)
+        full_room = next(room for room, n in sizes.items() if n == 4)
         for room_id in sizes:
             placed = {
                 u for (u, _), a in zip(students, answers) if a["room_id"] == room_id
@@ -357,7 +350,7 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
         ]
         self.assertEqual(
             self._preview(newcomer_token, course_id, activity_id),
-            {"room_id": full_room, "students": 11, "joined": False},
+            {"room_id": full_room, "students": 3, "joined": False},
         )
         self.assertEqual(
             self._placed(newcomer_token, course_id, activity_id)["room_id"], full_room
@@ -366,7 +359,7 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
             self._placed(by_user[leaver], course_id, activity_id)["room_id"], full_room
         )
         self.assertEqual(self._membership(full_room, leaver), "join")
-        self.assertEqual(len(self._seats(full_room)), 13)
+        self.assertEqual(len(self._seats(full_room)), 5)
 
     async def test_preview_and_an_admin_who_taps_join(self):
         (teacher_id, teacher_token), course_id, activity_id = await self._setting()
@@ -394,7 +387,7 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
 
     async def test_the_room_the_bot_sets_up(self):
         (teacher_id, teacher_token), course_id, activity_id = await self._setting()
-        ((s1, s1_token), (s2, _)) = await self._students(course_id, 2)
+        (s1, s1_token), (s2, _) = await self._students(course_id, 2)
         answer = self._placed(s1_token, course_id, activity_id)
         self.assertTrue(answer["created"])
         room_id = answer["room_id"]
@@ -419,6 +412,8 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
                 "version_id": VERSION,
                 "source_course_id": course_id,
                 "mode": "discussion",
+                "goal_xp": 50,
+                "can_do_id": MISSION,
             },
         )
         self.assertEqual(state[(ROLES, "")]["sender"], BOT)
@@ -675,17 +670,15 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
         in_quest = self._discussion("in-quest")
         self.assertEqual(self._place(older_token, older, in_quest).status_code, 200)
 
-        # A Mission the quest does not carry is the course's once a course
-        # admin's own Can-Do list adds it, and never because a student's does.
-        course_id = self._course(
-            teacher_token, member_events=("pangea.course_missions",)
-        )
+        # A Mission the quest does not carry is the course's once its own
+        # Can-Do list adds it, which a student cannot write.
+        course_id = self._course(teacher_token)
         ((_, token),) = await self._students(course_id, 1)
         added = self._discussion("added", learningObjectiveRefs=["lo-added"])
         self.assertEqual(self._place(token, course_id, added).status_code, 404)
 
-        def write_copy(writer_token: str) -> None:
-            response = requests.put(
+        def write_copy(writer_token: str) -> int:
+            return requests.put(
                 self._room_url(course_id, "state/pangea.course_missions/"),
                 headers=self._headers(writer_token),
                 json={
@@ -697,12 +690,11 @@ class TestDiscussionRoomE2E(BaseSynapseE2ETest):
                     ],
                 },
                 timeout=10,
-            )
-            self.assertEqual(response.status_code, 200, response.text)
+            ).status_code
 
-        write_copy(token)
+        self.assertEqual(write_copy(token), 403)
         self.assertEqual(self._place(token, course_id, added).status_code, 404)
-        write_copy(teacher_token)
+        self.assertEqual(write_copy(teacher_token), 200)
         self.assertEqual(self._place(token, course_id, added).status_code, 200)
 
     async def test_a_cms_that_is_down_or_slow_answers_502(self):

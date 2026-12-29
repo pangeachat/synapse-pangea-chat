@@ -330,6 +330,74 @@ class TestUserActivityE2E(_RefreshOnRead, BaseSynapseE2ETest):
         exclude_activity_ids = [a["room_id"] for a in exclude_data["activities"]]
         self.assertIn(activity_room_id, exclude_activity_ids)
 
+    async def test_user_courses_leaves_out_a_course_the_user_left(self):
+        """A course is listed while the user is in it, and not after they
+        leave. The course they are still in stays, and a rejoin lists it again."""
+        await self.homeserver()
+        _, admin_token = await self.new_user("courses_admin", admin=True)
+        learner_id, learner_token = await self.new_user("courses_leaver")
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        learner_headers = {"Authorization": f"Bearer {learner_token}"}
+
+        def create_course(name: str) -> str:
+            response = requests.post(
+                f"{self.server_url}/_matrix/client/v3/createRoom",
+                json={
+                    "visibility": "public",
+                    "preset": "public_chat",
+                    "creation_content": {"type": "m.space"},
+                    "initial_state": [
+                        {
+                            "type": "pangea.course_plan",
+                            "state_key": "",
+                            "content": {"uuid": f"plan-{name}"},
+                        }
+                    ],
+                    "name": name,
+                },
+                headers=admin_headers,
+                timeout=30,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["room_id"]
+
+        def membership(action: str, room_id: str) -> None:
+            response = requests.post(
+                f"{self.server_url}/_matrix/client/v3/rooms/{room_id}/{action}",
+                json={},
+                headers=learner_headers,
+                timeout=30,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+        def listed() -> dict:
+            response = requests.get(
+                f"{self.server_url}/_synapse/client/pangea/v1/user_courses",
+                params={"user_id": learner_id},
+                headers=admin_headers,
+                timeout=30,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        kept = create_course("Kept Course")
+        left = create_course("Left Course")
+        membership("join", kept)
+        membership("join", left)
+        data = listed()
+        self.assertEqual({doc["room_id"] for doc in data["docs"]}, {kept, left})
+        self.assertEqual(data["totalDocs"], 2)
+
+        membership("leave", left)
+        data = listed()
+        self.assertEqual([doc["room_id"] for doc in data["docs"]], [kept])
+        self.assertEqual(data["totalDocs"], 1)
+
+        membership("join", left)
+        data = listed()
+        self.assertEqual({doc["room_id"] for doc in data["docs"]}, {kept, left})
+        self.assertEqual(data["totalDocs"], 2)
+
     async def test_user_activity_unauthorized(self):
         """Requests without auth should get 401."""
         await self.homeserver()

@@ -9,6 +9,7 @@ set -e
 files=(
   "synapse_pangea_chat"
   "tests"
+  "scripts"
 )
 
 # Print out the commands being run

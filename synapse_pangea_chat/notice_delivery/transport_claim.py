@@ -38,8 +38,7 @@ class TransportClaims:
         def create(txn):
             if isinstance(self._db.engine, PostgresEngine):
                 txn.execute("SELECT pg_advisory_xact_lock(741882937)")
-            txn.execute(
-                f"""CREATE TABLE IF NOT EXISTS {TABLE} (
+            txn.execute(f"""CREATE TABLE IF NOT EXISTS {TABLE} (
                 record_id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
                 fingerprint TEXT NOT NULL,
@@ -47,8 +46,7 @@ class TransportClaims:
                 notice_event_id TEXT,
                 claimed_at_ms BIGINT NOT NULL,
                 result TEXT
-            )"""
-            )
+            )""")
 
         await self._db.runInteraction("notice_transport_claim_schema", create)
         self._ready = True

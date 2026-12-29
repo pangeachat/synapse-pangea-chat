@@ -9,14 +9,13 @@ public and limited per client IP.
 
 Order of checks, as ``course_member_emails``: token (401), rate limit (429),
 input (400), course admin (403), then the route. Emails travel only in POST
-bodies and in responses to course admins; unauthenticated answers carry the
-masked hint only. Nothing here logs an address, or a request body, or an
-exception's message.
+bodies, in responses to course admins, and in ``hint``'s answer to whoever
+holds a live invitation's id. Nothing here logs an address, or a request body,
+or an exception's message.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import secrets
@@ -26,6 +25,7 @@ from typing import (
     Callable,
     Dict,
     List,
+    NamedTuple,
     Optional,
     Protocol,
     Tuple,
@@ -42,13 +42,17 @@ from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
-from synapse.types import RoomID
+from synapse.types import Requester, RoomID
 from synapse.util.threepids import validate_email
 from twisted.internet.error import ConnectError, DNSLookupError
 from twisted.mail.smtp import SMTPClientError, SMTPConnectError, SMTPDeliveryError
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat import request_body
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
+from synapse_pangea_chat.protected_refusal import refusal_body
+from synapse_pangea_chat.sentry_capture import capture_throttled
+from synapse_pangea_chat.smtp_refusal import recipient_refused
 from synapse_pangea_chat.student_invitations.accounts import Accounts, email_key
 from synapse_pangea_chat.student_invitations.approvals import Approvals
 from synapse_pangea_chat.student_invitations.claim import (
@@ -62,7 +66,7 @@ from synapse_pangea_chat.student_invitations.hint_lookup import (
     mask_email,
     plausible_id,
 )
-from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.report import log_id, report_failure
 from synapse_pangea_chat.student_invitations.store import (
     ALREADY_CLAIMED_IN_COURSE,
     CLAIMED,
@@ -79,6 +83,9 @@ logger = logging.getLogger("synapse.module.synapse_pangea_chat.student_invitatio
 PREFIX = "/_synapse/client/pangea/v1/"
 MAX_ADD = 500
 MAX_SEND = 50
+# A mail outage that fails every teacher's send reaches Sentry at most once in
+# this window per process, by its reason code and error type only.
+FAILURE_REPORT_EVERY_SECONDS = 900.0
 SOURCES_ADDED = ("manual", "csv")
 SOURCE_MEMBER = "member"
 # Not a full RFC 5322 check: one "@", no spaces, a dot in the domain. Synapse
@@ -117,24 +124,19 @@ _ALREADY = (
 
 
 class CourseAdmins(Protocol):
-    async def is_course_admin(self, room_id: str, user_id: str) -> bool:
-        ...
+    async def is_course_admin(self, room_id: str, user_id: str) -> bool: ...
 
 
 class CourseRooms(Protocol):
-    async def course_name(self, room_id: str) -> Optional[str]:
-        ...
+    async def course_name(self, room_id: str) -> Optional[str]: ...
 
-    async def access_code(self, room_id: str) -> Optional[str]:
-        ...
+    async def access_code(self, room_id: str) -> Optional[str]: ...
 
-    async def membership(self, room_id: str, user_id: str) -> Optional[str]:
-        ...
+    async def membership(self, room_id: str, user_id: str) -> Optional[str]: ...
 
 
 class Mailer(Protocol):
-    async def send_invite(self, row: Dict[str, Any], access_code: str) -> None:
-        ...
+    async def send_invite(self, row: Dict[str, Any], access_code: str) -> None: ...
 
 
 def valid_room_id(value: Any) -> Optional[str]:
@@ -228,6 +230,41 @@ def _view_fields(
         "canvas_identity": row["lti_user_id"] is not None,
         "pending_count": pending_count if row["state"] == STATE_INVITED else 0,
         "same_student_as": same_student_as if row["state"] == STATE_INVITED else None,
+    }
+
+
+class _PageQuery(NamedTuple):
+    from_ms: Optional[int]
+    to_ms: Optional[int]
+    before: Optional[Tuple[int, str]]
+
+
+def _page_query(query: Any) -> Tuple[Optional[_PageQuery], Result]:
+    """A ledger read's ``from``, ``to`` and ``cursor``, or the 400 to send."""
+    bounds: Dict[str, Optional[int]] = {}
+    for name in ("from", "to"):
+        raw = query.get(name)
+        if raw is None:
+            bounds[name] = None
+        elif isinstance(raw, str) and raw.isdigit() and len(raw) <= 15:
+            bounds[name] = int(raw)
+        else:
+            return None, _bad(f"'{name}' must be milliseconds since the epoch")
+    cursor = query.get("cursor")
+    before = None
+    if cursor is not None:
+        before = _parse_cursor(cursor)
+        if before is None:
+            return None, _bad("'cursor' is not valid")
+    return _PageQuery(bounds["from"], bounds["to"], before), (200, {})
+
+
+def _page_body(
+    events: List[Dict[str, Any]], after: Optional[Tuple[int, str]]
+) -> Dict[str, Any]:
+    return {
+        "events": events,
+        "next_cursor": f"{after[0]}.{after[1]}" if after is not None else None,
     }
 
 
@@ -381,13 +418,25 @@ class StudentInvitationHandlers:
                 )
                 logger.warning(
                     "student invitation %s not sent: %s (%s)",
-                    ident,
+                    log_id(ident),
                     reason,
                     type(error).__name__,
                 )
                 results.append(
                     {"invitation_id": ident, "outcome": "failed", "reason": reason}
                 )
+                if not recipient_refused(error):
+                    # Ours to fix, so reported. Only an address the mail server
+                    # refused at RCPT is the teacher's to correct; a message or
+                    # sender refused with a 5xx is classed ``address_rejected``
+                    # above but fails every send the same way.
+                    capture_throttled(
+                        "student_invitation_send_failed",
+                        "student invitation email send failed",
+                        level="error",
+                        every_seconds=FAILURE_REPORT_EVERY_SECONDS,
+                        tags={"error_type": type(error).__name__},
+                    )
                 if reason == "mail_error":
                     # The mail service itself failed: the rest would fail the
                     # same way, so stop and let the teacher retry them.
@@ -465,7 +514,7 @@ class StudentInvitationHandlers:
         row = await self._store.revoke(room_id, ident, caller, now_ms())
         if row is None:
             return 404, NOT_FOUND
-        logger.info("student invitation %s revoked", ident)
+        logger.info("student invitation %s revoked", log_id(ident))
         return 200, {"invitation": await self._view(room_id, row)}
 
     async def pending_approvals(self, caller: str, query: Any) -> Result:
@@ -492,11 +541,11 @@ class StudentInvitationHandlers:
                 return 404, NOT_FOUND
             if status == "not_live":
                 return _conflict(*_NOT_LIVE)
-            logger.info("student invitation %s: approval denied", ident)
+            logger.info("student invitation %s: approval denied", log_id(ident))
             return 200, {"invitation": await self._view(room_id, denied)}
         outcome, claimed = await self._approvals.grant(ident, user_id, caller)
         if outcome == CLAIMED and claimed is not None:
-            logger.info("student invitation %s: approval granted", ident)
+            logger.info("student invitation %s: approval granted", log_id(ident))
             return 200, {"invitation": await self._view(room_id, claimed)}
         if outcome == ALREADY_CLAIMED_IN_COURSE:
             return _conflict(*_ALREADY)
@@ -545,7 +594,9 @@ class StudentInvitationHandlers:
             self._new_id,
             member_user_id=user_id,
         )
-        logger.info("student invitation %s created for a course member", row["id"])
+        logger.info(
+            "student invitation %s created for a course member", log_id(row["id"])
+        )
         return 200, {"invitation_id": row["id"], "state": row["state"]}
 
     async def live(self, caller: str, query: Any) -> Result:
@@ -595,6 +646,20 @@ class StudentInvitationHandlers:
             "next_cursor": f"{after[0]}.{after[1]}" if after is not None else None,
         }
 
+    async def managed_events(self, caller: str, query: Any) -> Result:
+        """This course's managed-account activity (#799), newest first, one
+        page at a time, read as T12 is."""
+        room_id, refusal = await self._admin_room(caller, query)
+        if room_id is None:
+            return refusal
+        page, bad = _page_query(query)
+        if page is None:
+            return bad
+        events, after = await self._store.managed_events(
+            room_id, from_ms=page.from_ms, to_ms=page.to_ms, before=page.before
+        )
+        return 200, _page_body(events, after)
+
     # --- student routes ---
 
     async def open(self, caller: str, invitation_id: str) -> Result:
@@ -627,7 +692,7 @@ class StudentInvitationHandlers:
                 return 404, NOT_FOUND
             if request["decision"] == DECISION_DENIED:
                 return 200, {"result": "denied", **answer}
-            logger.info("student invitation %s requested", row["id"])
+            logger.info("student invitation %s requested", log_id(row["id"]))
             return 200, {"result": "pending", **answer}
         outcome, _ = await self._claims.claim(row["id"], caller)
         if outcome == CLAIMED:
@@ -662,6 +727,7 @@ class StudentInvitationHandlers:
             return 404, NOT_FOUND
         return 200, {
             "course_name": await self._rooms.course_name(row["course_room_id"]),
+            "invited_email": row["email_key"],
             "masked_email_hint": mask_email(row["email_key"]),
         }
 
@@ -677,6 +743,10 @@ async def guarded(name: str, call: Callable[[], Awaitable[Result]]) -> Result:
         return await call()
     except Exception as error:
         if isinstance(error, ClaimJoinFailed):
+            if error.control is not None:
+                # silent-ok: a Protected course refused the join, answered 403 naming the control
+                logger.info("%s: refused by the control %s", name, error.control)
+                return 403, refusal_body(error.control, error.by)
             logger.warning("%s: the account could not join the course", name)
         report_failure(name, error)
         return 500, INTERNAL
@@ -684,14 +754,7 @@ async def guarded(name: str, call: Callable[[], Awaitable[Result]]) -> Result:
 
 def read_json(request: SynapseRequest) -> Any:
     """The body as JSON, or None. Never logs it: it carries addresses."""
-    try:
-        raw = request.content.read(_MAX_BODY_BYTES + 1)
-        if len(raw) > _MAX_BODY_BYTES:
-            return None
-        return json.loads(raw.decode("utf-8"))
-    # silent-ok: an unreadable body is answered 400, and must not reach a log
-    except Exception:
-        return None
+    return request_body.read_json(request, _MAX_BODY_BYTES)
 
 
 def _read_query(request: SynapseRequest) -> Dict[str, Any]:
@@ -757,17 +820,26 @@ class StudentInvitationRoute(Resource):
         if self._kind == "public":
             if self._limiter.is_rate_limited(request.getClientAddress().host):
                 return 429, RATE_LIMITED
-            return await self._handler(_read_query(request))
+            return await self._handler(self._args(request))
         caller = await self._caller(request)
         if not isinstance(caller, str):
             return caller
         if self._kind == "student" and self._method == "GET":
             return await self._handler(caller)
-        args = read_json(request) if self._method == "POST" else _read_query(request)
-        return await self._handler(caller, args)
+        return await self._handler(caller, self._args(request))
+
+    def _args(self, request: SynapseRequest) -> Any:
+        return read_json(request) if self._method == "POST" else _read_query(request)
 
     async def _caller(self, request: SynapseRequest) -> Union[str, Result]:
         """The signed-in caller, or the 401 or 429 to answer."""
+        requester = await self._requester(request)
+        if isinstance(requester, tuple):
+            return requester
+        return requester.user.to_string()
+
+    async def _requester(self, request: SynapseRequest) -> Union[Requester, Result]:
+        """The signed-in requester, or the 401 or 429 to answer."""
         try:
             requester = await self._auth.get_user_by_req(request)
         # silent-ok: the caller's own auth failure, answered 401
@@ -778,10 +850,9 @@ class StudentInvitationRoute(Resource):
             AuthError,
         ):
             return 401, UNAUTHORIZED
-        caller = requester.user.to_string()
-        if self._limiter.is_rate_limited(caller):
+        if self._limiter.is_rate_limited(requester.user.to_string()):
             return 429, RATE_LIMITED
-        return caller
+        return requester
 
 
 class InvitationOpenRoute(StudentInvitationRoute):
@@ -801,8 +872,11 @@ class InvitationOpenRoute(StudentInvitationRoute):
         caller = await self._caller(request)
         if not isinstance(caller, str):
             return caller
-        if read_json(request) != {}:
-            return _bad("The request body must be an empty JSON object")
+        body = read_json(request)
+        # App builds from before #513 answer the old question with
+        # ``{"consent": true}``: accepted and ignored.
+        if body not in ({}, {"consent": True}):
+            return _bad("The request body must be {}")
         return await self._handler(caller, ident)
 
 

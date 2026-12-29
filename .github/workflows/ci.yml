@@ -7,13 +7,19 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run it replaces. Every other run
+# gets a group of its own, because a shared group also drops waiting runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check-code-style:
     name: Check code style
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - run: python -m pip install tox
@@ -23,8 +29,8 @@ jobs:
     name: Check types with Mypy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - run: python -m pip install tox
@@ -36,34 +42,44 @@ jobs:
     name: Brand email layout matches synapse-templates
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           repository: pangeachat/synapse-templates
           ref: main
           path: _synapse-templates
-      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.x"
       - run: python _synapse-templates/scripts/brand_email.py check module .
+
+  xp-values:
+    # The XP a new course asks for is a copy of the app's value. PRs only, so a
+    # value changed in the app does not turn this repo's main red.
+    name: XP values match the app
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python scripts/sync_xp_values.py --check
 
   unit-tests:
     name: Unit tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # Pinned minor: matrix-synapse ships abi3 wheels, but a new Python
           # minor can still break transitive deps — bump deliberately.
           python-version: "3.13"
           cache: "pip"
       - name: Install package with dev extras
-        run: |
-          python -m pip install -e ".[dev]"
-          # synapse 1.124.0 still imports pkg_resources, dropped in setuptools 81
-          python -m pip install "setuptools<81"
+        run: python -m pip install -e ".[dev]"
       - name: Run unit tests
         # Every class that does not boot a homeserver: about 1,150 tests in
         # well under a minute. scripts/select_tests.py decides which is which;
@@ -82,15 +98,13 @@ jobs:
       matrix:
         shard: [0, 1, 2]
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
           cache: "pip"
       - name: Install package with dev extras
-        run: |
-          python -m pip install -e ".[dev]"
-          python -m pip install "setuptools<81"
+        run: python -m pip install -e ".[dev]"
       - name: Run this shard's E2E classes
         # The tests of each E2E class share one real Synapse, and the classes of
         # a job share one throwaway PostgreSQL (tests/base_e2e.py). Shards are

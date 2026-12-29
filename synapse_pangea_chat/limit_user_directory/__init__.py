@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import Any
+from typing import Any, Awaitable, Callable, Optional
 
 from synapse.module_api import ModuleApi, UserProfile
 
@@ -12,9 +12,17 @@ class LimitUserDirectory:
     # all consumers switch to the DB-filtered endpoint:
     # /_synapse/client/pangea/v1/user_directory/search
     # Keep logic aligned with user_directory_search/search_users.py until removal.
-    def __init__(self, config: Any, api: ModuleApi):
+    def __init__(
+        self,
+        config: Any,
+        api: ModuleApi,
+        is_managed: Optional[Callable[[str], Awaitable[bool]]] = None,
+    ):
         self._api = api
         self._config = config
+        # A Protected course manages the user: found only through a shared
+        # room, whatever their profile setting (managed-accounts).
+        self._is_managed = is_managed
 
         self._api.register_spam_checker_callbacks(
             check_username_for_spam=self.check_username_for_spam,
@@ -53,6 +61,11 @@ class LimitUserDirectory:
         if not self._api.is_mine(user_id):
             return False
 
+        # A managed student is found only through a shared room, whatever
+        # their setting, set or missing.
+        if await self._managed(user_id):
+            return not await self._shares_room(requester_id, user_id)
+
         # For local users, check if the user has their profile set to public
         public_attribute_search_path = (
             self._config.limit_user_directory_public_attribute_search_path.split(".")
@@ -88,7 +101,12 @@ class LimitUserDirectory:
         if is_public:
             return False
 
-        # search if requester shares any room (private or public) with the requestee
+        # otherwise visible only if they share a room with the requester
+        return not await self._shares_room(requester_id, user_id)
+
+    async def _shares_room(self, requester_id: str, user_id: str) -> bool:
+        """Whether the requester shares any room, private or public, with
+        ``user_id``."""
         shared_rooms_query = """
             SELECT room_id FROM users_who_share_private_rooms
             WHERE user_id = ? AND other_user_id = ?
@@ -99,18 +117,23 @@ class LimitUserDirectory:
             ON a.room_id = b.room_id
             WHERE a.user_id = ? AND b.user_id = ?
         """
-        params = (requester_id, user_id, requester_id, user_id)
-
-        # Check both private and public rooms in one query
         rows = await self.room_store.db_pool.execute(
             "get_shared_rooms",
             shared_rooms_query,
-            *params,
+            requester_id,
+            user_id,
+            requester_id,
+            user_id,
         )
+        return len(rows) > 0
 
-        # if any shared room exists then allow the user (do not filter)
-        if len(rows) > 0:
+    async def _managed(self, user_id: str) -> bool:
+        """A failed read counts as managed: the user is then found only
+        through a shared room, never shown to strangers by mistake."""
+        if self._is_managed is None:
             return False
-
-        # otherwise filter the user since they do not share any room with the requester
-        return True
+        try:
+            return await self._is_managed(user_id)
+        except Exception:
+            logger.exception("Could not read whether %s is managed", user_id)
+            return True

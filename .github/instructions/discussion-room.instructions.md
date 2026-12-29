@@ -1,6 +1,6 @@
 ---
 applyTo: "synapse_pangea_chat/discussion_room/**"
-description: "Discussion rooms on the homeserver: which room a student is placed in or refused, who counts toward a room's 12, how seats are written and ended, the room's power levels and bot, the version a room pins, who may join directly, and what the preview answers."
+description: "Discussion rooms on the homeserver: which room a student is placed in or refused, who counts toward a room's 4, how seats are written and ended, the room's power levels and bot, the version a room pins, who may join directly, and what the preview answers."
 ---
 
 # Discussion Rooms — Synapse Module
@@ -12,14 +12,14 @@ The homeserver places each student in a room for one of their course's discussio
 - A discussion room is one the discussion bot created and marked, at creation, with its course and discussion. That mark can't be changed later and only the server can make the bot create a room, so a room a student made to look like one is never used.
 - The course must be a course space (a space with a course plan) the caller is joined to; a bot-made room keyed to any other room would admit that room's members.
 - Only rooms linked into the course count. A room that can't be linked is left by the bot and the request fails, since nobody could find it.
-- The activity must be a Discussion-mode activity with one shared role that this course may use: a catalog discussion filed under one of the course's Can-Dos, as a roleplay is, or the course's own edited copy. The course's Can-Dos are those of its quest (named by `uuid`, or `course_plan_id` in older spaces) and those its own Can-Do list adds; that list counts only when a course admin wrote it, as the client reads it. Another course's copy, or anything else, answers not found. Two courses that share a discussion never share a room.
+- The activity must be a Discussion-mode activity with one shared role that this course may use: a catalog discussion filed under one of the course's Can-Dos, as a roleplay is, or the course's own edited copy. The course's Can-Dos are those of its quest (named by `uuid`, or `course_plan_id` in older spaces) and those its own Can-Do list adds. Another course's copy, or anything else, answers not found. Two courses that share a discussion never share a room.
 
 ## Placement
 
 - **Removed or banned** from any of the discussion's rooms in this course: refused by Join and the preview, never placed elsewhere, so the app can say "You can't join this discussion." An unban takes the removal back.
 - **Own room.** A student who holds a seat goes back to that room, ended or not, even when it is full, because their awards are there. That includes a student who left on their own, or was unbanned. An own room that has lost its bot is skipped, and the student is placed as if they had none.
-- **Otherwise** the fullest room under 12, so conversations fill up rather than spread thin, or a new room when none has space.
-- **Who counts toward 12:** seat holders who are in the room, or whose join is under way. Students who ended count. A student who left, was removed or was banned doesn't, which frees their place like an empty roleplay seat.
+- **Otherwise** the fullest room under 4, so conversations fill up rather than spread thin, or a new room when none has space.
+- **Who counts toward 4:** seat holders who are in the room, or whose join is under way. Students who ended count. A student who left, was removed or was banned doesn't, which frees their place like an empty roleplay seat.
 - **Course admins** who tap Join are placed like students: a seat, and they count. Admins joined automatically to read along have no seat, don't count and are never placed.
 - A join a room refuses takes back the seat just written and tries another room. A join still rate limited after about ten seconds takes back the seat and answers busy. A seat whose join never landed (a failed release, a restart) stops counting and the room's next seat write drops it.
 
@@ -57,7 +57,7 @@ Every 500 and 502 is reported to Sentry. The per-discussion lock lives in one pr
 
 ## Configuration
 
-The discussion bot is the account named by the user-activity filter's bot setting, shared with that filter; without it the endpoint answers 503. The choreographer is `discussion_room_choreo_base_url`, asked as the caller with their own login; unset, versions aren't checked (logged at startup). Room capacity defaults to 12, and request limits are in the shared per-route table.
+The discussion bot is the account named by the user-activity filter's bot setting, shared with that filter; without it the endpoint answers 503. The choreographer is `discussion_room_choreo_base_url`, asked as the caller with their own login; unset, versions aren't checked (logged at startup). Room capacity defaults to 4, the roleplay maximum, because three students and the bot already felt crowded in the pilot; request limits are in the shared per-route table.
 
 ## Blocked-join gate
 
