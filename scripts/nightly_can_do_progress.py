@@ -2,9 +2,11 @@
 """The nightly progress pass of the merged Can-Do switch, for one environment.
 
 Temporary: deleted with the migration endpoints (scripts/can_do_switch_data/README.md).
-Run by .github/workflows/nightly-can-do-progress.yml, nightly for two weeks
-after an environment's switch and on demand (Will, 2026-11-15); each
-environment's window is in ENVIRONMENTS below. With the stale progress guard
+A scheduled GitHub workflow ran it nightly for two weeks after each
+environment's switch (Will, 2026-11-15); each environment's window is in
+ENVIRONMENTS below. Both windows are over, and the workflow and its AWS roles
+are removed. This runner does nothing past a window's last night; a later
+pass is the operator script's (scripts/migrate_course_can_dos.py). With the stale progress guard
 live, a rewrite found means a stale write got past it. The migration rules are
 in synapse_pangea_chat/migrate_course_can_dos/.
 
@@ -27,8 +29,8 @@ It prints counts only. The reports name rooms, courses and learners and quote
 teachers' notes, and this repository's Actions logs are public, so no report is
 written to disk, no room, course or learner id is printed, and an error is
 printed as its type, never its message. The admin token is minted in memory from
-that environment's bot Matrix credentials in AWS Secrets Manager, through a
-role limited to that one secret and this repository's main branch, on a fixed
+that environment's bot Matrix credentials in AWS Secrets Manager (read, while
+the workflow existed, through a role limited to that one secret), on a fixed
 device per environment that is never logged out; it is never printed.
 
 The operator script's progress apply (scripts/migrate_course_can_dos.py) exits

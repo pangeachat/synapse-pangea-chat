@@ -1667,7 +1667,7 @@ class TestNoUserIdsInLogs(_Base):
             h.verify(STUDENT, "a@school.example", 2)
             status, body = await h.open(STUDENT, a["invitation_id"])
             self.assertEqual(body["result"], "claimed", body)
-            release = MembershipRelease(h.store, h.claims)
+            release = MembershipRelease(h.api, h.store, h.claims)
             await release.on_new_event(
                 _member_event(ROOM, STUDENT, "leave", STUDENT), {}
             )

@@ -64,18 +64,18 @@ VIA_CANVAS = "canvas"
 VIA_REQUEST = "request"
 VIA_INVITE = "invite"
 VIA_UNKNOWN = "unknown"
-VIAS = frozenset(
-    {
-        VIA_EMAIL,
-        VIA_GRANT,
-        VIA_CANVAS,
-        VIA_REQUEST,
-        VIA_INVITE,
-        VIA_UNKNOWN,
-        VIA_CODE,
-        VIA_CLAIM,
-        VIA_INSTRUCTOR,
-    }
+# A tuple, not a set: a mark read from an event can be any JSON, and looking up
+# an object or a list in a set raises.
+VIAS = (
+    VIA_EMAIL,
+    VIA_GRANT,
+    VIA_CANVAS,
+    VIA_REQUEST,
+    VIA_INVITE,
+    VIA_UNKNOWN,
+    VIA_CODE,
+    VIA_CLAIM,
+    VIA_INSTRUCTOR,
 )
 
 MANAGED_EVENT_SCHEMA = (
