@@ -2,7 +2,8 @@
 
 Paths: the student opening their invitation, the teacher's Grant and Approve
 all, the ``ClaimByEmail`` hook on every sign-in and verified-email addition,
-and the Canvas link step and later launches (a row imported with exactly the
+joining the course space (``membership_callback``, for that course only), and
+the Canvas link step and later launches (a row imported with exactly the
 account's own linked Canvas identity). No student confirmation is needed:
 a Protected course's admin adds a student without asking them, whether their
 account is new or older than the invitation (managed-accounts doc, #513).
@@ -10,10 +11,11 @@ account is new or older than the invitation (managed-accounts doc, #513).
 Order: (1) force-join the account to the course with the shared
 ``assign_room_membership`` join (a no-op when already joined; joining is
 harmless if step 2 then refuses, since a class-code join is allowed
-unmanaged); (2) one transaction that claims the row only if it is ``invited``
-and the account's verified email matches, its request is granted, or the
-Canvas identity matches, and the account holds no other joined invitation in
-the course (``StudentInvitationStore.claim_txn``). The claim records a managed account,
+unmanaged), except on the join path, which never joins anyone; (2) one
+transaction that claims the row only if it is ``invited`` and the account's
+verified email matches, its request is granted, or the Canvas identity
+matches, and the account holds no other joined invitation in the course
+(``StudentInvitationStore.claim_txn``). The claim records a managed account,
 except when the claimant is a course admin (power level 100) of that course:
 a teacher is never managed by a course they administer. The record is never
 deleted here; only graduation ends management (#799). Two concurrent claims of
@@ -106,16 +108,19 @@ class StudentClaims:
         grant: bool = False,
         canvas_identity: Optional[CanvasIdentity] = None,
         actor: str = SYSTEM,
+        join: bool = True,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """Claim ``invitation_id`` for ``user_id``. ``grant`` is the teacher
         ``actor``'s Grant of the account's request, recorded only if the claim
         it allows happens. ``canvas_identity`` is the (issuer, Canvas course,
         Canvas user id) of the account's own Canvas link, from a validated
-        launch.
+        launch. ``join`` False claims only for an account in the course now and
+        never joins it.
 
         Returns (outcome, row): ``claimed`` (also when already joined by this
         account), ``not_live``, ``not_eligible`` (no email match, no granted
-        request and no Canvas match) or ``already_claimed_in_course``. Raises
+        request and no Canvas match; or, without ``join``, no longer in the
+        course) or ``already_claimed_in_course``. Raises
         ``ClaimJoinFailed`` if the account cannot be joined to the course.
         """
         row = await self._store.get(invitation_id)
@@ -139,16 +144,10 @@ class StudentClaims:
             return NOT_ELIGIBLE, row
 
         room_id = row["course_room_id"]
-        # Judged for the claim's requester: the actor, or the student
-        # themself when no one else acts (opening the link).
-        with acting_for(user_id if actor == SYSTEM else actor):
-            joined = await self._joiner.force_join(room_id, user_id)
-        if not joined.get("success"):
-            raise ClaimJoinFailed(
-                joined.get("action", "failed"),
-                control=joined.get(CONTROL_FIELD),
-                by=joined.get(CONTROL_BY_FIELD, YOU),
-            )
+        if join:
+            await self._join(room_id, user_id, user_id if actor == SYSTEM else actor)
+        elif await self._accounts.membership(room_id, user_id) != MEMBERSHIP_JOIN:
+            return NOT_ELIGIBLE, row
 
         # A course admin claiming an invitation in their own course is
         # joined but never managed by it (owner amendment 2026-10-09), and a
@@ -171,6 +170,18 @@ class StudentClaims:
             if not is_admin and await self._admins.is_protected(room_id):
                 self.regained(room_id, user_id)
         return outcome, claimed if claimed is not None else row
+
+    async def _join(self, room_id: str, user_id: str, requester: str) -> None:
+        # Judged for the claim's requester: the actor, or the student
+        # themself when no one else acts (opening the link).
+        with acting_for(requester):
+            joined = await self._joiner.force_join(room_id, user_id)
+        if not joined.get("success"):
+            raise ClaimJoinFailed(
+                joined.get("action", "failed"),
+                control=joined.get(CONTROL_FIELD),
+                by=joined.get(CONTROL_BY_FIELD, YOU),
+            )
 
     async def unmanaged(self, room_id: str, user_id: str) -> bool:
         """Never managed here: a course admin of this course, or a Synapse
@@ -261,32 +272,38 @@ class StudentClaims:
             except Exception as error:
                 report_failure("managed record repair", error, invitation=row["id"])
 
-    async def claim_matching_for(self, user_id: str) -> None:
-        """The ``ClaimByEmail`` path, at sign-in and when an address is newly
-        verified: claim every live ``invited`` row whose address this account
-        has verified. Oldest first, so of several rows in one course the
-        oldest is claimed and the rest stay ``invited`` (one claim per course;
-        the roster marks them "same student as"). Never raises: a failed claim
-        must not fail the sign-in."""
+    async def claim_matching_for(
+        self, user_id: str, room_id: Optional[str] = None
+    ) -> None:
+        """Claim every live ``invited`` row whose address this account has
+        verified: in any course, at sign-in and when an address is newly
+        verified (``ClaimByEmail``); with ``room_id``, in that course only,
+        once the account has joined it (``membership_callback``). Oldest first,
+        so of several rows in one course the oldest is claimed and the rest
+        stay ``invited`` (one claim per course; the roster marks them "same
+        student as"). Never raises: a failed claim must not fail the sign-in,
+        nor the join's event."""
+        when = "at sign-in" if room_id is None else "on join"
         try:
             keys = await self._accounts.verified_email_keys(user_id)
-            rows = await self._store.invited_for_keys(keys)
+            rows = await self._store.invited_for_keys(keys, room_id)
         except Exception as error:
-            report_failure("student invitation lookup at sign-in", error)
+            report_failure(f"student invitation lookup {when}", error)
             return
         for row in rows:
             try:
-                outcome, _ = await self.claim(row["id"], user_id)
+                outcome, _ = await self.claim(row["id"], user_id, join=room_id is None)
             except Exception as error:
                 report_failure(
-                    "student invitation claim at sign-in",
+                    f"student invitation claim {when}",
                     error,
                     invitation=row["id"],
                 )
                 continue
             if outcome != CLAIMED:
                 logger.info(
-                    "Student invitation %s not claimed at sign-in: %s",
+                    "Student invitation %s not claimed %s: %s",
                     log_id(row["id"]),
+                    when,
                     outcome,
                 )

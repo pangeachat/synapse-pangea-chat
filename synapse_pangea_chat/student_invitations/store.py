@@ -400,24 +400,48 @@ class StudentInvitationStore:
             "pangea_seat_invitation_joined_in_course", select
         )
 
-    async def invited_for_keys(self, email_keys: Iterable[str]) -> List[Dict]:
-        """``invited`` rows, in any course, whose email key is one of these."""
+    async def invited_for_keys(
+        self, email_keys: Iterable[str], room_id: Optional[str] = None
+    ) -> List[Dict]:
+        """``invited`` rows whose email key is one of these, oldest first: in
+        any course, or in ``room_id`` only."""
         keys = sorted(set(email_keys))
         if not keys:
             return []
         await self.ensure()
+        where = "WHERE state = 'invited' AND email_key = ?"
+        in_room: Tuple[str, ...] = ()
+        if room_id is not None:
+            where += " AND course_room_id = ?"
+            in_room = (room_id,)
 
         def select(txn: Any) -> List[Dict]:
             rows: List[Dict] = []
             for key in keys:
-                txn.execute(
-                    _SELECT + "WHERE state = 'invited' AND email_key = ?", (key,)
-                )
+                txn.execute(_SELECT + where, (key, *in_room))
                 rows.extend(r for r in (_row(x) for x in txn.fetchall()) if r)
             rows.sort(key=lambda r: (r["created_at_ms"], r["id"]))
             return rows
 
         return await self.db.runInteraction("pangea_seat_invitation_keys", select)
+
+    async def has_invited(self, room_id: str) -> bool:
+        """Whether the room has an ``invited`` row: one read on the
+        (course_room_id, email_key) unique index's leading column, returning
+        nothing for a room that is not a course. Runs on every join."""
+        await self.ensure()
+
+        def select(txn: Any) -> bool:
+            txn.execute(
+                "SELECT 1 FROM pangea_seat_invitation"
+                " WHERE course_room_id = ? AND state = 'invited' LIMIT 1",
+                (room_id,),
+            )
+            return txn.fetchone() is not None
+
+        return await self.db.runInteraction(
+            "pangea_seat_invitation_has_invited", select
+        )
 
     async def canvas_invited(self, identity: CanvasIdentity) -> List[Dict]:
         """``invited`` rows, in any course, imported with exactly this Canvas

@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 
 from synapse_pangea_chat.config import PangeaChatConfig
 from synapse_pangea_chat.email_invite.build_join_url import build_join_url
+from synapse_pangea_chat.joined_via import JOINED_VIA
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.student_invitations import report
 from synapse_pangea_chat.student_invitations.accounts import Accounts
@@ -202,6 +203,19 @@ class Harness:
         )
         assert status == 200, body
         return body["invitations"]
+
+    async def created_in_order(self, *invitations: Dict[str, Any]) -> None:
+        """Distinct creation times, so "oldest" is the rule under test and not
+        a tie broken by id."""
+
+        def write(txn: Any) -> None:
+            for index, invitation in enumerate(invitations, start=1):
+                txn.execute(
+                    "UPDATE pangea_seat_invitation SET created_at_ms = ? WHERE id = ?",
+                    (index * 1000, invitation["invitation_id"]),
+                )
+
+        await self.main.db_pool.runInteraction("created", write)
 
     async def open(self, user: str, invitation_id: str) -> Tuple[int, Dict[str, Any]]:
         return await self.handlers.open(user, invitation_id)
@@ -461,6 +475,7 @@ class TestClaimRules(_Base):
         self,
     ):
         first, second = await self.h.add(INVITED, "second@school.example")
+        await self.h.created_in_order(first, second)
         self.h.verify(STUDENT, INVITED_KEY)
         self.h.verify(STUDENT, "second@school.example", 2)
         status, body = await self.h.open(STUDENT, first["invitation_id"])
@@ -497,6 +512,7 @@ class TestClaimRules(_Base):
 
     async def test_one_joined_invitation_per_course_holds_in_the_database_itself(self):
         first, second = await self.h.add(INVITED, "second@school.example")
+        await self.h.created_in_order(first, second)
         self.h.verify(STUDENT, INVITED_KEY)
         await self.h.open(STUDENT, first["invitation_id"])
         with self.assertRaises(Exception) as raised:
@@ -1597,6 +1613,178 @@ class TestClaimByEmailHook(_Base):
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
 
 
+class TestClaimOnJoin(_Base):
+    """A student who joins the course space by its class code is claimed by
+    their verified address, as at sign-in, for that course only."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.callback = MembershipRelease(self.h.api, self.h.store, self.h.claims)
+
+    async def join(self, room: str = ROOM, user: str = STUDENT) -> None:
+        self.h.main.membership[(room, user)] = "join"
+        await self.callback.on_new_event(_member_event(room, user, "join", user), {})
+
+    async def test_a_join_with_a_matching_verified_address_claims_that_courses_invitation(
+        self,
+    ):
+        (inv,) = await self.h.add(INVITED)
+        (elsewhere,) = await self.h.add(INVITED, room=OTHER_ROOM)
+        self.h.verify(STUDENT, INVITED_KEY)
+        await self.join()
+        row = await self.h.row(inv["invitation_id"])
+        self.assertEqual((row["state"], row["claimant"]), ("joined", STUDENT))
+        self.assertIsNotNone(await self.h.store.managed_record(STUDENT, ROOM))
+        # Only the course joined: the other course's invitation still waits.
+        self.assertEqual(
+            (await self.h.row(elsewhere["invitation_id"]))["state"], "invited"
+        )
+
+    async def test_a_join_without_a_verified_address_or_with_another_claims_nothing(
+        self,
+    ):
+        (inv,) = await self.h.add(INVITED)
+        await self.join()
+        self.h.verify(OTHER, "someone@else.example")
+        await self.join(user=OTHER)
+        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
+        self.assertIsNone(await self.h.store.managed_record(STUDENT, ROOM))
+
+    async def test_a_join_to_a_room_with_no_invitations_claims_nothing(self):
+        (inv,) = await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        await self.join(room="!chat:x")
+        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
+        self.assertNotIn(("!chat:x", STUDENT), self.h.joiner.joins)
+
+    async def test_a_join_reads_only_the_rooms_waiting_invitations_for_the_accounts_addresses(
+        self,
+    ):
+        """Runs on every join in every room: never the room's whole list. A
+        room with no waiting invitation costs one indexed read and nothing
+        else; a course reads only its waiting rows for the account's addresses."""
+        (inv,) = await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        whole_list = patch.object(
+            self.h.store, "list_room", side_effect=AssertionError("whole list read")
+        )
+        emails = patch.object(
+            self.h.accounts,
+            "verified_email_keys",
+            wraps=self.h.accounts.verified_email_keys,
+        )
+        with whole_list, emails as looked_up:
+            await self.join(room="!chat:x")
+            looked_up.assert_not_called()
+            await self.join()
+            looked_up.assert_called()
+        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "joined")
+        self.assertEqual(await self.h.store.invited_for_keys([INVITED_KEY], ROOM), [])
+        self.assertFalse(await self.h.store.has_invited("!chat:x"))
+
+    async def test_a_second_join_or_one_already_claimed_does_nothing_more(self):
+        (inv,) = await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        await self.h.open(STUDENT, inv["invitation_id"])
+        before = await self.h.events()
+        await self.join()
+        await self.join()
+        row = await self.h.row(inv["invitation_id"])
+        self.assertEqual((row["state"], row["claimant"]), ("joined", STUDENT))
+        self.assertEqual(await self.h.events(), before)
+
+    async def test_one_claim_per_course_on_join_the_oldest(self):
+        first, second = await self.h.add(INVITED, "second@school.example")
+        await self.h.created_in_order(first, second)
+        self.h.verify(STUDENT, INVITED_KEY)
+        self.h.verify(STUDENT, "second@school.example", 2)
+        await self.join()
+        await self.join()
+        self.assertEqual((await self.h.row(first["invitation_id"]))["state"], "joined")
+        self.assertEqual(
+            (await self.h.row(second["invitation_id"]))["state"], "invited"
+        )
+
+    async def test_a_failed_claim_on_join_is_reported_never_raised(self):
+        (inv,) = await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        self.h.main.db_pool.error = RuntimeError("db down")
+        with patch.object(report, "sentry_sdk") as sentry:
+            await self.join()
+        self.h.main.db_pool.error = None
+        sentry.capture_message.assert_called()
+        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
+
+    async def test_a_claim_that_fails_on_join_is_reported_never_raised(self):
+        (inv,) = await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        failing = patch.object(
+            self.h.store, "claim_txn", side_effect=RuntimeError("claim failed")
+        )
+        with failing, patch.object(report, "sentry_sdk") as sentry:
+            await self.join()
+        sentry.capture_message.assert_called()
+        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
+
+    async def test_a_student_already_gone_is_not_joined_again(self):
+        """The callback runs after the join: a student who left, or was
+        removed, by then stays out, and their invitation still waits."""
+        (inv,) = await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        self.h.main.membership[(ROOM, STUDENT)] = "leave"
+        await self.callback.on_new_event(
+            _member_event(ROOM, STUDENT, "join", STUDENT), {}
+        )
+        self.assertEqual(self.h.joiner.joins, [])
+        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
+
+    async def test_joins_that_are_not_a_students_own_claim_nothing(self):
+        """A claim's own join (its claim is already running), an instructor's
+        (made an admin only after it, and else managed as a student for good),
+        a profile change, and an account of another server."""
+        (inv,) = await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        self.h.main.membership[(ROOM, STUDENT)] = "join"
+        self.h.main.get_event = _async_return(
+            _member_event(ROOM, STUDENT, "join", STUDENT)
+        )
+        remote = "@student:elsewhere"
+        self.h.api.is_mine.side_effect = lambda user: user != remote
+        with patch.object(self.h.claims, "claim_matching_for") as claim:
+            for event in (
+                _member_event(ROOM, STUDENT, "join", STUDENT, **{JOINED_VIA: "claim"}),
+                _member_event(
+                    ROOM, STUDENT, "join", STUDENT, **{JOINED_VIA: "instructor"}
+                ),
+                _member_event(ROOM, STUDENT, "join", STUDENT, replaces="$join"),
+                _member_event(ROOM, remote, "join", remote),
+            ):
+                await self.callback.on_new_event(event, {})
+            claim.assert_not_called()
+            # The class code's own join does.
+            await self.callback.on_new_event(
+                _member_event(ROOM, STUDENT, "join", STUDENT, **{JOINED_VIA: "code"}),
+                {},
+            )
+            claim.assert_called_once_with(STUDENT, ROOM)
+        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
+
+    async def test_content_of_any_type_is_never_raised(self):
+        """Another server can put any JSON in a member event."""
+        self.h.api.is_mine.return_value = False
+        for odd in ({"a": 1}, ["claim"], 1, None):
+            for content in ({JOINED_VIA: odd}, {"membership": odd}):
+                with self.subTest(content=content):
+                    event = _member_event(ROOM, STUDENT, "join", STUDENT)
+                    event.content.update(content)
+                    await self.callback.on_new_event(event, {})
+        # Nor is a user id that cannot be read.
+        self.h.api.is_mine.side_effect = IndexError("no server name")
+        with patch.object(report, "sentry_sdk") as sentry:
+            await self.join()
+        sentry.capture_message.assert_called_once()
+
+
 def _new_event_owners(worker_name: Optional[str]) -> List[str]:
     """The classes whose ``on_new_event`` the module registers on a process."""
     import synapse_pangea_chat.student_invitations as module
@@ -1638,7 +1826,7 @@ class TestMembershipRelease(_Base):
     async def test_leave_kick_or_ban_sets_the_invitation_left_and_keeps_the_managed_record(
         self,
     ):
-        release = MembershipRelease(self.h.store, self.h.claims)
+        release = MembershipRelease(self.h.api, self.h.store, self.h.claims)
         for membership, sender in (
             ("leave", STUDENT),
             ("leave", TEACHER),
@@ -1659,7 +1847,7 @@ class TestMembershipRelease(_Base):
             )
 
     async def test_other_events_release_nothing(self):
-        release = MembershipRelease(self.h.store, self.h.claims)
+        release = MembershipRelease(self.h.api, self.h.store, self.h.claims)
         (inv,) = await self.h.add(INVITED)
         self.h.verify(STUDENT, INVITED_KEY)
         await self.h.open(STUDENT, inv["invitation_id"])
@@ -1681,7 +1869,7 @@ class TestMembershipRelease(_Base):
         self.assertIsNotNone(await self.h.store.managed_record(STUDENT, ROOM))
 
     async def test_release_failure_is_reported_without_raising(self):
-        release = MembershipRelease(self.h.store, self.h.claims)
+        release = MembershipRelease(self.h.api, self.h.store, self.h.claims)
         self.h.main.db_pool.error = RuntimeError("db down")
         with patch.object(report, "sentry_sdk") as sentry:
             await release.on_new_event(
@@ -1691,7 +1879,7 @@ class TestMembershipRelease(_Base):
         sentry.capture_message.assert_called_once()
 
     async def test_class_code_rejoin_restores_nothing(self):
-        release = MembershipRelease(self.h.store, self.h.claims)
+        release = MembershipRelease(self.h.api, self.h.store, self.h.claims)
         (inv,) = await self.h.add(INVITED)
         self.h.verify(STUDENT, INVITED_KEY)
         await self.h.open(STUDENT, inv["invitation_id"])
@@ -1736,7 +1924,7 @@ class TestManagedRule(_Base):
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
-        self.release = MembershipRelease(self.h.store, self.h.claims)
+        self.release = MembershipRelease(self.h.api, self.h.store, self.h.claims)
 
     async def claimed(self, user: str = STUDENT) -> str:
         (inv,) = await self.h.add(INVITED)
@@ -2300,7 +2488,7 @@ class TestManagedEvents(_Base):
         self.assertEqual(await self.h.events(action="request_granted"), [])
 
     async def test_reclaim_after_leave_records_no_second_start(self):
-        release = MembershipRelease(self.h.store, self.h.claims)
+        release = MembershipRelease(self.h.api, self.h.store, self.h.claims)
         await self.claimed_by_email()
         record = await self.h.store.managed_record(STUDENT, ROOM)
         await release.on_new_event(_member_event(ROOM, STUDENT, "leave", STUDENT), {})
@@ -2309,7 +2497,7 @@ class TestManagedEvents(_Base):
         self.assertEqual(await self.h.store.managed_record(STUDENT, ROOM), record)
 
     async def test_reinvite_clears_the_join_method_with_the_claimant(self):
-        release = MembershipRelease(self.h.store, self.h.claims)
+        release = MembershipRelease(self.h.api, self.h.store, self.h.claims)
         ident = await self.claimed_by_email()
         await release.on_new_event(_member_event(ROOM, STUDENT, "leave", STUDENT), {})
         await self.h.add(INVITED)
@@ -2324,7 +2512,7 @@ class TestManagedEvents(_Base):
     async def test_demoted_admin_starts_management_with_the_original_join_method(
         self,
     ):
-        release = MembershipRelease(self.h.store, self.h.claims)
+        release = MembershipRelease(self.h.api, self.h.store, self.h.claims)
         self.h.admins.admins.add((ROOM, STUDENT))
         ident = await self.claimed_by_email()
         self.assertEqual((await self.h.row(ident))["joined_via"], "email")
@@ -2341,7 +2529,7 @@ class TestManagedEvents(_Base):
         self.assertEqual(len(await self.h.managed_events()), 1)
 
     async def test_demoted_admin_claimed_before_this_build_reads_unknown(self):
-        release = MembershipRelease(self.h.store, self.h.claims)
+        release = MembershipRelease(self.h.api, self.h.store, self.h.claims)
         self.h.admins.admins.add((ROOM, STUDENT))
         ident = await self.claimed_by_email()
         pool = self.h.main.db_pool
@@ -2647,13 +2835,22 @@ class TestNoEmailInLogs(_Base):
         self.assertNotIn("school.example", text.lower())
 
 
-def _member_event(room_id: str, user_id: str, membership: str, sender: str) -> Any:
+def _member_event(
+    room_id: str,
+    user_id: str,
+    membership: str,
+    sender: str,
+    replaces: Optional[str] = None,
+    **content: Any,
+) -> Any:
     return SimpleNamespace(
         type="m.room.member",
         room_id=room_id,
         state_key=user_id,
         sender=sender,
-        content={"membership": membership},
+        content={"membership": membership, **content},
+        origin_server_ts=1,
+        unsigned={} if replaces is None else {"replaces_state": replaces},
         is_state=lambda: True,
         membership=membership,
     )

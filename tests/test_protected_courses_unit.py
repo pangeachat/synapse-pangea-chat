@@ -17,6 +17,9 @@ from unittest.mock import patch
 from synapse_pangea_chat.joined_via import JOINED_VIA, module_write
 from synapse_pangea_chat.student_invitations import protected_api
 from synapse_pangea_chat.student_invitations.controls import Controls
+from synapse_pangea_chat.student_invitations.membership_callback import (
+    MembershipRelease,
+)
 from synapse_pangea_chat.student_invitations.protected import (
     COURSE_MANAGEMENT,
     ManagedMembership,
@@ -354,6 +357,15 @@ class TestHowJoined(_Base):
         profile = member(STUDENT, "join", replaces="$join", ts=20)
         self.assertEqual(await how_joined(main, profile), ("request", 7))
 
+    async def test_a_mark_of_any_type_names_no_path(self):
+        """Another server can put any JSON in the join or the invitation."""
+        for odd in ({"a": 1}, ["claim"], 1, None):
+            with self.subTest(odd=odd):
+                mark = {JOINED_VIA: odd}
+                self.events.add(member(STUDENT, "invite", event_id="$i", content=mark))
+                join = member(STUDENT, "join", replaces="$i", content=mark, ts=9)
+                self.assertEqual(await how_joined(self.h.main, join), ("invite", 9))
+
 
 class TestJoinRecords(_Base):
     async def asyncSetUp(self) -> None:
@@ -459,6 +471,38 @@ class TestJoinRecords(_Base):
         self.assertEqual(len(await self.ledger()), 1)
         await self.on(member(OTHER, "join", content={JOINED_VIA: "claim"}, ts=60))
         self.assertEqual((await self.ledger())[-1][2], "rejoined")
+
+    async def test_a_code_join_that_claims_an_invitation_starts_management_once(self):
+        """Both callbacks see the join, the claim first, as registered."""
+        await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        join = member(STUDENT, "join", replaces="$code", ts=5)
+        self.h.main.membership[(ROOM, STUDENT)] = "join"
+        claiming = MembershipRelease(self.h.api, self.store, self.h.claims)
+        await claiming.on_new_event(join, state(True))
+        await self.on(join)
+        self.assertEqual(
+            await self.ledger(),
+            [(STUDENT, "system", "management_started", "email", None)],
+        )
+
+    async def test_an_instructor_who_accepts_an_invitation_is_not_claimed_as_a_student(
+        self,
+    ):
+        """An admin code marks the invitation and makes them an admin in a
+        later write: a join accepted before it carries no mark of its own."""
+        (inv,) = await self.h.add(INVITED)
+        self.h.verify(STUDENT, INVITED_KEY)
+        self.events.add(
+            member(STUDENT, "invite", event_id="$i", content={JOINED_VIA: "instructor"})
+        )
+        self.h.main.membership[(ROOM, STUDENT)] = "join"
+        claiming = MembershipRelease(self.h.api, self.store, self.h.claims)
+        await claiming.on_new_event(
+            member(STUDENT, "join", replaces="$i"), state(False)
+        )
+        self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
+        self.assertIsNone(await self.store.managed_record(STUDENT, ROOM))
 
     async def test_an_unmanaged_member_leaving_writes_nothing(self):
         self.events.add(member(OTHER, "join", event_id="$oj"))
