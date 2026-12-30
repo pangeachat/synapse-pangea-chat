@@ -769,6 +769,84 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         plain = self.dm(o_token, bystander)
         self.assertEqual(plain.status_code, 200, plain.text)
 
+    async def test_a_sign_in_claim_refused_by_a_control_is_reported_only_when_it_is_not_the_students(
+        self,
+    ) -> None:
+        """An invitation claimed at sign-in into a course that is not public,
+        so Synapse asks the controls about the invite: a student whose own
+        Protected course has other courses off is refused and nothing is
+        reported (SYNAPSE-FF); one refused because of the inviting teacher's
+        course is reported, naming the control."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        _, t_token = await self.teacher()
+        managed, m_token = await self.new_user("managed")
+        free, _ = await self.new_user("free")
+        # Teaches a course of their own and is a student in the Protected one.
+        both, b_token = await self.new_user("both")
+        _, o_token = await self.new_user("other_teacher")
+        # Made before ``both`` is managed: afterwards they cannot make one.
+        courses = {admin: self.course(admin) for admin in (o_token, b_token)}
+        for admin, course in courses.items():
+            self.ok(
+                "PUT",
+                self.state(course, "m.room.join_rules"),
+                admin,
+                body={"join_rule": "knock"},
+            )
+        protected = self.course(t_token)
+        self.set_controls(protected, t_token, protected=True)
+        for user_id, token in ((managed, m_token), (both, b_token)):
+            self.invite_and_join(protected, t_token, user_id, token)
+        self.becomes(
+            lambda: set(self.records(protected, t_token)),
+            {managed, both},
+            "both managed",
+        )
+
+        async def sign_in(name: str, user_id: str, admin: str) -> str:
+            """Invite the account to ``admin``'s knock-only course, sign it
+            in, and return the log lines about that invitation."""
+            course = courses[admin]
+            email = f"{self.localpart(name)}@pupil.test"
+            await self.confirm_address(user_id, email)
+            (added,) = self.ok(
+                "POST",
+                P + "student_invitations/add",
+                admin,
+                body={"room_id": course, "emails": [email], "source": "manual"},
+            )["invitations"]
+            await self.login_user(self.localpart(name), "pw")
+            short = added["invitation_id"][:8]
+            found: List[str] = []
+
+            def seen() -> bool:
+                found[:] = [
+                    line
+                    for line in self.server_log()
+                    if short in line and "at sign-in" in line
+                ]
+                return bool(found)
+
+            self.becomes(seen, True, "the claim logged")
+            (row,) = self.ok(
+                "GET",
+                P + "student_invitations/list",
+                admin,
+                params={"room_id": course},
+            )["invitations"]
+            self.assertEqual(row["state"], "invited")
+            return "\n".join(found)
+
+        own = await sign_in("managed", managed, o_token)
+        self.assertIn("refused by the control outside.other_courses", own)
+        self.assertNotIn("failed", own)
+        teachers = await sign_in("free", free, b_token)
+        self.assertIn("failed (ClaimJoinFailed)", teachers)
+        self.assertIn("control=outside.other_courses", teachers)
+        self.assertIn("control_by=them", teachers)
+
     async def test_a_refused_way_in_names_the_control(self) -> None:
         """Every module route that joins or invites a managed student answers
         the controls' refusal as a 403 naming the control, not a 500 or an

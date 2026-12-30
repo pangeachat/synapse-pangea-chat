@@ -17,6 +17,9 @@ CONTROL_FIELD = "org.pangea.control"
 # Whose course the refusing control belongs to: the requester's own
 # managing course ("you") or the other party's ("them"); "you" when both.
 CONTROL_BY_FIELD = "org.pangea.control_by"
+# The control named when the controls refused because they could not be read:
+# a fault, not a course's setting.
+UNAVAILABLE = "unavailable"
 YOU = "you"
 THEM = "them"
 _requester: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
