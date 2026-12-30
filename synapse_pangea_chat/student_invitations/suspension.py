@@ -67,7 +67,7 @@ NATIVE = {
     "get_user_suspended_status": (),
     "set_user_suspended_status_txn": ("txn", "user_id", "suspended"),
 }
-SYNAPSE_VERIFIED = "1.159.0"
+SYNAPSE_VERIFIED = "1.164.2"
 
 
 def check_native_suspension(main: Any) -> None:

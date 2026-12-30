@@ -15,7 +15,7 @@ logger = logging.getLogger(
 )
 
 
-AUDITED_SYNAPSE_VERSION = "1.159.0"
+AUDITED_SYNAPSE_VERSION = "1.164.2"
 """The exact Synapse version whose private HttpPusher internals the patched
 body below mirrors. A property of this commit's code, not of configuration:
 the config's require_synapse_version can only confirm this value, never select
@@ -148,7 +148,7 @@ async def _pangea_delayed_push_unsafe_process(self: Any) -> None:
     """HttpPusher._unsafe_process with Pangea active-user deferral.
 
     This is a private Synapse API monkey patch. It intentionally mirrors Synapse
-    v1.159.0's HttpPusher._unsafe_process, adding one pre-_process_one decision
+    v1.164.2's HttpPusher._unsafe_process, adding one pre-_process_one decision
     point that may reschedule the pusher without advancing last_stream_ordering.
     It also fetches again while a queued ring is still ahead of the cursor:
     Synapse fetches 20 push actions at a time, and a hold can queue more than
