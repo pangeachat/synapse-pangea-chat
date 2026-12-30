@@ -5,11 +5,20 @@ Audit trail for [#423](https://github.com/pangeachat/synapse-pangea-chat/issues/
 - **Room version stays 11.** Synapse 1.162 made 12 the default, where the creator
   may not appear in the power levels. The module assumes 11, so the test
   homeserver sets `default_room_version: "11"` and deployment must keep its pin.
-- **`request_token_inhibit_3pid_errors` now defaults to true** (1.163). Without
+- **`request_token_inhibit_3pid_errors` now defaults to true** (1.164). Without
   `false` in the deployed config, signing up with a registered address stops
   answering `M_THREEPID_IN_USE`. That branch of `register_email` also answered
   500, because it slept with `asyncio`, which Synapse's reactor does not run;
   it now sleeps on Synapse's clock.
+- **`experimental_features.msc4210_enabled` now defaults to true** (1.164), which
+  removes the push rules that notify a person whose name is written without an @
+  mention. The deployed config sets `false` to keep them. Synapse plans to remove
+  the option.
+- **Profile lookups are rate limited** (1.162, `rc_profile`): 500 at once, then one
+  a second, per user or IP. Left at the default.
+- **One extra log warning**: "Called stop on logcontext … without recording a start
+  rusage" now follows each "Re-starting finished log context". Synapse rewrote that
+  code and returns early in the restart; the cause is the same as before.
 - **`null` profile fields are refused** (1.164) unless
   `include_profile_updates_in_sync` is on.
 - **`delayed_push`**: `push/httppusher.py` and the pusher store are identical, the
