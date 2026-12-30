@@ -6,7 +6,8 @@ from synapse.module_api import ModuleApi
 from synapse.storage.databases.main.room import RoomStore
 
 from synapse_pangea_chat.activity_session_previews.joinable import (
-    unjoinable_session_ids,
+    SessionAdmission,
+    read_session_admission,
 )
 from synapse_pangea_chat.room_preview.constants import (
     EVENT_TYPE_M_ROOM_MEMBER,
@@ -286,18 +287,18 @@ async def _live_session_ids(
     return live, changed
 
 
-async def _without_unjoinable(
+async def _session_admission(
     session_ids: List[str],
     child_spaces: Mapping[str, List[str]],
     requester_id: str,
     bot_user_id: Optional[str],
     api: ModuleApi,
     room_store: RoomStore,
-) -> List[str]:
-    """session_ids less the sessions this requester could never join
-    (``unjoinable_session_ids``)."""
+) -> SessionAdmission:
+    """Which of session_ids no new member can join, and which of those this
+    requester is not offered (``read_session_admission``)."""
     try:
-        hidden = await unjoinable_session_ids(
+        return await read_session_admission(
             {room_id: child_spaces.get(room_id, []) for room_id in session_ids},
             requester_id,
             bot_user_id,
@@ -309,8 +310,7 @@ async def _without_unjoinable(
     # is logged with its traceback for Sentry.
     except Exception:
         logger.exception("Could not tell which sessions are unjoinable")
-        return session_ids
-    return [room_id for room_id in session_ids if room_id not in hidden]
+        return SessionAdmission(set(), set())
 
 
 async def get_activity_session_previews(
@@ -338,7 +338,8 @@ async def get_activity_session_previews(
 
     An unfinished session no new member could join is left out for a
     requester who is not in it, invited to it, or an admin of a course
-    listing it (``joinable.py``).
+    listing it (``joinable.py``); for anyone else its preview is marked
+    ``closed_to_new_members``.
 
     With ``live``, only live sessions are previewed (``is_live_session``),
     and with ``active_since`` (ms) too, only those whose seats changed since
@@ -370,12 +371,20 @@ async def get_activity_session_previews(
             # Every session whose seats changed, hidden ones included: the
             # dashboard follows these to hear of a later change.
             body["followed_rooms"] = changed
-    session_ids = await _without_unjoinable(
+    admission = await _session_admission(
         session_ids, child_spaces, requester_id, bot_user_id, api, room_store
     )
+    session_ids = [
+        room_id for room_id in session_ids if room_id not in admission.hidden
+    ]
     body["rooms"] = (
         await get_room_preview(
-            session_ids, api, room_store, config, invited_for=requester_id
+            session_ids,
+            api,
+            room_store,
+            config,
+            invited_for=requester_id,
+            closed_rooms=admission.closed,
         )
         if session_ids
         else {}
