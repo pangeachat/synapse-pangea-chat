@@ -34,6 +34,7 @@ from synapse_pangea_chat.protected_refusal import (
     THEM,
     YOU,
     acting_for,
+    is_own_choice,
 )
 from synapse_pangea_chat.student_invitations.accounts import Accounts
 from synapse_pangea_chat.student_invitations.events import SYSTEM
@@ -78,6 +79,14 @@ class ClaimJoinFailed(Exception):
         super().__init__(action)
         self.control = control
         self.by = by
+
+    @property
+    def refused_by_claimants_course(self) -> bool:
+        """At sign-in, where the claimant is the requester: a course managing
+        them has the control off. Not when the control is the inviting admin's
+        (``THEM``), which would refuse every student that admin's course
+        invites."""
+        return is_own_choice(self.control, self.by)
 
 
 def now_ms() -> int:
@@ -294,10 +303,23 @@ class StudentClaims:
             try:
                 outcome, _ = await self.claim(row["id"], user_id, join=room_id is None)
             except Exception as error:
+                refusal: Dict[str, str] = {}
+                if isinstance(error, ClaimJoinFailed) and error.control is not None:
+                    if error.refused_by_claimants_course:
+                        # silent-ok: the student's own Protected course refused the join; the invitation waits and is tried again at each sign-in
+                        logger.info(
+                            "Student invitation %s not claimed %s: refused by the control %s",
+                            log_id(row["id"]),
+                            when,
+                            error.control,
+                        )
+                        continue
+                    refusal = {"control": error.control, "control_by": error.by}
                 report_failure(
                     f"student invitation claim {when}",
                     error,
                     invitation=row["id"],
+                    **refusal,
                 )
                 continue
             if outcome != CLAIMED:
