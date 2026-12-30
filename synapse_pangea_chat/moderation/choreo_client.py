@@ -134,7 +134,12 @@ class ModerationProxyUnsupportedError(Exception):
     """
 
 
-def assert_no_proxy_in_front_of(agent: Any, base_url: str) -> None:
+def assert_no_proxy_in_front_of(
+    agent: Any,
+    base_url: str,
+    *,
+    turn_off: str = "set moderation.tier2_enabled to false",
+) -> None:
     """Raise unless `base_url` is reached without a proxy.
 
     Asked of the AGENT, so it reflects the configuration the requests will
@@ -142,16 +147,17 @@ def assert_no_proxy_in_front_of(agent: Any, base_url: str) -> None:
     uncertain case raises: if the agent does not present a proxy
     configuration we recognise, we cannot establish that nothing is in the
     way, and the failure this guards against does not announce itself.
+    `turn_off` tells the operator how to do without the caller.
     """
     from urllib.parse import urlsplit
 
     proxied = _proxy_agent(agent)
     if proxied is None:
         raise ModerationProxyUnsupportedError(
-            "tier 2 moderation cannot establish whether its HTTP agent uses a "
-            "proxy, and a proxied CONNECT leaks a socket per check; refusing "
-            "to start. Set moderation.tier2_enabled to false, or report the "
-            f"agent type {type(agent).__name__}"
+            "cannot establish whether the choreographer is reached through a "
+            "proxy, and a proxied CONNECT leaks a socket per request; refusing "
+            f"to start. Either {turn_off}, or report the agent type "
+            f"{type(agent).__name__}"
         )
     split = urlsplit(base_url)
     host = split.hostname or ""
@@ -168,8 +174,7 @@ def assert_no_proxy_in_front_of(agent: Any, base_url: str) -> None:
         f'Config "moderation.choreo_base_url" ({base_url}) would be reached '
         "through an HTTP proxy, and Synapse's proxy CONNECT leaks one socket "
         "per stalled handshake with no way for this module to close it. Add "
-        "the moderation host to no_proxy, or set "
-        "moderation.tier2_enabled to false"
+        f"the host to no_proxy, or {turn_off}"
     )
 
 

@@ -28,7 +28,10 @@ from synapse.util.frozenutils import unfreeze
 
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
 from synapse_pangea_chat.config import PangeaChatConfig
-from synapse_pangea_chat.moderation.choreo_client import ModerationCheckError
+from synapse_pangea_chat.moderation.choreo_client import (
+    ModerationCheckError,
+    assert_no_proxy_in_front_of,
+)
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
 from synapse_pangea_chat.moderation.log_safety import error_site
 from synapse_pangea_chat.sentry_capture import capture_message
@@ -97,6 +100,12 @@ class SupportBot:
         # Support's m.direct is one read-modify-write list for every chat.
         self._direct = Linearizer("pangea_support_bot_direct", clock=self._clock)
         if api.should_run_background_tasks():
+            # Raises. Tier 2 asks the same, but only when it is on.
+            assert_no_proxy_in_front_of(
+                api.http_client.agent,
+                self._choreo_base_url,
+                turn_off="remove the support_bot block",
+            )
             api.register_third_party_rules_callbacks(on_new_event=self.on_new_event)
 
     async def on_new_event(self, event: EventBase, state: StateMap[EventBase]) -> None:

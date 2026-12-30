@@ -6,7 +6,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from synapse_pangea_chat import PangeaChat
-from synapse_pangea_chat.moderation.choreo_client import ModerationCheckError
+from synapse_pangea_chat.moderation.choreo_client import (
+    ModerationCheckError,
+    ModerationProxyUnsupportedError,
+)
 from synapse_pangea_chat.support_bot import support_bot as module
 from synapse_pangea_chat.support_bot.choreo import SupportAnswer, _validated
 from synapse_pangea_chat.support_bot.keys import ESCALATED_KEY, SUPPORT_BOT_KEY
@@ -127,6 +130,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.ask = self._patch("ask_support", AsyncMock())
         self.ping = self._patch("ping_team", AsyncMock())
         self.sentry = self._patch("capture_message", MagicMock())
+        self.proxy_guard = self._patch("assert_no_proxy_in_front_of", MagicMock())
         self.bot = self._bot()
 
     def _patch(self, name: str, double: Any) -> Any:
@@ -210,6 +214,17 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.api.register_third_party_rules_callbacks.reset_mock()
         self.api.should_run_background_tasks.return_value = False
         self._bot()
+        self.api.register_third_party_rules_callbacks.assert_not_called()
+
+    async def test_refuses_to_start_behind_a_proxy(self) -> None:
+        self.api.register_third_party_rules_callbacks.reset_mock()
+        self.proxy_guard.side_effect = ModerationProxyUnsupportedError("proxied")
+        with self.assertRaises(ModerationProxyUnsupportedError):
+            self._bot()
+        self.assertEqual(
+            self.proxy_guard.call_args.args,
+            (self.api.http_client.agent, "https://choreo.test"),
+        )
         self.api.register_third_party_rules_callbacks.assert_not_called()
 
     def test_whose_messages_are_answered(self) -> None:
