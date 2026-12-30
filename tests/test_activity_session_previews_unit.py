@@ -14,6 +14,7 @@ from synapse_pangea_chat.activity_session_previews.get_activity_session_previews
     has_valid_via,
     is_live_session,
 )
+from synapse_pangea_chat.activity_session_previews.joinable import SessionAdmission
 
 USER = "@learner:my.domain.name"
 SPACE_A = "!spaceA:my.domain.name"
@@ -359,7 +360,7 @@ class TestUnjoinableSessionsLeftOut(unittest.IsolatedAsyncioTestCase):
         )
         return store
 
-    async def _previewed(self, hidden: Any) -> Any:
+    async def _previewed(self, admission: Any) -> Any:
         with (
             patch(
                 "synapse_pangea_chat.activity_session_previews."
@@ -368,29 +369,42 @@ class TestUnjoinableSessionsLeftOut(unittest.IsolatedAsyncioTestCase):
             ) as mock_preview,
             patch(
                 "synapse_pangea_chat.activity_session_previews."
-                "get_activity_session_previews.unjoinable_session_ids",
-                new=hidden,
+                "get_activity_session_previews.read_session_admission",
+                new=admission,
             ),
         ):
             await get_activity_session_previews(
                 [SPACE_A], None, USER, MagicMock(), self._store(), MagicMock()
             )
-        return mock_preview.await_args_list[0].args[0]
+        return mock_preview.await_args_list[0]
 
     async def test_an_unjoinable_session_is_not_previewed(self) -> None:
-        hidden = AsyncMock(return_value={SESSION_2})
-        self.assertEqual(await self._previewed(hidden), [SESSION_1])
+        admission = AsyncMock(
+            return_value=SessionAdmission(closed={SESSION_2}, hidden={SESSION_2})
+        )
+        previewed = await self._previewed(admission)
+        self.assertEqual(previewed.args[0], [SESSION_1])
         # Each session goes to the check with the courses that list it.
         self.assertEqual(
-            hidden.await_args_list[0].args[0],
+            admission.await_args_list[0].args[0],
             {SESSION_1: [SPACE_A], SESSION_2: [SPACE_A]},
         )
 
+    async def test_a_kept_closed_session_is_previewed_as_closed(self) -> None:
+        admission = AsyncMock(
+            return_value=SessionAdmission(closed={SESSION_2}, hidden=set())
+        )
+        previewed = await self._previewed(admission)
+        self.assertEqual(previewed.args[0], [SESSION_1, SESSION_2])
+        # The preview marks it from this read, not from a second one.
+        self.assertEqual(previewed.kwargs["closed_rooms"], {SESSION_2})
+
     async def test_a_failed_check_offers_every_session(self) -> None:
-        hidden = AsyncMock(side_effect=RuntimeError("boom"))
+        admission = AsyncMock(side_effect=RuntimeError("boom"))
         with self.assertLogs(
             "synapse.module.synapse_pangea_chat.activity_session_previews",
             level="ERROR",
         ):
-            previewed = await self._previewed(hidden)
-        self.assertEqual(previewed, [SESSION_1, SESSION_2])
+            previewed = await self._previewed(admission)
+        self.assertEqual(previewed.args[0], [SESSION_1, SESSION_2])
+        self.assertEqual(previewed.kwargs["closed_rooms"], set())

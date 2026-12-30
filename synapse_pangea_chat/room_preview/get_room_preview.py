@@ -1,11 +1,16 @@
 import json
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from synapse.module_api import ModuleApi
 from synapse.storage.databases.main.room import RoomStore
 
+from synapse_pangea_chat.room_preview.admission import (
+    ADMISSION_EVENT_TYPES,
+    CLOSED_TO_NEW_MEMBERS_KEY,
+    is_closed_to_new_members,
+)
 from synapse_pangea_chat.room_preview.constants import (
     EVENT_TYPE_M_ROOM_JOIN_RULES,
     EVENT_TYPE_M_ROOM_MEMBER,
@@ -178,47 +183,70 @@ def _teacher_mode_event(event_data: Dict[str, Any]) -> Dict[str, Any]:
     return {**event_data, "content": pins}
 
 
-async def _get_membership_summary(
-    room_id: str, api: ModuleApi, room_store: RoomStore
-) -> Dict[str, str]:
-    """
-    Get a summary of user memberships in the room.
-
-    :param room_id: The room ID to get membership summary for
-    :param api: The ModuleApi instance to query room state
-    :param room_store: The RoomStore instance (kept for compatibility, not used)
-    :return: Dictionary mapping user_id to membership status (e.g., "join", "leave")
-    """
-    membership_summary: Dict[str, str] = {}
-
+async def _current_state(room_id: str, api: ModuleApi) -> Mapping[Any, Any]:
+    """The room's current state, read afresh on every request: membership and
+    who may invite change without invalidating the cache."""
     try:
-        # Get all membership events for the room
-        membership_events = await api.get_room_state(room_id)
-
-        # Build membership summary
-        for (event_type, state_key), event in membership_events.items():
-            if event_type == EVENT_TYPE_M_ROOM_MEMBER:
-                if hasattr(event, "content") and event.content:
-                    membership = event.content.get(MEMBERSHIP_CONTENT_KEY)
-                    if membership:
-                        membership_summary[state_key] = membership
-                elif isinstance(event, dict):
-                    # Handle case where event is a dict
-                    content = event.get("content", {})
-                    membership = content.get(MEMBERSHIP_CONTENT_KEY)
-                    if membership:
-                        membership_summary[state_key] = membership
-
+        return await api.get_room_state(room_id)
     except Exception as e:
-        # Log the error but still return empty dict to ensure robustness
+        # Log the error but still answer, to ensure robustness
         logger.error(
-            "Failed to get membership summary for room %s: %s",
+            "Failed to get current state for room %s: %s",
             room_id,
             e,
             exc_info=True,
         )
+        return {}
 
+
+def _event_content(event: Any) -> Mapping[str, Any]:
+    """An event's content, whether the event is an object or a dict."""
+    content = event.get("content") if isinstance(event, dict) else event.content
+    return content if isinstance(content, Mapping) else {}
+
+
+def _membership_summary(state: Mapping[Any, Any]) -> Dict[str, str]:
+    """Each user's membership in the room (e.g. "join", "leave")."""
+    membership_summary: Dict[str, str] = {}
+    for (event_type, state_key), event in state.items():
+        if event_type != EVENT_TYPE_M_ROOM_MEMBER:
+            continue
+        membership = _event_content(event).get(MEMBERSHIP_CONTENT_KEY)
+        if membership:
+            membership_summary[state_key] = membership
     return membership_summary
+
+
+def _is_closed(
+    room_id: str,
+    state: Mapping[Any, Any],
+    membership_summary: Dict[str, str],
+    api: ModuleApi,
+    config: "PangeaChatConfig",
+) -> bool:
+    """Whether no new member can join the room (admission.py), from the state
+    already read for the membership summary: no extra query."""
+    try:
+        events = {
+            event_type: {
+                "content": _event_content(event),
+                "sender": getattr(event, "sender", None),
+            }
+            for event_type in ADMISSION_EVENT_TYPES
+            if (event := state.get((event_type, ""))) is not None
+        }
+        return is_closed_to_new_members(
+            events,
+            membership_summary,
+            config.user_activity_notification_bot_user_id,
+            api,
+        )
+    # silent-ok: a preview must not fail because this extra check did; the
+    # room is previewed as it was before the check existed, and the failure
+    # is logged with its traceback for Sentry.
+    except Exception:
+        logger.exception("Could not tell whether %s is closed to new members", room_id)
+        return False
 
 
 def _add_membership_summary(
@@ -307,12 +335,22 @@ def _with_invited(
     return {**room_data, "invited": invited}
 
 
+def _with_closed(room_data: Dict[str, Any], closed: bool) -> Dict[str, Any]:
+    """The room's preview, marked when no new member can join it. On a
+    shallow copy: who is in a room and who may invite change without
+    invalidating the shared cache, so the cache never carries the mark."""
+    if not closed:
+        return room_data
+    return {**room_data, CLOSED_TO_NEW_MEMBERS_KEY: True}
+
+
 async def get_room_preview(
     rooms: List[str],
     api: ModuleApi,
     room_store: RoomStore,
     config: "PangeaChatConfig",
     invited_for: Optional[str] = None,
+    closed_rooms: Optional[Set[str]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
     Get room preview data including state events for the specified rooms.
@@ -329,9 +367,13 @@ async def get_room_preview(
             },
             "membership_summary": {
                 [user_id]: [membership_status]
-            }
+            },
+            "closed_to_new_members": true
         }
     }
+
+    ``closed_to_new_members`` is present only on a room no new member can
+    join (admission.py).
 
     Note: Empty matrix state key will be represented as "default" in the response.
     Note: The membership_summary only includes users who are referenced in the
@@ -344,11 +386,20 @@ async def get_room_preview(
     :param invited_for: The requester to add each room's pending invitees for,
         as ``invited``, where she is joined to it (see ``_with_invited``); only
         the membership-gated session previews pass it.
+    :param closed_rooms: The rooms among ``rooms`` no new member can join,
+        when the caller has already read them; worked out here otherwise.
     :return: A dictionary mapping room_id to state event data organized by
              event type and state key, plus a membership_summary for activity roles.
     """
     if not rooms or not config.room_preview_state_event_types:
         return {}
+
+    def closed(
+        room_id: str, state: Mapping[Any, Any], membership_summary: Dict[str, str]
+    ) -> bool:
+        if closed_rooms is not None:
+            return room_id in closed_rooms
+        return _is_closed(room_id, state, membership_summary, api, config)
 
     # Clean up expired cache entries periodically
     _cleanup_expired_cache()
@@ -362,10 +413,12 @@ async def get_room_preview(
         if cached_data is not None:
             # Get current membership summary and add to cached data
             # in case membership has changed since caching
-            membership_summary = await _get_membership_summary(room_id, api, room_store)
+            state = await _current_state(room_id, api)
+            membership_summary = _membership_summary(state)
             _add_membership_summary(cached_data, membership_summary)
-            result[room_id] = _with_invited(
-                cached_data, membership_summary, invited_for
+            result[room_id] = _with_closed(
+                _with_invited(cached_data, membership_summary, invited_for),
+                closed(room_id, state, membership_summary),
             )
         else:
             rooms_to_fetch.append(room_id)
@@ -455,12 +508,16 @@ async def get_room_preview(
     # Cache each room's data individually and add to result
     for room_id, room_data in fetched_room_data.items():
         # Get current membership summary and add to room data
-        membership_summary = await _get_membership_summary(room_id, api, room_store)
+        state = await _current_state(room_id, api)
+        membership_summary = _membership_summary(state)
 
         # Add membership summary for users in activity roles
         _add_membership_summary(room_data, membership_summary)
 
         _cache_room_data(room_id, room_data)
-        result[room_id] = _with_invited(room_data, membership_summary, invited_for)
+        result[room_id] = _with_closed(
+            _with_invited(room_data, membership_summary, invited_for),
+            closed(room_id, state, membership_summary),
+        )
 
     return result

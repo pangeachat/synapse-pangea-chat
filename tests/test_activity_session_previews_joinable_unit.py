@@ -8,9 +8,12 @@ from unittest.mock import AsyncMock, MagicMock
 from synapse.api.constants import EventTypes
 
 from synapse_pangea_chat.activity_session_previews.joinable import (
+    read_session_admission,
+)
+from synapse_pangea_chat.room_preview.admission import (
     is_finished_session,
+    read_room_admission,
     someone_can_admit,
-    unjoinable_session_ids,
 )
 
 SERVER = "my.domain.name"
@@ -163,9 +166,10 @@ class TestUnjoinableSessionIds(unittest.IsolatedAsyncioTestCase):
     async def _hidden(
         self, store: Any, requester: str = LEARNER, api: Any = None
     ) -> Any:
-        return await unjoinable_session_ids(
+        admission = await read_session_admission(
             {SESSION: [SPACE]}, requester, BOT, api or _api(), store
         )
+        return admission.hidden
 
     async def test_a_session_nobody_can_admit_to_is_hidden(self) -> None:
         self.assertEqual(await self._hidden(_store(power=_power({}))), {SESSION})
@@ -203,14 +207,14 @@ class TestUnjoinableSessionIds(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_admin_of_any_listing_course_keeps_it(self) -> None:
         api = _api({OTHER_SPACE: {TEACHER: 100}})
-        hidden = await unjoinable_session_ids(
+        admission = await read_session_admission(
             {SESSION: [SPACE, OTHER_SPACE]},
             TEACHER,
             BOT,
             api,
             _store(power=_power({})),
         )
-        self.assertEqual(hidden, set())
+        self.assertEqual(admission.hidden, set())
 
     async def test_a_course_moderator_is_not_an_admin(self) -> None:
         api = _api({SPACE: {LEARNER: 50}})
@@ -230,7 +234,45 @@ class TestUnjoinableSessionIds(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_sessions_reads_nothing(self) -> None:
         store = _store()
-        self.assertEqual(
-            await unjoinable_session_ids({}, LEARNER, BOT, _api(), store), set()
-        )
+        admission = await read_session_admission({}, LEARNER, BOT, _api(), store)
+        self.assertEqual(admission, (set(), set()))
         store.db_pool.execute.assert_not_awaited()
+
+    async def test_a_kept_session_is_still_closed(self) -> None:
+        """A member, an invitee and a course admin keep the session, and are
+        told no new member can join it."""
+        cases = (
+            (PEER, _api(), {PEER: "join"}),
+            (LEARNER, _api(), {PEER: "join", LEARNER: "invite"}),
+            (TEACHER, _api({SPACE: {TEACHER: 100}}), {PEER: "join"}),
+        )
+        for requester, api, members in cases:
+            with self.subTest(requester=requester):
+                admission = await read_session_admission(
+                    {SESSION: [SPACE]},
+                    requester,
+                    BOT,
+                    api,
+                    _store(power=_power({}), members=members),
+                )
+                self.assertEqual(admission, ({SESSION}, set()))
+
+
+class TestReadRoomAdmission(unittest.IsolatedAsyncioTestCase):
+    async def test_a_room_nobody_can_admit_to_is_closed(self) -> None:
+        admission = await read_room_admission(
+            [SESSION], BOT, _api(), _store(power=_power({}))
+        )
+        self.assertEqual(admission.closed, {SESSION})
+        self.assertEqual(admission.members, {SESSION: {PEER: "join"}})
+
+    async def test_a_room_with_an_inviter_present_is_open(self) -> None:
+        store = _store(power=_power({BOT: 50}), members={PEER: "join", BOT: "join"})
+        admission = await read_room_admission([SESSION], BOT, _api(), store)
+        self.assertEqual(admission.closed, set())
+
+    async def test_a_finished_session_is_not_closed(self) -> None:
+        roles = {"roles": {"r1": {"user_id": PEER, "finished_at": "2026-12-01"}}}
+        store = _store(power=_power({}), roles=roles)
+        admission = await read_room_admission([SESSION], BOT, _api(), store)
+        self.assertEqual(admission.closed, set())
