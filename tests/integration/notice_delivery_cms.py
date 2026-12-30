@@ -159,11 +159,18 @@ class TestNoticeDeliveryCMS(BaseSynapseE2ETest):
             )
             self.assertEqual(row.status_code, 200, row.text)
             self.assertEqual(row.json()["decision"]["channel"], "email")
+            # The real CMS check refuses a delivery record holding any "@", so
+            # the module's own summary must pass it and finish the row (#414).
+            delivery = row.json()["decision"]["delivery"]
+            self.assertEqual(delivery["status"], "complete", row.text)
+            self.assertEqual(delivery["response"]["channel"], "email", row.text)
+            self.assertNotIn("@", json.dumps(delivery))
             self.assertNotIn("alice@example.test", row.text)
             self.assertNotIn("A caller-rendered", row.text)
             retry = requests.post(url, headers=headers, json=body, timeout=45)
             self.assertEqual(retry.status_code, 200, retry.text)
             self.assertTrue(retry.json()["duplicate"])
+            self.assertEqual(retry.json()["user_id"], uid)
             self.assertEqual(len(smtp.received_emails), 1)
             message = BytesParser(policy=policy.default).parsebytes(
                 smtp.received_emails[0]["data"].removesuffix(".\r\n").encode()

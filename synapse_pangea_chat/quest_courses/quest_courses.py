@@ -49,6 +49,12 @@ from synapse.storage.database import make_in_list_sql_clause
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
+from synapse_pangea_chat.operator_read import (
+    BadRequest,
+    WrongServer,
+    query_arg,
+    query_limit,
+)
 from synapse_pangea_chat.public_courses.get_public_courses import (
     _L2_SQL,
     _PLAN_ID_SQL,
@@ -61,10 +67,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.quest_courses")
 
 PATH = "/_synapse/client/pangea/v1/quest_courses/"
-
-
-DEFAULT_LIMIT = 200
-MAX_LIMIT = 1000
 
 
 # --------------------------------------------------------------------------
@@ -223,6 +225,31 @@ def _plans_sql(where: str) -> str:
     """
 
 
+def state_lost_before_txn(txn: Any, cursor: int) -> bool:
+    """Whether state was written after ``cursor`` but before the oldest
+    change still kept, so its changes are gone. Shared with every read that
+    follows Synapse's state-change record from a cursor (activity_usage)."""
+    txn.execute("SELECT MIN(stream_id) FROM current_state_delta_stream")
+    row = txn.fetchone()
+    oldest = row[0] if row else None
+    if oldest is None or cursor >= int(oldest):
+        return False
+    txn.execute(
+        """
+        SELECT 1 FROM events
+        WHERE stream_ordering > ? AND stream_ordering < ?
+            AND state_key IS NOT NULL
+        LIMIT 1
+        """,
+        (cursor, int(oldest)),
+    )
+    return txn.fetchone() is not None
+
+
+async def state_lost_before(db: Any, cursor: int) -> bool:
+    return await db.runInteraction("state_changes_lost", state_lost_before_txn, cursor)
+
+
 class QuestCoursesStore:
     def __init__(
         self,
@@ -247,27 +274,7 @@ class QuestCoursesStore:
         return self._main.get_room_max_stream_ordering()
 
     async def state_lost_before(self, cursor: int) -> bool:
-        """Whether state was written after ``cursor`` but before the oldest
-        change still kept, so its changes are gone."""
-        rows = await self._db.execute(
-            "quest_courses_oldest_kept",
-            "SELECT MIN(stream_id) FROM current_state_delta_stream",
-        )
-        oldest = rows[0][0] if rows else None
-        if oldest is None or cursor >= int(oldest):
-            return False
-        lost = await self._db.execute(
-            "quest_courses_state_in_gap",
-            """
-            SELECT 1 FROM events
-            WHERE stream_ordering > ? AND stream_ordering < ?
-                AND state_key IS NOT NULL
-            LIMIT 1
-            """,
-            cursor,
-            int(oldest),
-        )
-        return bool(lost)
+        return await state_lost_before(self._db, cursor)
 
     async def changes(self, since: int, upto: int, limit: int) -> ChangePage:
         """Changes to course plans, room names and memberships: the plan says
@@ -391,7 +398,7 @@ class QuestCoursesStore:
             """,
             *args,
         )
-        counts = {room: 0 for room in room_ids}
+        counts = dict.fromkeys(room_ids, 0)
         counts.update({room: int(count) for room, count in rows})
         return counts
 
@@ -461,31 +468,6 @@ def _specification(invitation_id: str, value: Any) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 
 
-class _BadRequest(Exception):
-    pass
-
-
-class _WrongServer(Exception):
-    pass
-
-
-def _limit(request: SynapseRequest) -> int:
-    raw = _arg(request, "limit")
-    if raw is None:
-        return DEFAULT_LIMIT
-    if not raw.isdigit() or not 1 <= int(raw) <= MAX_LIMIT:
-        raise _BadRequest(f"limit must be an integer from 1 to {MAX_LIMIT}")
-    return int(raw)
-
-
-def _arg(request: SynapseRequest, name: str) -> Optional[str]:
-    args: Dict[bytes, list] = dict(request.args or {})
-    values = args.get(name.encode())
-    if not values:
-        return None
-    return values[0].decode("utf-8", "replace")
-
-
 def _gone(room_id: str) -> Dict[str, Any]:
     """A room that is not a course any more: the caller drops it."""
     return {
@@ -541,10 +523,10 @@ class QuestCoursesResource(Resource):
             body = await getattr(self, "_" + self._mode)(request)
             respond_with_json(request, 200, body, send_cors=True)
         # silent-ok: the caller's malformed request, answered 400 with the reason
-        except _BadRequest as e:
+        except BadRequest as e:
             respond_with_json(request, 400, {"error": str(e)}, send_cors=True)
         # silent-ok: a cursor from another server, refused 409 with the reason
-        except _WrongServer as e:
+        except WrongServer as e:
             logger.warning("quest_courses: %s", e)
             respond_with_json(
                 request,
@@ -559,18 +541,18 @@ class QuestCoursesResource(Resource):
             )
 
     async def _space_changes(self, request: SynapseRequest) -> Dict[str, Any]:
-        raw = _arg(request, "since")
-        limit = _limit(request)
+        raw = query_arg(request, "since")
+        limit = query_limit(request)
         written_up_to = self._store.written_up_to()
         here = self._api.server_name
         if raw is None:
             return {"resync": True, "cursor": format_cursor(here, written_up_to)}
         parsed = parse_cursor(raw)
         if parsed is None:
-            raise _BadRequest("since must be a cursor this endpoint returned")
+            raise BadRequest("since must be a cursor this endpoint returned")
         server, since = parsed
         if server != here:
-            raise _WrongServer(
+            raise WrongServer(
                 f"since is a cursor from {server}, not from this server ({here})"
             )
         lost = since <= written_up_to and await self._store.state_lost_before(since)
@@ -601,8 +583,8 @@ class QuestCoursesResource(Resource):
         }
 
     async def _spaces(self, request: SynapseRequest) -> Dict[str, Any]:
-        limit = _limit(request)
-        after = _arg(request, "after") or ""
+        limit = query_limit(request)
+        after = query_arg(request, "after") or ""
         rows = await self._store.all_spaces(after, limit)
         described = await self._store.describe([room for room, _ in rows])
         return {

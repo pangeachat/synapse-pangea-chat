@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+# A newer push to a pull request cancels the run it replaces. Every other run
+# gets a group of its own, because a shared group also drops waiting runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   bandit:
     name: Bandit (Python)
@@ -14,19 +20,26 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
 
       - name: Install Bandit
-        run: pip install bandit
+        # Pinned: the baseline matches on the text of each finding.
+        run: pip install bandit==1.9.4
 
       - name: Run Bandit
         id: bandit
         continue-on-error: true
-        run: bandit -r synapse_pangea_chat/ -ll -ii 2>&1 | tee bandit-output.txt
+        # bash runs with pipefail, so the scan's exit code is not lost to tee.
+        # The baseline holds the findings read and judged false alarms; Bandit
+        # matches them by file and kind, so another of the same kind in the
+        # same file is not reported. To renew it, run this command without -b
+        # and with: -f json -o .github/bandit-baseline.json
+        shell: bash
+        run: bandit -r synapse_pangea_chat/ -ll -ii -b .github/bandit-baseline.json 2>&1 | tee bandit-output.txt
 
       - name: Create or update issue for findings
         if: steps.bandit.outcome == 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

@@ -1,6 +1,6 @@
-"""What the Safety page's table needs once per boot: the backfill and the sweep.
+"""What the Safety page's table needs at startup: the backfill.
 
-Both run on the one instance that runs background tasks, in a background
+It runs on the one instance that runs background tasks, in a background
 process, after the module has loaded.
 
 **The one-time backfill** copies `pangea_moderation_disposition` - every
@@ -17,20 +17,12 @@ already written is never overwritten.
 - Sender and text come from `event_json` while they are not yet pruned. A
   redacted event keeps its original JSON until Synapse's retention prunes it;
   after that the content is empty and `text` is NULL.
-- `course_ids` is the course spaces where, AT THE INCIDENT EVENT'S position,
-  the sender was joined below power level 100 - `StudentCourses.for_user` at
-  the event's own stream ordering, which reads each space's state after its
-  last event at or before that position, never current state. A learner who
-  has since left still lands on the course they were in.
+- `course_ids` is the course that owned the chat AT THE INCIDENT EVENT'S
+  position - `ChatCourses.for_room` at the event's own stream ordering, never
+  current state. A chat moved since still lands on the course it was in.
 - `outcome` is `removed` when the event is redacted now, `unknown` for a
   legacy redaction whose event is still standing (a claim that was kept or
   stranded), and empty otherwise.
-
-**The sweep** settles rows a crash left `pending`: a redaction attempt whose
-result was never recorded. It re-reads the event and records `removed` when
-it is redacted, `unknown` otherwise. Only attempts another process started
-are touched - an attempt id carries the process that minted it - so an
-attempt this process starts meanwhile is not.
 """
 
 import json
@@ -41,22 +33,24 @@ from synapse_pangea_chat.moderation.compat import (
     background_process_args,
     reraise_if_cancelled,
 )
-from synapse_pangea_chat.moderation.courses import StudentCourses
+from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.moderation.disposition import CREATE_TABLE_SQL
 from synapse_pangea_chat.moderation.incidents import (
     ACTION_PRESERVED,
     ACTION_REDACTED,
-    OUTCOME_PENDING,
     OUTCOME_REMOVED,
     OUTCOME_UNKNOWN,
     SOURCE_MODERATION,
     Incident,
     IncidentStore,
     mod_incident_id,
-    started_by_this_process,
 )
-from synapse_pangea_chat.moderation.log_safety import error_site, scrubbing_logger
-from synapse_pangea_chat.moderation.room_names import RoomNames
+from synapse_pangea_chat.moderation.log_safety import (
+    error_site,
+    report_failure,
+    scrubbing_logger,
+)
+from synapse_pangea_chat.moderation.room_names import RoomNames, RoomSnapshot
 
 logger = scrubbing_logger(
     "synapse.modules.synapse_pangea_chat.moderation.safety_startup"
@@ -86,7 +80,7 @@ class SafetyIncidentsStartup:
         self,
         homeserver: Any,
         store: IncidentStore,
-        courses: StudentCourses,
+        courses: ChatCourses,
         room_names: Optional[RoomNames] = None,
     ) -> None:
         self._hs = homeserver
@@ -108,8 +102,8 @@ class SafetyIncidentsStartup:
         self._hs.get_clock().call_later(_SecondsInterval(0), _start)
 
     async def run(self) -> None:
-        """The backfill, then the sweep. Each fails on its own: a backfill
-        that cannot finish does not stop pending rows being settled."""
+        """The backfill. One that cannot finish is logged and runs again on
+        the next start."""
         try:
             await self.backfill()
         except Exception as exc:
@@ -122,47 +116,6 @@ class SafetyIncidentsStartup:
                 error_site(exc),
                 type(exc).__name__,
             )
-        try:
-            await self.sweep()
-        except Exception as exc:
-            reraise_if_cancelled(exc)
-            # silent-ok: the rows stay pending and the next start sweeps them.
-            logger.error(
-                "safety incident sweep did not complete at %s (%s)",
-                error_site(exc),
-                type(exc).__name__,
-            )
-
-    # ------------------------------------------------------------------
-    # The sweep
-    # ------------------------------------------------------------------
-
-    async def sweep(self) -> int:
-        """Settle every row whose `pending` attempt another process started.
-        Returns how many were settled.
-
-        An attempt this process started is live - its own result is on its
-        way - so it is left alone, and the settle is scoped to the attempt
-        the row named when it was read: a row a new attempt has taken over
-        since is not touched.
-        """
-        settled = 0
-        for incident_id, event_id, attempt_id in await self._store.pending():
-            if started_by_this_process(attempt_id):
-                continue
-            outcome = OUTCOME_UNKNOWN
-            if event_id is not None and await self._is_redacted(event_id) is True:
-                outcome = OUTCOME_REMOVED
-            if await self._store.set_outcome(
-                incident_id,
-                outcome,
-                attempt_id=attempt_id,
-                only_if=OUTCOME_PENDING,
-            ):
-                settled += 1
-        if settled:
-            logger.info("safety incident sweep settled %d pending rows", settled)
-        return settled
 
     async def _is_redacted(self, event_id: str) -> Optional[bool]:
         event = await self._hs.get_datastores().main.get_event(
@@ -248,7 +201,7 @@ class SafetyIncidentsStartup:
         subject_id: Optional[str] = None
         text: Optional[str] = None
         courses: Tuple[str, ...] = ()
-        room_name: Optional[str] = None
+        room = RoomSnapshot()
         if row is not None:
             sender, stream_ordering, event_type, raw_json = row
             subject_id = sender
@@ -258,10 +211,18 @@ class SafetyIncidentsStartup:
                 text = extract_message_text(event_type, content, event_id).text
             # The same position-anchored rule every live incident uses, at the
             # incident event's own position rather than now.
-            courses = await self._courses.for_user(sender, int(stream_ordering))
+            courses = await self._courses.for_room(room_id, int(stream_ordering))
             # The room's name as it was at the incident event, too.
-            room_name = await self._room_names.label(
+            room = await self._room_names.snapshot(
                 room_id, sender, int(stream_ordering)
+            )
+        if row is None:
+            # The event is gone, so no course can be named: the incident is
+            # stored on no course page.
+            report_failure(
+                "safety.backfill.no_courses",
+                "legacy safety incident's event is gone; stored with no course",
+                every_seconds=3600.0,
             )
         redacted = await self._is_redacted(event_id)
         preserved = disposition == ACTION_PRESERVED
@@ -281,7 +242,9 @@ class SafetyIncidentsStartup:
             reporter_id=None,
             room_id=room_id,
             event_id=event_id,
-            room_name=room_name,
+            room_name=room.name,
+            room_members=room.members,
+            room_member_count=room.member_count,
             course_ids=courses,
             categories=(category,),
             # Preservation only ever happened for self-harm; the stored

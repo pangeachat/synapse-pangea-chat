@@ -64,7 +64,7 @@ from synapse_pangea_chat.lti.validation import (
 )
 from synapse_pangea_chat.student_invitations.api import UNAUTHORIZED
 from synapse_pangea_chat.student_invitations.claim import StudentClaims, now_ms
-from synapse_pangea_chat.student_invitations.report import report_failure
+from synapse_pangea_chat.student_invitations.report import log_id, report_failure
 from synapse_pangea_chat.student_invitations.store import (
     CLAIMED,
     StudentInvitationStore,
@@ -229,7 +229,9 @@ class LaunchRedirects:
             except Exception as error:
                 report_failure("LTI launch claim", error, invitation=row["id"])
                 continue
-            logger.info("LTI launch claim: invitation %s %s", row["id"], outcome)
+            logger.info(
+                "LTI launch claim: invitation %s %s", log_id(row["id"]), outcome
+            )
 
     async def __call__(self, request: SynapseRequest, launch: Launch) -> None:
         try:
@@ -359,6 +361,8 @@ class LinkStep:
                 )
             else:
                 logger.info(
-                    "LTI link: invitation %s not claimed: %s", row["id"], outcome
+                    "LTI link: invitation %s not claimed: %s",
+                    log_id(row["id"]),
+                    outcome,
                 )
         return claimed

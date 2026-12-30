@@ -79,7 +79,11 @@ from synapse_pangea_chat.moderation.compat import (
     register_shutdown_handler,
     reraise_if_cancelled,
 )
-from synapse_pangea_chat.moderation.log_safety import error_site, scrubbing_logger
+from synapse_pangea_chat.moderation.log_safety import (
+    error_site,
+    report_failure,
+    scrubbing_logger,
+)
 
 logger = scrubbing_logger("synapse.modules.synapse_pangea_chat.moderation.dispatch")
 
@@ -100,10 +104,12 @@ class ModerationJob:
     text: str
     enqueued_at: float
     #: The message's stream position, captured when it was queued. The
-    #: Safety page reads the sender's courses AS OF this position, so a
-    #: learner who leaves a course before the verdict still lands on it.
+    #: Safety page reads the chat's course AS OF this position, so a chat
+    #: moved to another course before the verdict still lands on its own.
     #: None when the event carried none; the verdict then anchors to now.
     position: Optional[int] = None
+    #: A `pangea.call_transcript`: a flag is recorded, never redacted (#872).
+    transcript: bool = False
 
 
 class Tier2Dispatcher:
@@ -218,12 +224,7 @@ class Tier2Dispatcher:
             self._supervise,
             looping_call_interval(self._supervisor_interval),
         )
-        registered = register_shutdown_handler(self._hs, self._on_shutdown)
-        if not registered:
-            logger.warning(
-                "moderation dispatcher could not register a shutdown handler; "
-                "queued work will be lost without being counted on a restart"
-            )
+        register_shutdown_handler(self._hs, self._on_shutdown)
 
     def _start_worker(self, index: int) -> None:
         self._worker_alive[index] = True
@@ -245,6 +246,10 @@ class Tier2Dispatcher:
     # ------------------------------------------------------------------
     # Admission
     # ------------------------------------------------------------------
+
+    @property
+    def is_full(self) -> bool:
+        return len(self._queue) >= self._queue_size
 
     def enqueue(self, job: ModerationJob) -> bool:
         """Accept ``job``, or refuse it and say why. Never raises, never waits.
@@ -272,6 +277,11 @@ class Tier2Dispatcher:
                 job.event_id,
                 error_site(exc),
                 type(exc).__name__,
+            )
+            report_failure(
+                "moderation.tier2.enqueue_failed",
+                "tier2 enqueue failed; the message will not be checked",
+                exc,
             )
             return False
 
@@ -653,6 +663,12 @@ class Tier2Dispatcher:
                 jobs[0].event_id,
                 error_site(exc),
                 type(exc).__name__,
+            )
+            report_failure(
+                "moderation.tier2.batch_failed",
+                "a tier2 batch failed; its messages will not be checked",
+                exc,
+                counts={"messages": len(jobs)},
             )
         finally:
             # In a `finally` on every path - completion, failure,

@@ -2,7 +2,7 @@
 
 An account whose Synapse-verified email equals a prepared invitation's
 requesting address claims it without the link, through the same first claim
-(create-course-space.instructions.md, "Who the course is created for").
+(create-course-space.instructions.md, "The experience").
 
 It runs when the account signs in, and when a verified address is added to it:
 email sign-up stores the address during registration and the app signs in from
@@ -12,8 +12,8 @@ The same two moments claim every live student invitation whose address the
 account has verified (``student_invitations.claim``; no confirmation, seats
 amendment 2026-10-10).
 Each sign-in also re-applies the managed-record rule to the account's joined
-invitations (managed exactly while not a course admin there), repairing a
-missed power-level event.
+invitations (managed once not a course admin there), repairing a missed
+power-level event.
 """
 
 from __future__ import annotations
@@ -92,7 +92,7 @@ class ClaimByEmail:
         try:
             await self._student_claims.repair_managed_for(user_id)
         except Exception as e:
-            logger.error("Managed record repair failed: %s", type(e).__name__)
+            logger.warning("Managed record repair failed: %s", type(e).__name__)
             if sentry_sdk is not None:
                 sentry_sdk.capture_message(
                     f"managed record repair failed: {type(e).__name__}",
@@ -107,7 +107,7 @@ class ClaimByEmail:
         try:
             await self._student_claims.claim_matching_for(user_id)
         except Exception as e:
-            logger.error("Student invitation claims failed: %s", type(e).__name__)
+            logger.warning("Student invitation claims failed: %s", type(e).__name__)
             if sentry_sdk is not None:
                 sentry_sdk.capture_message(
                     f"student invitation claims failed: {type(e).__name__}",
@@ -130,7 +130,7 @@ class ClaimByEmail:
             emails = [t.address for t in threepids if t.medium == EMAIL_MEDIUM]
             invitations = await self._invitations.prepared_for_emails(emails)
         except Exception as e:
-            logger.error("Could not look up prepared courses: %s", type(e).__name__)
+            logger.warning("Could not look up prepared courses: %s", type(e).__name__)
             _report("prepared course lookup", e)
             return
         for invitation in invitations:
@@ -145,13 +145,13 @@ class ClaimByEmail:
                     # lookup: the same outcome the link would give.
                     logger.info("Invitation %s is no longer claimable", ident)
                     continue
-                logger.error(
+                logger.warning(
                     "Claim of %s by verified address failed: %s", ident, e.errcode
                 )
                 _report(f"prepared course claim {ident}", e)
                 continue
             except Exception as e:
-                logger.error(
+                logger.warning(
                     "Claim of %s by verified address failed: %s",
                     ident,
                     type(e).__name__,

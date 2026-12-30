@@ -25,7 +25,7 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from synapse_pangea_chat.analytics_forward.consent import PROFILE_KEY
-from synapse_pangea_chat.analytics_forward.wire import FORWARDED_TYPES
+from synapse_pangea_chat.analytics_forward.wire import FORWARDED_TYPES, STATE_TYPES
 from synapse_pangea_chat.moderation.incidents import (
     OutboxEntry,
     create_tables,
@@ -33,6 +33,7 @@ from synapse_pangea_chat.moderation.incidents import (
     remark_outbox,
     settle_outbox,
 )
+from synapse_pangea_chat.schema_lock import lock_schema
 
 _CURSOR_NAME = "analytics_forward"
 #: The pending_accepts revision, kept in the cursor table as a second row.
@@ -179,8 +180,14 @@ _SELECT_PENDING_INVITES_SQL = """
 #   and a course space holds an ``m.space.child`` for it with a ``via``. Older
 #   session rooms carry no ``m.space.parent``. No index finds a space by the
 #   child it lists, so the course is looked for among the rooms the session's
-#   creator has a membership in (Synapse's member index), which the creator of
-#   a session launched from a course always has.
+#   creator has a membership in (Synapse's member index). A member who launches
+#   a session from a course always has one;
+# * a discussion room the course links one way. The discussion bot creates it
+#   and is no member of the course, so the course is the one its creation mark
+#   names. Any client can write that mark, so it counts only on a room the bot
+#   created, for the activity the room's type names: the test of
+#   ``discussion_room.rooms.discussion_marker``. With no bot configured (the
+#   query's second parameter is NULL) no room matches.
 #
 # Every other room, a DM included, is never forwarded or snapshotted. Every
 # lookup is by an index: (room_id, type, state_key), current_state_events' own
@@ -247,6 +254,30 @@ _SELECT_COURSE_ROOMS_SQL = """
             AND jsonb_typeof(cj.json::jsonb -> 'content' -> 'via') = 'array'
             AND cj.json::jsonb -> 'content' -> 'via' <> '[]'::jsonb
             AND ej.json::jsonb -> 'content' ->> 'type' = 'm.space'
+    ) OR EXISTS (
+        SELECT 1 FROM current_state_events AS own
+        JOIN event_json AS oj ON oj.event_id = own.event_id
+        JOIN current_state_events AS child
+            ON child.room_id
+                = oj.json::jsonb -> 'content' -> 'pangea.discussion' ->> 'course_id'
+            AND child.type = 'm.space.child' AND child.state_key = own.room_id
+        JOIN event_json AS cj ON cj.event_id = child.event_id
+        JOIN current_state_events AS plan
+            ON plan.room_id = child.room_id
+            AND plan.type = 'pangea.course_plan' AND plan.state_key = ''
+        JOIN current_state_events AS cse
+            ON cse.room_id = child.room_id
+            AND cse.type = 'm.room.create' AND cse.state_key = ''
+        JOIN event_json AS ej ON ej.event_id = cse.event_id
+        WHERE own.room_id = r.room_id
+            AND own.type = 'm.room.create' AND own.state_key = ''
+            AND oj.json::jsonb ->> 'sender' = ?::text
+            AND oj.json::jsonb -> 'content' ->> 'type' = 'p.activity.session:'
+                || (oj.json::jsonb -> 'content' -> 'pangea.discussion'
+                    ->> 'activity_id')
+            AND jsonb_typeof(cj.json::jsonb -> 'content' -> 'via') = 'array'
+            AND cj.json::jsonb -> 'content' -> 'via' <> '[]'::jsonb
+            AND ej.json::jsonb -> 'content' ->> 'type' = 'm.space'
     )
 """
 
@@ -266,8 +297,11 @@ _SELECT_UNDELIVERED_JOIN_SQL = """
 
 
 class ForwardStore:
-    def __init__(self, homeserver: Any) -> None:
+    def __init__(
+        self, homeserver: Any, discussion_bot_user_id: Optional[str] = None
+    ) -> None:
         self._hs = homeserver
+        self._discussion_bot_user_id = discussion_bot_user_id
         self._main = homeserver.get_datastores().main
         self._pool = self._main.db_pool
         self._ready = False
@@ -281,6 +315,7 @@ class ForwardStore:
             raise RuntimeError("analytics_forward requires a PostgreSQL database")
 
         def _create(txn: Any) -> None:
+            lock_schema(txn)
             txn.execute(_CREATE_CURSOR_SQL)
             txn.execute(_CREATE_OUTBOX_SQL)
             txn.execute(_CREATE_OUTBOX_INDEX_SQL)
@@ -331,16 +366,34 @@ class ForwardStore:
         events = await self._main.get_events_as_list([eid for _, eid in rows])
         return events, reached
 
+    async def current_state(self, room_id: str) -> List[Any]:
+        """The room's current state of the forwarded types, as the snapshot
+        reads it (``resources.AnalyticsState``)."""
+        from synapse.types.state import StateFilter
+
+        state = await self._hs.get_storage_controllers().state.get_current_state(
+            room_id,
+            state_filter=StateFilter.from_types([(t, None) for t in STATE_TYPES]),
+        )
+        return sorted(
+            (
+                event
+                for event in state.values()
+                if isinstance(event.internal_metadata.stream_ordering, int)
+            ),
+            key=lambda event: int(event.internal_metadata.stream_ordering),
+        )
+
     async def course_rooms(self, room_ids: Iterable[str]) -> Set[str]:
         """Those of ``room_ids`` the dashboard reads, by current state: analytics
         rooms, course spaces, rooms linked under a course space, and session
-        rooms a course space lists as a child."""
+        rooms a course space lists as a child, discussion rooms included."""
         rooms = sorted(set(room_ids))
         if not rooms:
             return set()
 
         def _select(txn: Any) -> Set[str]:
-            txn.execute(_SELECT_COURSE_ROOMS_SQL, (rooms,))
+            txn.execute(_SELECT_COURSE_ROOMS_SQL, (rooms, self._discussion_bot_user_id))
             return {str(row[0]) for row in txn.fetchall()}
 
         return await self._pool.runInteraction(

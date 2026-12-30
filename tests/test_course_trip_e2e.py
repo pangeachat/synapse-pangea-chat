@@ -57,17 +57,22 @@ class _TripCmsHandler(BaseHTTPRequestHandler):
                 .split(",")
             )
             code, body = 200, {
-                "docs": [
-                    {
-                        "id": "row-t1",
-                        "city_key": "es",
-                        "res": {
-                            "plan": {"activity_id": "t1", "coordinates": [-3.70, 40.42]}
-                        },
-                    }
-                ]
-                if "t1" in asked
-                else [],
+                "docs": (
+                    [
+                        {
+                            "id": "row-t1",
+                            "city_key": "es",
+                            "res": {
+                                "plan": {
+                                    "activity_id": "t1",
+                                    "coordinates": [-3.70, 40.42],
+                                }
+                            },
+                        }
+                    ]
+                    if "t1" in asked
+                    else []
+                ),
                 "hasNextPage": False,
             }
         elif path == "/api/activities-v2":
@@ -211,8 +216,8 @@ class TestCourseTripEndpoints(BaseSynapseE2ETest):
         self,
     ) -> None:
         await self._server()
-        (operator_id, admin_token) = await self.new_user("op", admin=True)
-        (teacher_id, teacher_token) = await self.new_user("teacher")
+        operator_id, admin_token = await self.new_user("op", admin=True)
+        teacher_id, teacher_token = await self.new_user("teacher")
         existing = {
             "version": 1,
             "revision": 2,
@@ -348,18 +353,10 @@ class TestCourseTripEndpoints(BaseSynapseE2ETest):
         self.assertEqual(resp.status_code, 200, resp.text)
 
         # A space with no local instructor is refused and reported.
-        (student_id, student_token) = await self.new_user("student")
-        lonely = self._create_space(
-            teacher_token,
-            [
-                {
-                    "type": _COURSE_PLAN,
-                    "state_key": "",
-                    "content": {"uuid": "quest-1", "l2": "es"},
-                }
-            ],
-        )
-        # The teacher steps down to power level 50: nobody local at 100 is left.
+        student_id, student_token = await self.new_user("student")
+        lonely = self._create_space(teacher_token, [])
+        # The creator steps down to power level 50 before the space is a
+        # course (a course's only teacher cannot): nobody local at 100 is left.
         self._put_state(
             teacher_token,
             lonely,
@@ -367,17 +364,20 @@ class TestCourseTripEndpoints(BaseSynapseE2ETest):
             "",
             {"users": {teacher_id: 50}, "users_default": 0, "state_default": 50},
         )
+        self._put_state(
+            teacher_token, lonely, _COURSE_PLAN, "", {"uuid": "quest-1", "l2": "es"}
+        )
         resp = self._post("slice_course", {"room_id": lonely}, admin_token)
         self.assertEqual(resp.status_code, 409, resp.text)
         self.assertIn("report", resp.json())
 
     async def test_the_ship_sits_at_the_busiest_stop_of_an_undated_course(self) -> None:
         await self._server()
-        (operator_id, admin_token) = await self.new_user("op", admin=True)
-        (teacher_id, teacher_token) = await self.new_user("teacher")
-        (s1_id, s1_token) = await self.new_user("s1")
-        (s2_id, s2_token) = await self.new_user("s2")
-        (s3_id, s3_token) = await self.new_user("s3")
+        operator_id, admin_token = await self.new_user("op", admin=True)
+        teacher_id, teacher_token = await self.new_user("teacher")
+        s1_id, s1_token = await self.new_user("s1")
+        s2_id, s2_token = await self.new_user("s2")
+        s3_id, s3_token = await self.new_user("s3")
         trip = {
             "version": 2,
             "revision": 1,
@@ -550,8 +550,8 @@ class TestCourseTripAutoSlice(TestCourseTripEndpoints):
 
     async def test_a_copy_an_app_writes_is_sliced_into_cities(self) -> None:
         await self._server()
-        (_, admin_token) = await self.new_user("op", admin=True)
-        (teacher_id, teacher_token) = await self.new_user("teacher")
+        _, admin_token = await self.new_user("op", admin=True)
+        teacher_id, teacher_token = await self.new_user("teacher")
         space = self._create_space(
             teacher_token,
             [

@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import random
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -21,7 +20,14 @@ from synapse.util.threepids import check_3pid_allowed, validate_email
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.email_policy import is_valid_email_address
-from synapse_pangea_chat.register_email.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.name_checks.hook import (
+    USERNAME_REFUSED_MESSAGE,
+    NameChecker,
+    NameRefusedError,
+)
+from synapse_pangea_chat.name_checks.signup import username_refused
+from synapse_pangea_chat.rate_limit import is_rate_limited
+from synapse_pangea_chat.request_body import read_json
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.register_email.register_email"
@@ -40,10 +46,19 @@ class RegisterEmailRequestToken(Resource):
 
     isLeaf = True
 
-    def __init__(self, api: ModuleApi, config: PangeaChatConfig):
+    def __init__(
+        self,
+        api: ModuleApi,
+        config: PangeaChatConfig,
+        *,
+        name_checker: Optional[NameChecker] = None,
+    ):
         super().__init__()
         self._api = api
         self._config = config
+        #: Set when name checks are on: a username the check refuses is
+        #: refused here, with a reason, before any email is sent.
+        self._name_checker = name_checker
         self._hs = api._hs
         self._registration_handler = self._hs.get_registration_handler()
         self._identity_handler = self._hs.get_identity_handler()
@@ -65,7 +80,7 @@ class RegisterEmailRequestToken(Resource):
 
     async def _async_render_POST(self, request: SynapseRequest):
         try:
-            body = self._extract_body_json(request)
+            body = read_json(request)
             if not isinstance(body, dict):
                 respond_with_json(
                     request,
@@ -100,7 +115,7 @@ class RegisterEmailRequestToken(Resource):
 
             # --- Rate limit by IP (unauthenticated endpoint) ---
             ip = request.getClientAddress().host
-            if is_rate_limited(ip, self._config):
+            if is_rate_limited("register_email", ip, self._config):
                 respond_with_json(
                     request,
                     429,
@@ -142,6 +157,19 @@ class RegisterEmailRequestToken(Resource):
                         "errcode": getattr(e.errcode, "value", str(e.errcode)),
                         "error": e.msg,
                     },
+                    send_cors=True,
+                )
+                return
+
+            # --- Name check (only for a username Synapse would accept) ---
+            if self._name_checker is not None and await username_refused(
+                self._name_checker, username
+            ):
+                refusal = NameRefusedError(USERNAME_REFUSED_MESSAGE)
+                respond_with_json(
+                    request,
+                    refusal.code,
+                    refusal.error_dict(None),
                     send_cors=True,
                 )
                 return
@@ -271,11 +299,3 @@ class RegisterEmailRequestToken(Resource):
                 {"errcode": "M_UNKNOWN", "error": "Internal server error"},
                 send_cors=True,
             )
-
-    def _extract_body_json(self, request: SynapseRequest):
-        try:
-            body = request.content.read()
-            return json.loads(body.decode("utf-8"))
-        # silent-ok: any failure reading or parsing the body - the caller answers 400
-        except Exception:
-            return None

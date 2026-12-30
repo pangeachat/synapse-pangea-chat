@@ -19,10 +19,15 @@ from synapse.api.errors import SynapseError
 
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
 from synapse_pangea_chat.email_invite.course_invitation_api import CourseInvitationAPI
+from synapse_pangea_chat.email_invite.course_missions import (
+    QUEST_NOT_FOUND,
+    CourseMissionsError,
+)
 from synapse_pangea_chat.email_invite.instructor_invitations import (
     InstructorInvitationAPI,
 )
 from synapse_pangea_chat.email_invite.provision_course import CourseProvisioner
+from tests import notice_cms_stub
 from tests.moderation_doubles import DbPoolDouble
 
 MODULE = "synapse_pangea_chat.email_invite.instructor_invitations"
@@ -35,12 +40,16 @@ EMAIL = "co-teacher@school.example"
 BODY = {"request_key": "invite-1", "room_id": ROOM, "teacher_email": EMAIL}
 
 
-_CODES = itertools.count(1)
+def _fresh_codes():
+    """A code minter for one test: every prepare mints its own code, as the real
+    search does, numbered from 01 within the test so no test's codes depend on
+    which tests ran before it."""
+    codes = itertools.count(1)
 
+    async def mint(*_args):
+        return f"n3wcd{next(codes) % 100:02d}"
 
-async def _fresh_code(*_args):
-    # Every prepare mints its own code, as the real search does.
-    return f"n3wcd{next(_CODES) % 100:02d}"
+    return mint
 
 
 def _event(content: dict, sender: str = OWNER) -> SimpleNamespace:
@@ -113,7 +122,7 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         self.blocked = AsyncMock(return_value=False)
         self.previously_admin = AsyncMock(return_value=False)
         for patcher in (
-            patch(f"{MODULE}.new_unique_code", AsyncMock(side_effect=_fresh_code)),
+            patch(f"{MODULE}.new_unique_code", AsyncMock(side_effect=_fresh_codes())),
             patch(f"{PROVISION}.is_blocked_by_room_admin", self.blocked),
             patch(f"{PROVISION}.was_previously_admin", self.previously_admin),
         ):
@@ -123,21 +132,24 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             self.api, MagicMock(), self.claims, self.invitations
         )
         self.notifier = MagicMock()
-        self.notifier.notify = AsyncMock()
+        self.notifier.notify_soon = MagicMock()
         self.provisioner = CourseProvisioner(
             self.api,
             self.invitations,
             self.claims,
             self.notifier,
-            course_missions=MagicMock(read=AsyncMock(return_value=None)),
+            course_missions=MagicMock(
+                read=AsyncMock(side_effect=CourseMissionsError(QUEST_NOT_FOUND))
+            ),
         )
 
     async def _call(self, method: str, body: Any = None, args: dict | None = None):
         request = MagicMock()
         request.args = args or {}
         respond = MagicMock()
-        with patch(f"{MODULE}.respond_with_json", respond), patch(
-            f"{MODULE}.extract_body_json", AsyncMock(return_value=body)
+        with (
+            patch(f"{MODULE}.respond_with_json", respond),
+            patch(f"{MODULE}.extract_body_json", AsyncMock(return_value=body)),
         ):
             await self.resource.handle(request, method)
         respond.assert_called_once()
@@ -159,11 +171,11 @@ class TestPrepare(_Base):
         self.assertEqual(answer["delivery_outcome"], "unsent")
         self.assertNotIn(EMAIL, str(answer))
         self.assertNotIn("n3wcd", str(answer))
-        [
-            digest_row
-        ] = self.api._hs.get_datastores.return_value.main.db_pool.connection.execute(
-            "SELECT invitation_id FROM pangea_course_invitation_code"
-        ).fetchall()
+        [digest_row] = (
+            self.api._hs.get_datastores.return_value.main.db_pool.connection.execute(
+                "SELECT invitation_id FROM pangea_course_invitation_code"
+            ).fetchall()
+        )
         self.assertEqual(digest_row[0], answer["invitation_id"])
         row = await self.invitations.get(answer["invitation_id"])
 
@@ -278,10 +290,15 @@ class TestPrepare(_Base):
             )
         sent = mailer.send_course_reminder.await_args.kwargs
         self.assertEqual(sent["email_address"], EMAIL)
-        self.assertEqual(sent["claim_url"], "https://app.example.test/fr3shcd")
+        # The email carries the link the invitation was prepared with: no fresh one is made.
+        self.assertEqual(
+            sent["claim_url"],
+            "https://app.example.test/n3wcd01?cinv=" + answer["invitation_id"],
+        )
         self.assertEqual(result["delivery_outcome"], "accepted")
         self.assertEqual(result["kind"], "instructor")
-        self.assertIsNotNone(await self.invitations.for_code("fr3shcd"))
+        self.assertIsNotNone(await self.invitations.for_code("n3wcd01"))
+        self.assertIsNone(await self.invitations.for_code("fr3shcd"))
 
 
 class TestList(_Base):
@@ -315,10 +332,71 @@ class TestList(_Base):
                 "completed_at_ms",
                 "deliveries",
                 "delivery_outcome",
+                "request_key",
+                "source",
             },
         )
         self.assertEqual(row["deliveries"], 0)
         self.assertEqual(row["room_id"], ROOM)
+        self.assertEqual(row["source"], "operator")
+        self.assertNotIn(EMAIL, str(body))
+
+    async def test_lists_a_dashboard_invitation_only_when_asked(self):
+        """The engagement runner reads this list and emails every row in it, so a
+        course admin's dashboard invitation (Synapse emails it) is left out unless
+        ``source=all`` asks for it; then each row says its source, and a row
+        written before sources existed reads as the operator's."""
+        operator = await self._prepare()
+        dashboard, _ = await self.invitations.prepare(
+            "@teacher:x",
+            "dashboard:" + "a" * 32,
+            {"kind": "instructor", "source": "dashboard", "title": "Course"},
+            "other@school.example",
+            "d4shcd1",
+            20,
+            room_id=ROOM,
+        )
+        status, body = await self._call("GET")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [r["invitation_id"] for r in body["invitations"]],
+            [operator["invitation_id"]],
+        )
+        status, body = await self._call("GET", args={b"source": [b"all"]})
+        self.assertEqual(status, 200)
+        sources = {r["invitation_id"]: r["source"] for r in body["invitations"]}
+        self.assertEqual(
+            sources,
+            {operator["invitation_id"]: "operator", dashboard: "dashboard"},
+        )
+        status, _ = await self._call("GET", args={b"source": [b"dashboard"]})
+        self.assertEqual(status, 400)
+
+    async def test_returns_only_a_request_key_in_the_runners_hashed_shape(self):
+        """The runner finds a person's invitations by comparing its own hashed key
+        (``instructor:`` and 32 lowercase hex characters). Any other key a caller
+        stored, which could be an address, comes back as null."""
+        hashed = "instructor:" + "0123456789abcdef" * 2
+        keys = {
+            hashed: hashed,
+            "instructor:" + "0123456789ABCDEF" * 2: None,
+            "instructor:" + "0123456789abcdef" * 2 + "0": None,
+            "instructor:" + "0123456789abcde": None,
+            EMAIL: None,
+            "invite-3": None,
+        }
+        ids = {}
+        for i, key in enumerate(keys):
+            self.api._hs.get_clock.return_value.time_msec.return_value = 100 + i
+            ids[(await self._prepare(request_key=key))["invitation_id"]] = key
+        status, body = await self._call("GET")
+        self.assertEqual(status, 200)
+        returned = {
+            row["invitation_id"]: row["request_key"]
+            for row in body["invitations"]
+            if row["invitation_id"] in ids
+        }
+        self.assertEqual(returned, {ident: keys[key] for ident, key in ids.items()})
         self.assertNotIn(EMAIL, str(body))
 
     async def test_filters_by_status_and_refuses_unknown_ones(self):
@@ -413,7 +491,7 @@ class TestClaim(_Base):
 
     async def test_completion_owes_no_share_kit_and_writes_no_claim_row(self):
         await self._claim()
-        self.notifier.notify.assert_not_called()
+        self.notifier.notify_soon.assert_not_called()
         self.assertEqual(await self.claims.outstanding_notices(1_000), [])
         self.assertIsNone(await self.claims.get(ROOM))
         self.assertEqual(await self.claims.rooms_for_admin_code("n3wcd01"), [])
@@ -515,3 +593,11 @@ class TestClaim(_Base):
         with self.assertRaises(SynapseError) as error:
             await self._claim(user="@other:x")
         self.assertEqual(error.exception.errcode, "ORG.PANGEA.CODE_NOT_FOUND")
+
+
+def setUpModule() -> None:
+    notice_cms_stub.start()
+
+
+def tearDownModule() -> None:
+    notice_cms_stub.stop()

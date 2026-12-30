@@ -1,4 +1,4 @@
-"""The Safety page's endpoints, its startup sweep and its one-time backfill.
+"""The Safety page's endpoints and its one-time backfill.
 
 The handlers are driven against a homeserver double whose database is real
 SQLite (see `tests/moderation_doubles.py`). What a real Synapse decides - the
@@ -20,19 +20,18 @@ from synapse.http.site import SynapseRequest
 from synapse.types import UserID
 
 from synapse_pangea_chat import PangeaChat
+from synapse_pangea_chat.moderation.courses import ChatCourses
 from synapse_pangea_chat.moderation.disposition import CREATE_TABLE_SQL
 from synapse_pangea_chat.moderation.incidents import (
     ACTION_PRESERVED,
     ACTION_REDACTED,
     ACTION_REPORTED,
-    OUTCOME_FAILED,
-    OUTCOME_PENDING,
     OUTCOME_REMOVED,
     OUTCOME_UNKNOWN,
     SOURCE_REPORT,
     IncidentStore,
-    new_attempt_id,
 )
+from synapse_pangea_chat.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.safety_incidents.handlers import (
     FORBIDDEN_READ,
     ReadHandler,
@@ -40,7 +39,6 @@ from synapse_pangea_chat.safety_incidents.handlers import (
 )
 from synapse_pangea_chat.safety_incidents.resources import (
     SafetyReport,
-    SlidingWindowLimit,
 )
 from synapse_pangea_chat.safety_incidents.startup import (
     STATEMENTS as STARTUP_STATEMENTS,
@@ -232,7 +230,7 @@ class TestReportAdmission(ReportCase):
 
 
 class TestReportSnapshot(ReportCase):
-    async def test_a_report_snapshots_sender_text_reason_and_the_subjects_course(
+    async def test_a_report_snapshots_sender_text_reason_and_the_chats_course(
         self,
     ) -> None:
         status, payload = await self._report()
@@ -250,11 +248,34 @@ class TestReportSnapshot(ReportCase):
         self.assertEqual(row.text, "you are awful")
         self.assertEqual(row.reason, "this is bullying")
         self.assertEqual(row.room_name, "Week 3 chat")
+        self.assertIsNone(row.room_members, "a named chat records only its name")
         self.assertEqual(
             row.course_ids,
             (COURSE_A,),
-            "a teacher's report reached a course other than the learner's",
+            "a report reached a course other than the chat's",
         )
+
+    async def test_a_report_in_a_private_chat_records_who_was_in_it(self) -> None:
+        handler = ReportHandler(
+            self.hs, self.store, self.world.courses(), _classroom().room_names()
+        )
+        status, payload = await handler.report(
+            UserID.from_string(TEACHER), _report_body()
+        )
+        self.assertEqual(status, 200)
+        row = await self.store.get(payload["incident_id"])
+        assert row is not None
+        self.assertEqual(row.room_members, (STUDENT, TEACHER))
+        self.assertEqual(row.room_member_count, 2)
+
+    async def test_a_report_in_a_course_chat_reaches_only_that_course(
+        self,
+    ) -> None:
+        """The teacher's other course (B) never sees it."""
+        status, payload = await self._report()
+        row = await self.store.get(payload["incident_id"])
+        assert row is not None
+        self.assertEqual(row.course_ids, (COURSE_A,))
 
     async def test_a_retry_with_the_same_id_is_idempotent(self) -> None:
         first = await self._report()
@@ -329,6 +350,98 @@ class TestReportSnapshot(ReportCase):
 # ---------------------------------------------------------------------------
 
 
+PROTECTED = "!protected:example.org"
+
+
+class _MembershipCourses(ChatCourses):
+    """The chat's courses, and also - as membership-based routing would ask -
+    the courses a user is joined to. A direct message is private (Will on
+    synapse#450), so a report must never be routed by the second."""
+
+    def __init__(self, world: Any) -> None:
+        super().__init__(
+            state_at=world.state_at, current_position=lambda: world.position
+        )
+        self._world = world
+
+    async def for_user(self, user_id: str, position: int) -> Tuple[str, ...]:
+        joined = self._world.joined.get(user_id, ())
+        return tuple(sorted(r for r in joined if self._world.plans.get(r)))
+
+
+class TestReportRouting(ReportCase):
+    """A report goes to the course owning the chat and to each Protected
+    course managing the reported student; nowhere else."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.managed: Dict[str, Tuple[str, ...]] = {}
+        self.handler = ReportHandler(
+            self.hs,
+            self.store,
+            _MembershipCourses(self.world),
+            self.world.room_names(),
+            managing_courses=self._managing,
+        )
+
+    async def _managing(self, user_id: str) -> Tuple[str, ...]:
+        return self.managed.get(user_id, ())
+
+    async def _courses(self, reporter: str = TEACHER) -> Tuple[str, ...]:
+        status, payload = await self._report(reporter)
+        self.assertEqual(status, 200)
+        row = await self.store.get(payload["incident_id"])
+        assert row is not None
+        return tuple(row.course_ids or ())
+
+    async def test_a_dm_report_about_an_unmanaged_student_reaches_no_course(
+        self,
+    ) -> None:
+        """Recorded only, though the two share course A and the reporter
+        also teaches B."""
+        self.world.unlink(COURSE_A, ROOM)
+        self.assertEqual(await self._courses(), ())
+        self.assertEqual(len(_rows(self.hs.store.db_pool)), 1)
+
+    async def test_a_dm_report_about_a_managed_student_reaches_only_protected(
+        self,
+    ) -> None:
+        """Their Protected course, not course A they share, nor B."""
+        self.world.unlink(COURSE_A, ROOM)
+        self.managed[STUDENT] = (PROTECTED,)
+        self.assertEqual(await self._courses(), (PROTECTED,))
+
+    async def test_a_course_chat_report_about_a_managed_student_adds_protected(
+        self,
+    ) -> None:
+        self.managed[STUDENT] = (PROTECTED, COURSE_A)
+        self.assertEqual(await self._courses(), (COURSE_A, PROTECTED))
+
+    async def test_a_course_chat_report_about_an_unmanaged_student_is_unchanged(
+        self,
+    ) -> None:
+        self.managed[TEACHER] = (PROTECTED,)  # the reporter's management is no matter
+        self.assertEqual(await self._courses(), (COURSE_A,))
+
+    async def test_a_failed_management_lookup_fails_the_report(self) -> None:
+        """Raised, as the chat's lookup is, so the client's retry with the
+        same id routes it; nothing is recorded meanwhile."""
+
+        async def broken(user_id: str) -> Tuple[str, ...]:
+            raise RuntimeError("down")
+
+        self.handler = ReportHandler(
+            self.hs,
+            self.store,
+            self.world.courses(),
+            self.world.room_names(),
+            managing_courses=broken,
+        )
+        with self.assertRaises(RuntimeError):
+            await self._report()
+        self.assertEqual(_rows(self.hs.store.db_pool), [])
+
+
 class TestReadIsCourseAdminsOnly(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.hs = FakeHomeServer()
@@ -366,6 +479,8 @@ class TestReadIsCourseAdminsOnly(unittest.IsolatedAsyncioTestCase):
                 "reporter_id",
                 "room_id",
                 "room_name",
+                "room_members",
+                "room_member_count",
                 "event_id",
                 "categories",
                 "self_harm",
@@ -414,16 +529,6 @@ class TestReadIsCourseAdminsOnly(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 400, value)
 
 
-class TestRateLimit(unittest.TestCase):
-    def test_sliding_window(self) -> None:
-        limit = SlidingWindowLimit(2, 60)
-        self.assertFalse(limit.is_limited("@a:x", now=0))
-        self.assertFalse(limit.is_limited("@a:x", now=1))
-        self.assertTrue(limit.is_limited("@a:x", now=2))
-        self.assertFalse(limit.is_limited("@b:x", now=2), "callers share a budget")
-        self.assertFalse(limit.is_limited("@a:x", now=62))
-
-
 class TestConfig(unittest.TestCase):
     def test_defaults_and_validation(self) -> None:
         required = {"cms_base_url": "http://cms.invalid", "cms_service_api_key": "k"}
@@ -469,7 +574,11 @@ class TestReportNeverLogsTextOrReason(ReportCase):
         homeserver = SimpleNamespace(
             get_auth=lambda: SimpleNamespace(get_user_by_req=_auth)
         )
-        resource = SafetyReport(homeserver, self.handler, SlidingWindowLimit(100, 60))
+        resource = SafetyReport(
+            homeserver,
+            self.handler,
+            SlidingWindowRateLimiter(requests_per_burst=100, burst_duration_seconds=60),
+        )
         request = SimpleNamespace(content=io.BytesIO(body), args={})
 
         def _respond(_request: Any, status: int, payload: Any, send_cors: bool) -> None:
@@ -513,7 +622,7 @@ class TestReportNeverLogsTextOrReason(ReportCase):
 
 
 # ---------------------------------------------------------------------------
-# Startup: the sweep and the backfill
+# Startup: the backfill
 # ---------------------------------------------------------------------------
 
 
@@ -527,88 +636,6 @@ class StartupCase(unittest.IsolatedAsyncioTestCase):
         return SafetyIncidentsStartup(
             self.hs, self.store, self.world.courses(), self.world.room_names()
         )
-
-
-class TestStartupSweep(StartupCase):
-    async def _pending(self, name: str, attempt_id: Optional[str]) -> None:
-        await self.store.insert(
-            _incident(
-                incident_id=f"mod:${name}",
-                event_id=f"${name}",
-                action=ACTION_REDACTED,
-                outcome=OUTCOME_PENDING,
-                attempt_id=attempt_id,
-            )
-        )
-
-    async def _outcome_of(self, name: str) -> Optional[str]:
-        row = await self.store.get(f"mod:${name}")
-        assert row is not None
-        return row.outcome
-
-    async def test_pending_rows_left_by_another_process_are_settled(self) -> None:
-        await self._pending("gone", "crashed-process:1")
-        await self._pending("up", "crashed-process:2")
-        await self._pending("missing", None)
-        await self._pending("live", new_attempt_id())
-        await self.store.insert(
-            _incident(
-                incident_id="mod:$failed", event_id="$failed", outcome=OUTCOME_FAILED
-            )
-        )
-        self.hs.store.events["$gone"] = FakeEvent(event_id="$gone", redacted=True)
-        self.hs.store.events["$up"] = FakeEvent(event_id="$up")
-        self.assertEqual(await self._startup().sweep(), 3)
-        self.assertEqual(await self._outcome_of("gone"), OUTCOME_REMOVED)
-        self.assertEqual(await self._outcome_of("up"), OUTCOME_UNKNOWN)
-        self.assertEqual(await self._outcome_of("missing"), OUTCOME_UNKNOWN)
-        self.assertEqual(
-            await self._outcome_of("live"),
-            OUTCOME_PENDING,
-            "the sweep settled an attempt this process is still running",
-        )
-        self.assertEqual(await self._outcome_of("failed"), OUTCOME_FAILED)
-
-    async def test_an_ordinary_update_does_not_hide_a_crashed_attempt(self) -> None:
-        """A preserve verdict after boot rewrites the row - action, categories,
-        `updated_ms` - without starting an attempt. The crashed attempt it
-        carries is still the one the sweep must settle."""
-        await self._pending("crashed", "crashed-process:1")
-        await self.store.upsert_verdict(
-            _incident(
-                incident_id="mod:$crashed",
-                event_id="$crashed",
-                action=ACTION_PRESERVED,
-                categories=("self_harm",),
-                self_harm=True,
-            )
-        )
-        self.assertEqual(await self._startup().sweep(), 1)
-        self.assertEqual(await self._outcome_of("crashed"), OUTCOME_UNKNOWN)
-
-
-class TestTheSweepNeverTouchesANewAttempt(StartupCase):
-    async def test_a_row_taken_over_after_it_was_read_is_left_alone(self) -> None:
-        """The sweep reads its list, and a new attempt in this process takes
-        the row over before the sweep reaches it. The settle is scoped to the
-        attempt the list named, so the live attempt keeps the row."""
-        await self.store.insert(
-            _incident(
-                incident_id="mod:$live",
-                event_id="$live",
-                outcome=OUTCOME_PENDING,
-                attempt_id=new_attempt_id(),
-            )
-        )
-
-        async def _stale_list() -> List[Tuple[str, Optional[str], Optional[str]]]:
-            return [("mod:$live", "$live", "crashed-process:1")]
-
-        with patch.object(self.store, "pending", _stale_list):
-            self.assertEqual(await self._startup().sweep(), 0)
-        row = await self.store.get("mod:$live")
-        assert row is not None
-        self.assertEqual(row.outcome, OUTCOME_PENDING)
 
 
 _SYNAPSE_TABLES = (
@@ -654,16 +681,31 @@ class TestBackfill(StartupCase):
         )
         self.hs.store.db_pool.connection.commit()
 
+    async def test_a_legacy_decision_in_a_private_chat_records_its_members_then(
+        self,
+    ) -> None:
+        sent_at = self.world.position
+        self.world.join(OUTSIDER, ROOM)
+        self._event(
+            "$msg", ROOM, sent_at, content={"msgtype": "m.text", "body": "awful"}
+        )
+        self._decision("$msg", "redacted", "harassment")
+        self.assertEqual(await self._startup().backfill(), 1)
+        row = await self.store.get("mod:$msg")
+        assert row is not None
+        self.assertEqual(row.room_members, (STUDENT, TEACHER))
+        self.assertEqual(row.room_member_count, 2)
+
     async def test_the_legacy_decisions_are_copied_with_the_courses_of_their_time(
         self,
     ) -> None:
-        """The learner was in course A when the message was sent and has left
-        since; they joined course B after it. The row belongs to A only."""
+        """The chat was course A's when the message was sent and has moved to
+        course B since. The row belongs to A only."""
         self.world.rename(ROOM, "Then")
         sent_at = self.world.position
         self.world.rename(ROOM, "Now")
-        self.world.leave(STUDENT, COURSE_A)
-        self.world.join(STUDENT, COURSE_B)
+        self.world.unlink(COURSE_A, ROOM)
+        self.world.link(COURSE_B, ROOM)
         self._event(
             "$msg", ROOM, sent_at, content={"msgtype": "m.text", "body": "awful"}
         )
@@ -724,6 +766,22 @@ class TestBackfill(StartupCase):
         self._decision("$later", "redacted", "hate")
         self.assertEqual(await startup.backfill(), 0, "the backfill ran twice")
         self.assertIsNone(await self.store.get("mod:$later"))
+
+    async def test_a_decision_whose_event_is_gone_is_stored_and_reported(
+        self,
+    ) -> None:
+        """No event row means no course can be named: the row is kept, on no
+        course page, and Sentry hears of it without the event id."""
+        from .sentry_doubles import capture_sentry
+
+        sent = capture_sentry(self)
+        self._decision("$gone", "redacted", "hate")
+        self.assertEqual(await self._startup().backfill(), 1)
+        row = await self.store.get("mod:$gone")
+        assert row is not None
+        self.assertEqual(row.course_ids, ())
+        self.assertEqual([e["reason"] for e in sent], ["safety.backfill.no_courses"])
+        self.assertNotIn("$gone", repr(sent))
 
     async def test_a_row_that_fails_leaves_the_backfill_to_run_again(self) -> None:
         self._event("$ok", ROOM, 5, content={"msgtype": "m.text", "body": "x"})

@@ -84,28 +84,6 @@ class TestStoreAgainstADatabase(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(claim.promoted_at_ms)
                 self.assertTrue(await self.store.code_in_use(code))
 
-    async def test_a_withdrawn_code_opens_nothing(self) -> None:
-        await self.store.add_code(self.ROOM, "r3mind1", 5)
-        await self.store.remove_code("r3mind1")
-
-        self.assertEqual(await self.store.rooms_for_admin_code("r3mind1"), [])
-        self.assertFalse(await self.store.code_in_use("r3mind1"))
-        self.assertEqual(await self.store.rooms_for_admin_code(self.CODE), [self.ROOM])
-
-    async def test_reminder_target_reads_the_address_and_whether_it_is_claimed(
-        self,
-    ) -> None:
-        target = await self.store.reminder_target(self.ROOM)
-        assert target is not None
-        self.assertEqual(target.requested_email, "t@school.example")
-        self.assertFalse(target.claimed)
-        self.assertIsNone(await self.store.reminder_target("!other:x"))
-
-        self.assertTrue(await self.store.claim(self.ROOM, self.TEACHER, 1))
-        target = await self.store.reminder_target(self.ROOM)
-        assert target is not None
-        self.assertTrue(target.claimed)
-
     async def test_the_claim_code_finds_its_room_until_it_is_spent(self) -> None:
         self.assertEqual(await self.store.rooms_for_admin_code("ADM1NAB"), [self.ROOM])
         self.assertEqual(await self.store.rooms_for_admin_code("0ther1c"), [])
@@ -219,8 +197,7 @@ class TestBackfillFromTheOneCodeColumn(unittest.IsolatedAsyncioTestCase):
 
         pool = DbPoolDouble()
         # The claim table as it was before the code table existed.
-        pool.connection.execute(
-            """
+        pool.connection.execute("""
             CREATE TABLE pangea_course_claim (
                 room_id TEXT PRIMARY KEY, requested_email TEXT,
                 admin_code_sha256 TEXT NOT NULL, created_at_ms BIGINT NOT NULL,
@@ -228,8 +205,7 @@ class TestBackfillFromTheOneCodeColumn(unittest.IsolatedAsyncioTestCase):
                 notice_attempts INTEGER NOT NULL DEFAULT 0,
                 notice_leased_until_ms BIGINT, notice_sent_at_ms BIGINT
             )
-            """
-        )
+            """)
         pool.connection.execute(
             "INSERT INTO pangea_course_claim (room_id, requested_email, admin_code_sha256, created_at_ms) VALUES (?, ?, ?, ?)",
             ("!legacy:x", "t@school.example", admin_code_digest("l3gacy1"), 0),

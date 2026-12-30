@@ -21,17 +21,20 @@ For every space and each of its default chats: every member of the space is join
 
 ## When the rule is applied
 
-Three events on a space apply it. Nothing else does, and events inside the chats themselves never do.
+Four events apply it: the three space events below, and a Protected course's "Course chats and sessions" switch turning back on. Nothing else does, and events inside the chats themselves never do.
 
 | Event on the space | What happens |
 |---|---|
 | A default chat is linked to the space (`m.space.child`), which the client sends right after creating the chat | Every member is joined and every space admin made an admin, so the chat starts complete. |
 | A user joins the space | They are joined to each default chat the space already has. A profile change, which Matrix also sends as a join event, is not a join and puts nobody back into a chat they were removed from. |
 | The space's power levels change | Each default chat's admins are brought in line with the space's admins, in both directions. |
+| A Protected course's "Course chats and sessions" switch turns back on | Members kept out of a default chat while it was off are joined to it. |
 
 Synapse waits on the hook that sees these events for every event on the homeserver, so the hook only does a cheap check inline and hands the work to a background task.
 
 Members are joined directly, as themselves, with no invite: the chats admit space members by join rule, and inviting first would double the events and hit Synapse's per-room invite limit sooner. A chat whose join rule does not admit space members, one created before that rule, is joined by invite instead, the way the membership endpoint does it. Joins are still subject to Synapse's per-room join limit, so a large class is joined at that limit's pace in the background rather than failing. Banned members are skipped. A member who left a default chat is joined again the next time that chat is fully synced, by a new admin or a repair run; that is deliberate for a teacher channel, to be revisited only on complaint. Orchestrated joins are exempt from the [blocked join gate](blocked-join-gate.instructions.md), like every other server-side join.
+
+A Protected course's students are always in Announcements, where only admins post, even while its chats are off.
 
 Within one sync the promotions come first, then the joins, then the demotions, so a demotion can never remove the one member who could still let the others in; and no demotion is sent when no space admin would remain joined at admin power in the chat. A promotion in a chat is sent by a joined admin of that chat: at creation its creator, afterwards any mirrored space admin. A chat with no joined admin cannot be brought in line by a sync; that is logged and captured to Sentry, and the sync never repairs it by promoting someone, the same stance the [instructor-invitation sender rule](knock-with-code.instructions.md#codes-share-kit-and-existing-courses) takes. Only an operator can restore such a chat, one at a time ([Recovering a chat with no admin](#recovering-a-chat-with-no-admin)). A demotion is sent by the member being demoted, because Matrix lets an admin lower only their own level and never another admin's; a demoted member who has already left the chat keeps their stale entry until they rejoin and the next sync.
 

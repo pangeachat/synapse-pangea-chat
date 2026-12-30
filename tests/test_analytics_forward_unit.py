@@ -13,12 +13,15 @@ import os
 import unittest
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from synapse.api.errors import LimitExceededError
+
 from synapse_pangea_chat.analytics_forward.config import (
     AnalyticsForwardConfig,
     parse_analytics_forward_config,
 )
 from synapse_pangea_chat.analytics_forward.forwarder import (
     BUSY_PAUSE_SECONDS,
+    INGEST_MAX_EVENTS,
     MAX_BACKOFF_SECONDS,
     PROFILE_CLOCK_GRACE_MS,
     SAFETY_BATCH_MAX,
@@ -35,6 +38,7 @@ from synapse_pangea_chat.analytics_forward.wire import (
     is_forwarded,
 )
 from synapse_pangea_chat.moderation.incidents import (
+    SOURCE_NAME,
     Incident,
     IncidentStore,
     read_outbox,
@@ -42,7 +46,9 @@ from synapse_pangea_chat.moderation.incidents import (
     settle_outbox,
 )
 
+from .mock_analytics_ingest import held_by_the_ingest
 from .moderation_doubles import DbPoolDouble, EventStoreDouble, HomeServerDouble
+from .sentry_doubles import capture_sentry
 
 SECRET = "s" * 40
 
@@ -94,6 +100,8 @@ class FakeStore:
         #: The rooms the course filter passes; None passes every room.
         self.course_room_ids: Optional[Set[str]] = None
         self.filtered: List[Set[str]] = []
+        #: Each room's current state (forwarded types), as Synapse holds it.
+        self.state: Dict[str, List[FakeEvent]] = {}
         # The safety record and its outbox on a real SQLite database, written
         # by the real IncidentStore and read by the same SQL the forwarder's
         # store runs (moderation/incidents.py).
@@ -126,6 +134,9 @@ class FakeStore:
             rows[-1].internal_metadata.stream_ordering if len(rows) >= limit else upto
         )
         return rows, reached
+
+    async def current_state(self, room_id: str) -> List[FakeEvent]:
+        return list(self.state.get(room_id, []))
 
     async def course_rooms(self, room_ids: Iterable[str]) -> Set[str]:
         asked = set(room_ids)
@@ -367,6 +378,209 @@ class TestCourseRoomFilter(unittest.IsolatedAsyncioTestCase):
         await fwd.step()
         # An owed invite would be named in the batch until answered.
         self.assertEqual([b["pending_accepts"] for b in ingest.bodies], [[]])
+
+
+class TestNewRoomCarriesItsInitialState(unittest.IsolatedAsyncioTestCase):
+    """admin-dash-api#504: a read can land between createRoom's first events
+    and the rest of its initial state. The batch that carries a room's create
+    carries the room's current state with it, so the dashboard never holds a
+    new course without its plan."""
+
+    async def test_the_create_batch_carries_the_course_plan(self) -> None:
+        course = "!course:hs"
+        create = FakeEvent(2, "m.room.create", "", {"type": "m.space"}, course)
+        member = FakeEvent(3, "m.room.member", "@t:hs", {"membership": "join"}, course)
+        plan = FakeEvent(9, "pangea.course_plan", "", {"l2": "es"}, course)
+        name = FakeEvent(10, "m.room.name", "", {"name": "Class"}, course)
+        store = FakeStore([create, member, plan, name], head=3)
+        store.state[course] = [create, member, plan, name]
+        ingest = Ingest()
+        fwd = _forwarder(store, ingest, Clock())
+        await fwd.start()
+        await fwd.step()
+
+        self.assertEqual(_delivered_positions(ingest), [2, 3, 9, 10])
+        self.assertEqual(ingest.bodies[0]["delivered_through"], 3)
+
+    async def test_an_invite_in_the_carried_state_is_owed(self) -> None:
+        room = "!an:hs"
+        create = FakeEvent(2, "m.room.create", "", {"type": "p.analytics"}, room)
+        invite = FakeEvent(5, "m.room.member", "@t:hs", {"membership": "invite"}, room)
+        store = FakeStore([create, invite], head=2)
+        store.state[room] = [create, invite]
+        ingest = Ingest()
+        fwd = _forwarder(store, ingest, Clock())
+        await fwd.start()
+        await fwd.step()
+
+        self.assertEqual(_delivered_positions(ingest), [2, 5])
+        self.assertEqual(
+            ingest.bodies[0]["pending_accepts"], [{"room_id": room, "user_id": "@t:hs"}]
+        )
+
+    async def test_a_create_whose_state_would_not_fit_starts_the_next_batch(
+        self,
+    ) -> None:
+        course = "!course:hs"
+        events = [FakeEvent(p) for p in range(1, 1001)]
+        create = FakeEvent(998, "m.room.create", "", {"type": "m.space"}, course)
+        events[997] = create
+        state = [create] + [
+            FakeEvent(
+                p,
+                "pangea.course_plan" if p == 1001 else "m.room.member",
+                "" if p == 1001 else f"@u{p}:hs",
+                {"membership": "join"},
+                course,
+            )
+            for p in range(1001, 1006)
+        ]
+        store = FakeStore(events, head=1000)
+        store.state[course] = state
+        ingest = Ingest()
+        fwd = _forwarder(store, ingest, Clock(), batch_max=1000)
+        await fwd.start()
+
+        self.assertTrue(await fwd.step())
+        first = ingest.bodies[0]
+        self.assertLessEqual(len(first["events"]), INGEST_MAX_EVENTS)
+        self.assertEqual(first["delivered_through"], 997)
+        self.assertEqual(store.cursor, 997)
+        self.assertNotIn(998, [e["stream_pos"] for e in first["events"]])
+
+        await fwd.step()
+        second = [e["stream_pos"] for e in ingest.bodies[1]["events"]]
+        self.assertEqual(second, [998, 999, 1000, 1001, 1002, 1003, 1004, 1005])
+        self.assertEqual(store.cursor, 1000)
+
+    async def test_a_room_with_more_state_than_a_batch_is_capped(self) -> None:
+        course = "!course:hs"
+        create = FakeEvent(2, "m.room.create", "", {"type": "m.space"}, course)
+        store = FakeStore([create], head=2)
+        store.state[course] = [create] + [
+            FakeEvent(p, "m.room.member", f"@u{p}:hs", {"membership": "join"}, course)
+            for p in range(10, 1510)
+        ]
+        ingest = Ingest()
+        fwd = _forwarder(store, ingest, Clock())
+        await fwd.start()
+        with self.assertLogs(
+            "synapse.modules.synapse_pangea_chat.analytics_forward", "WARNING"
+        ):
+            await fwd.step()
+
+        sent = [e["stream_pos"] for e in ingest.bodies[0]["events"]]
+        self.assertEqual(len(sent), INGEST_MAX_EVENTS)
+        self.assertEqual(sent[:2], [2, 10])
+        self.assertEqual(store.cursor, 2)
+
+    async def test_a_room_that_becomes_a_course_goes_out_whole_with_its_plan(
+        self,
+    ) -> None:
+        # The read lands after createRoom's create and the creator's join but
+        # before the plan: the room is no course yet, so both are skipped.
+        course = "!course:hs"
+        create = FakeEvent(2, "m.room.create", "", {"type": "m.space"}, course)
+        member = FakeEvent(3, "m.room.member", "@t:hs", {"membership": "join"}, course)
+        power = FakeEvent(5, "m.room.power_levels", "", {"users": {}}, course)
+        plan = FakeEvent(9, "pangea.course_plan", "", {"l2": "es"}, course)
+        store = FakeStore([create, member, power, plan], head=3)
+        store.course_room_ids = set()
+        store.state[course] = [create, member]
+        ingest = Ingest()
+        fwd = _forwarder(store, ingest, Clock())
+        await fwd.start()
+        await fwd.step()
+        self.assertEqual(_delivered_positions(ingest), [])
+        self.assertEqual(store.cursor, 3)
+
+        # The plan arrives and the room is now a course: the batch carrying
+        # the plan carries the create and the join it missed.
+        store.head_pos = 9
+        store.course_room_ids = {course}
+        store.state[course] = [create, member, power, plan]
+        await fwd.step()
+
+        last = [e["stream_pos"] for e in ingest.bodies[-1]["events"]]
+        self.assertEqual(sorted(last), [2, 3, 5, 9])
+        self.assertEqual(ingest.bodies[-1]["delivered_through"], 9)
+
+    async def test_a_plan_whose_state_would_not_fit_starts_the_next_batch(
+        self,
+    ) -> None:
+        course = "!course:hs"
+        events = [FakeEvent(p) for p in range(1, 1001)]
+        plan = FakeEvent(998, "pangea.course_plan", "", {"l2": "es"}, course)
+        events[997] = plan
+        state = [
+            FakeEvent(
+                p,
+                "m.room.create" if p == 1001 else "m.room.member",
+                "" if p == 1001 else f"@u{p}:hs",
+                {"membership": "join"},
+                course,
+            )
+            for p in range(1001, 1006)
+        ] + [plan]
+        store = FakeStore(events, head=1000)
+        store.state[course] = state
+        ingest = Ingest()
+        fwd = _forwarder(store, ingest, Clock(), batch_max=1000)
+        await fwd.start()
+
+        self.assertTrue(await fwd.step())
+        first = ingest.bodies[0]
+        self.assertLessEqual(len(first["events"]), INGEST_MAX_EVENTS)
+        self.assertEqual(first["delivered_through"], 997)
+        self.assertEqual(store.cursor, 997)
+        self.assertNotIn(998, [e["stream_pos"] for e in first["events"]])
+
+        await fwd.step()
+        second = [e["stream_pos"] for e in ingest.bodies[1]["events"]]
+        self.assertEqual(second, [998, 999, 1000, 1001, 1002, 1003, 1004, 1005])
+        self.assertEqual(store.cursor, 1000)
+
+    async def test_a_plan_in_the_create_batch_adds_nothing_twice(self) -> None:
+        course = "!course:hs"
+        create = FakeEvent(2, "m.room.create", "", {"type": "m.space"}, course)
+        member = FakeEvent(3, "m.room.member", "@t:hs", {"membership": "join"}, course)
+        plan = FakeEvent(9, "pangea.course_plan", "", {"l2": "es"}, course)
+        store = FakeStore([create, member, plan], head=9)
+        store.state[course] = [create, member, plan]
+        ingest = Ingest()
+        fwd = _forwarder(store, ingest, Clock())
+        await fwd.start()
+        await fwd.step()
+
+        self.assertEqual(_delivered_positions(ingest), [2, 3, 9])
+
+    async def test_a_plan_with_a_state_key_reads_no_state(self) -> None:
+        course = "!course:hs"
+        store = FakeStore(
+            [FakeEvent(4, "pangea.course_plan", "x", {"l2": "es"}, room_id=course)],
+            head=4,
+        )
+        store.state[course] = [FakeEvent(1, "m.room.create", "", {}, course)]
+        ingest = Ingest()
+        fwd = _forwarder(store, ingest, Clock())
+        await fwd.start()
+        await fwd.step()
+
+        self.assertEqual(_delivered_positions(ingest), [4])
+
+    async def test_a_batch_with_no_create_reads_no_state(self) -> None:
+        course = "!course:hs"
+        store = FakeStore(
+            [FakeEvent(4, "m.room.name", "", {"name": "Class"}, room_id=course)],
+            head=4,
+        )
+        store.state[course] = [FakeEvent(1, "m.room.create", "", {}, course)]
+        ingest = Ingest()
+        fwd = _forwarder(store, ingest, Clock())
+        await fwd.start()
+        await fwd.step()
+
+        self.assertEqual(_delivered_positions(ingest), [4])
 
 
 class TestCursorOnlyOnAck(unittest.IsolatedAsyncioTestCase):
@@ -752,7 +966,66 @@ class TestConsentFence(unittest.IsolatedAsyncioTestCase):
         await fwd.step()
         self.assertEqual(ingest.bodies[-1]["accept_join_pos"], 9)
 
-    async def test_failing_join_retried_once_per_poll(self) -> None:
+    async def test_invite_answered_again_in_flight_is_fenced_before_release(
+        self,
+    ) -> None:
+        """The room's create goes out with the room's current state, which
+        can already hold an invite the head read stopped short of. The next
+        read brings the invite again, after its join, and it is owed again.
+        Its second answer can land while the batch carrying the fence, and
+        naming the invite, is in flight; that batch's acknowledgement clears
+        the fence, so the release goes out without it. The ingest keeps the
+        highest fence it was sent, so it holds the join's position before the
+        release and after."""
+        create = FakeEvent(2, "m.room.create", "", {"type": "p.analytics"}, "!a:hs")
+        invite = self._invite(4)
+        store = FakeStore([create, invite], head=2)
+        store.state["!a:hs"] = [create, invite]
+        consent = FakeConsent()
+        consent.position = 9
+        clock = Clock()
+        launched: List[Any] = []
+        acked: List[dict] = []
+
+        async def post(body: dict) -> Any:
+            sent = json.loads(json.dumps(body))
+            while launched:  # each answer launched so far lands in flight
+                await launched.pop(0)()
+            acked.append(sent)
+            return {"delivered_through": body["delivered_through"], "rejected": 0}
+
+        fwd = Forwarder(
+            store=store,
+            post=post,
+            consent=consent,
+            clock_ms=clock.now,
+            sleep=clock.sleep,
+            run_in_background=lambda f: (
+                None if f == fwd.drain else launched.append(f)
+            ),
+            batch_max=10,
+            poll_seconds=5,
+            start_position=0,
+        )
+        await fwd.start()
+        await fwd.step()  # the create, and the invite from its state
+        self.assertEqual(store.cursor, 2)  # below the invite
+        store.events.append(
+            FakeEvent(
+                9, "m.room.member", "@teacher:hs", {"membership": "join"}, "!a:hs"
+            )
+        )
+        store.head_pos = 9
+        await fwd.step()  # the invite again: owed again, answered in flight
+        clock.ms += 5_000
+        await fwd.step()  # the heartbeat carries the release
+
+        self.assertEqual(consent.calls, [self.INVITE, self.INVITE])
+        self.assertEqual(
+            held_by_the_ingest(acked), [(0, self.OWED), (9, self.OWED), (9, [])]
+        )
+
+    async def test_failing_join_is_first_retried_after_one_poll(self) -> None:
         store = FakeStore([self._invite()], head=4)
         consent = FakeConsent()
         results: List[Any] = [ConnectionError("join failed"), ("accept", 9)]
@@ -776,6 +1049,66 @@ class TestConsentFence(unittest.IsolatedAsyncioTestCase):
         await fwd.step()
         self.assertEqual(ingest.bodies[-1]["pending_accepts"], [])
         self.assertEqual(ingest.bodies[-1]["accept_join_pos"], 9)
+
+    async def _answer_after(self, failures: List[Exception]) -> Tuple[Clock, Any]:
+        """Answer an invite whose join fails with each of ``failures`` first."""
+        consent = FakeConsent()
+        results: List[Any] = [*failures, ("accept", 9)]
+
+        async def flaky(room_id: str, user_id: str) -> Any:
+            consent.calls.append((room_id, user_id))
+            result = results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        consent.accept_if_consented = flaky  # type: ignore[method-assign]
+        clock = Clock()
+        fwd = _forwarder(FakeStore([], head=4), Ingest(), clock, consent=consent)
+        with self.assertLogs(
+            "synapse.modules.synapse_pangea_chat.analytics_forward", "WARNING"
+        ) as logs:
+            await fwd.answer(*self.INVITE)
+        self.assertEqual(results, [])
+        return clock, logs
+
+    async def test_failing_join_backs_off_to_the_cap(self) -> None:
+        clock, _ = await self._answer_after(
+            [LimitExceededError("rc", retry_after_ms=100) for _ in range(7)]
+        )
+        self.assertEqual(clock.slept, [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0])
+
+    async def test_rate_limited_join_waits_as_long_as_the_limiter_asks(self) -> None:
+        clock, _ = await self._answer_after(
+            [
+                LimitExceededError("rc", retry_after_ms=7500),
+                LimitExceededError("rc", retry_after_ms=90_000),
+                LimitExceededError("rc", retry_after_ms=None),
+            ]
+        )
+        # The second is past our own cap; the limiter's answer still holds.
+        self.assertEqual(clock.slept, [7.5, 90.0, 20.0])
+
+    async def test_a_join_that_succeeds_in_time_is_no_error(self) -> None:
+        sent = capture_sentry(self)
+        _, logs = await self._answer_after(
+            [LimitExceededError("rc", retry_after_ms=5000) for _ in range(5)]
+        )
+        self.assertEqual(sent, [])
+        self.assertEqual({r.levelname for r in logs.records}, {"WARNING"})
+
+    async def test_a_join_still_failing_after_15_minutes_is_reported(self) -> None:
+        for error, reason in (
+            (LimitExceededError("rc"), "analytics_forward.join_rate_limited"),
+            (RuntimeError("learner text"), "analytics_forward.join_failed"),
+        ):
+            with self.subTest(reason):
+                sent = capture_sentry(self)
+                await self._answer_after([error] * 20)
+                (event,) = sent
+                self.assertEqual((event["reason"], event["level"]), (reason, "error"))
+                self.assertEqual(event["tags"]["error_type"], type(error).__name__)
+                self.assertNotIn("learner", repr(sent))
 
     async def test_pending_invites_are_owed_before_anything_is_sent(self) -> None:
         store = FakeStore([], head=0)
@@ -943,6 +1276,45 @@ class TestDrain(unittest.IsolatedAsyncioTestCase):
         delays = [fwd._backoff(DeliveryError("http", "HTTP 503")) for _ in range(2000)]
         self.assertEqual(delays[:7], [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0])
         self.assertEqual(delays[-1], MAX_BACKOFF_SECONDS)
+
+    def test_a_delivery_failure_is_reported_at_most_every_15_minutes(self) -> None:
+        sent = capture_sentry(self)
+        fwd = _forwarder(FakeStore([], 0), Ingest(), Clock())
+        for _ in range(10):
+            fwd._backoff(DeliveryError("http", "HTTP 503"))
+        self.assertEqual(
+            [(e["reason"], e["level"], e["tags"]) for e in sent],
+            [
+                (
+                    "safety.forward.delivery_failed",
+                    "error",
+                    {
+                        "cause": "http",
+                        "detail": "HTTP 503",
+                        "reason": "safety.forward.delivery_failed",
+                    },
+                )
+            ],
+        )
+
+    def test_a_step_failure_reports_its_type_and_site_never_a_traceback(
+        self,
+    ) -> None:
+        sent = capture_sentry(self)
+        fwd = _forwarder(FakeStore([], 0), Ingest(), Clock())
+        try:
+            raise RuntimeError("learner text")
+        except RuntimeError as exc:
+            with self.assertLogs(
+                "synapse.modules.synapse_pangea_chat.analytics_forward", "WARNING"
+            ) as logs:
+                fwd._backoff(exc)
+        self.assertFalse(any("Traceback" in line for line in logs.output))
+        self.assertFalse(any(line.startswith("ERROR") for line in logs.output))
+        (event,) = sent
+        self.assertEqual(event["reason"], "safety.forward.step_failed")
+        self.assertEqual(event["tags"]["error_type"], "RuntimeError")
+        self.assertNotIn("learner", repr(sent))
 
     async def test_catch_up_is_paced(self) -> None:
         store = FakeStore(_events(1, 2, 3, 4, 5), head=5)
@@ -1124,6 +1496,35 @@ class TestWire(unittest.TestCase):
         self.assertEqual(
             check_safety_ack(answer, [wire_incident["incident_id"]]), set()
         )
+
+    def test_a_refused_name_fits_the_contract(self) -> None:
+        """A name incident (synapse-pangea-chat#455) has no chat; its record
+        must still be one admin-dash-api accepts."""
+        import jsonschema
+
+        item_schema = self._contract()["request_schema"]["properties"][
+            "safety_incidents"
+        ]["items"]
+        incident = Incident(
+            incident_id="name:abc",
+            source=SOURCE_NAME,
+            action="blocked",
+            outcome=None,
+            subject_id="@s:example.org",
+            reporter_id=None,
+            room_id=None,
+            event_id=None,
+            course_ids=("!course:example.org",),
+            categories=("self_harm",),
+            self_harm=True,
+            rule="refused_score_self_harm",
+            top_score=None,
+            text="a name",
+            reason=None,
+            created_ms=1,
+            updated_ms=1,
+        )
+        jsonschema.validate(incident_record(incident, 1), item_schema)
 
     def test_check_safety_ack(self) -> None:
         both = {"safety_rejected": ["a", "z"], "safety_unnamed": 0}
@@ -1672,7 +2073,7 @@ class TestSnapshotDeclaresForwardedTypes(unittest.IsolatedAsyncioTestCase):
                 return set(room_ids)
 
             async def bump_revisions(self, user_ids: Any) -> Dict[str, int]:
-                return {u: 1 for u in user_ids}
+                return dict.fromkeys(user_ids, 1)
 
             async def profiles(self, user_ids: Any) -> Dict[str, Any]:
                 return {}
@@ -1768,6 +2169,22 @@ class TestSafetyPush(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ingest.bodies), 2)
         self.assertEqual(_sent_incidents(ingest.bodies[-1]), [])
 
+    async def test_a_mark_with_no_incident_row_is_cleared_and_reported(
+        self,
+    ) -> None:
+        store, ingest, _clock, fwd = await self._started()
+        await store.incidents.insert(_safety_incident())
+        store.safety_pool.connection.execute(
+            "DELETE FROM pangea_safety_incidents WHERE incident_id = ?",
+            ("mod:$dm",),
+        )
+        store.safety_pool.connection.commit()
+        sent = capture_sentry(self)
+        await fwd.step()
+        self.assertEqual(_sent_incidents(ingest.bodies[-1]), [])
+        self.assertEqual([e["reason"] for e in sent], ["safety.forward.orphan_mark"])
+        self.assertNotIn("$dm", repr(sent))
+
     async def test_a_failed_delivery_keeps_the_mark(self) -> None:
         store, ingest, _clock, fwd = await self._started()
         await store.incidents.insert(_safety_incident())
@@ -1823,10 +2240,17 @@ class TestSafetyPush(unittest.IsolatedAsyncioTestCase):
         await store.incidents.insert(_safety_incident("mod:$ok", updated_ms=6_000))
         await store.incidents.insert(_safety_incident("mod:$bad", updated_ms=9_000))
         ingest.reject_safety = {"mod:$bad"}
+        sent = capture_sentry(self)
         await fwd.step()
         self.assertEqual(
             sorted(_sent_incidents(ingest.bodies[-1])), ["mod:$bad", "mod:$ok"]
         )
+        # Reported with a count, never the incident's id.
+        self.assertEqual(
+            [(e["reason"], e["context"]) for e in sent],
+            [("safety.forward.incident_refused", {"refused": 1})],
+        )
+        self.assertNotIn("mod:", repr(sent))
         self.assertEqual(store.outbox_row("mod:$ok"), (1, False, False))
         self.assertEqual(store.outbox_row("mod:$bad"), (1, False, True))
         # The watermark counts only what was stored.
@@ -2000,10 +2424,14 @@ class TestSafetyPush(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_reconciliation_never_holds_the_stream(self) -> None:
         store = FakeStore(_events(2), head=2)
         store.reconcile_error = RuntimeError("database hiccup")
+        sent = capture_sentry(self)
         with self.assertLogs(
-            "synapse.modules.synapse_pangea_chat.analytics_forward", "ERROR"
+            "synapse.modules.synapse_pangea_chat.analytics_forward", "WARNING"
         ):
             store, ingest, clock, fwd = await self._started(store)
+        self.assertEqual(
+            [e["reason"] for e in sent], ["safety.forward.reconcile_failed"]
+        )
         await store.incidents.insert(_safety_incident())
         await fwd.step()
         body = ingest.bodies[-1]

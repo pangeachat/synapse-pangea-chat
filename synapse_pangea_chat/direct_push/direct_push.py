@@ -4,7 +4,6 @@ import json
 import logging
 import secrets
 import time
-from io import BytesIO
 from typing import TYPE_CHECKING, Any, Dict, Optional, cast
 
 from synapse.api.errors import (
@@ -15,24 +14,28 @@ from synapse.api.errors import (
 from synapse.http import server
 from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
-from synapse.logging.context import make_deferred_yieldable, run_in_background
+from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from twisted.internet import reactor
-from twisted.web.client import Agent, FileBodyProducer, readBody
 from twisted.web.http_headers import Headers
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.direct_push.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.cms_http import cms_request
 from synapse_pangea_chat.direct_push.types import (
     DeviceStatus,
     SendPushRequest,
     SendPushResponse,
 )
+from synapse_pangea_chat.rate_limit import is_rate_limited
+from synapse_pangea_chat.request_body import read_json_object
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.direct_push")
+
+# Sygnal answers with the refused push keys only.
+SYGNAL_MAX_BODY_BYTES = 1_000_000
+SYGNAL_BODY_TIMEOUT_SECONDS = 30
 
 
 class DirectPush(Resource):
@@ -41,7 +44,14 @@ class DirectPush(Resource):
     This path intentionally bypasses Matrix event persistence so callers can
     deliver a push payload without attaching it to any room. The tradeoff is
     that event-driven notification behavior, including normal email delivery,
-    is not triggered automatically by default.
+    is not triggered automatically by default. Callers who want channel
+    selection, refusals, the email leg or the click record use deliver_notice,
+    which uses this as its push leg.
+
+    The push names its sender: for a notice, the account that sent the notice
+    event; for a bare send_push, the calling admin. It is never taken from the
+    request body, because the client follows a notice's link only when its
+    sender is that environment's bot (client notices.instructions.md).
     """
 
     isLeaf = True
@@ -68,13 +78,13 @@ class DirectPush(Resource):
                 )
                 return
 
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("send_push", requester_id, self._config):
                 respond_with_json(
                     request, 429, {"error": "Rate limited"}, send_cors=True
                 )
                 return
 
-            body = await self._extract_body_json(request)
+            body = cast(Optional[SendPushRequest], read_json_object(request))
             if body is None:
                 respond_with_json(
                     request, 400, {"error": "Invalid JSON"}, send_cors=True
@@ -126,23 +136,6 @@ class DirectPush(Resource):
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
-
-    async def _extract_body_json(
-        self, request: SynapseRequest
-    ) -> Optional[SendPushRequest]:
-        try:
-            content = request.content.read()
-            if not content:
-                return cast(SendPushRequest, {})
-            parsed = json.loads(content)
-        # silent-ok: malformed body - the caller answers 400
-        except (json.JSONDecodeError, ValueError):
-            return None
-
-        if not isinstance(parsed, dict):
-            return None
-
-        return cast(SendPushRequest, parsed)
 
     async def _send_push(
         self,
@@ -294,7 +287,14 @@ class DirectPush(Resource):
 
     def _sygnal_url_for(self, pusher: Dict[str, Any]) -> Optional[str]:
         """The Sygnal the device registered when it is an allowed one, else the
-        configured default (notice-delivery.instructions.md, "Which Sygnal")."""
+        configured default. A push token belongs to the Firebase project of the
+        app build that registered it, and only the Sygnal holding that project's
+        credentials can deliver to it: a production build signed in to staging
+        registers production Sygnal (client deployment.instructions.md,
+        "Environment switcher"). The allowlist exists because the device chooses
+        this address and this transport skips Synapse's block on internal
+        addresses; without it any account could aim the server at an internal
+        host."""
         registered_url = (pusher.get("data") or {}).get("url")
         if registered_url in self._config.send_push_allowed_sygnal_urls:
             return registered_url
@@ -304,27 +304,21 @@ class DirectPush(Resource):
         self, sygnal_url: Optional[str], payload: Dict[str, Any]
     ) -> bool:
         try:
-            agent = Agent(reactor)
             if sygnal_url is None:
                 return False
-            url = sygnal_url.encode("utf-8")
-            body_bytes = json.dumps(payload).encode("utf-8")
-
-            producer = FileBodyProducer(BytesIO(body_bytes))
-
-            response = await make_deferred_yieldable(
-                agent.request(
-                    b"POST",
-                    url,
-                    Headers({b"Content-Type": [b"application/json"]}),
-                    producer,
-                )
+            code, raw_body = await cms_request(
+                self._api.http_client,
+                "POST",
+                sygnal_url,
+                Headers({"Content-Type": ["application/json"]}),
+                max_bytes=SYGNAL_MAX_BODY_BYTES,
+                body=payload,
+                timeout_seconds=SYGNAL_BODY_TIMEOUT_SECONDS,
+                reactor=self._api._hs.get_reactor(),
             )
 
-            raw_body = await make_deferred_yieldable(readBody(response))
-
-            if response.code >= 400:
-                logger.warning("Sygnal returned %s", response.code)
+            if code >= 400:
+                logger.warning("Sygnal returned %s", code)
                 return False
 
             return self._sygnal_accepted(payload, raw_body)

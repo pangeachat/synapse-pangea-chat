@@ -15,6 +15,7 @@ import warnings
 from dataclasses import dataclass, field
 from typing import IO, Any, Dict, Optional, Tuple, Union, cast
 from unittest.mock import patch
+from urllib.parse import quote
 
 import aiounittest
 import psycopg2
@@ -290,7 +291,7 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
         # A shared homeserver that died during this test is this test's
         # failure, not the next one's: report it here, with the server's last
         # words, and let the next test boot a fresh one.
-        shared = type(self).__dict__.get("_shared_homeserver")
+        shared: Optional[Homeserver] = type(self).__dict__.get("_shared_homeserver")
         if shared is not None and shared is self._attached and not shared.running():
             type(self)._shared_homeserver = None
             shared.stop()
@@ -348,6 +349,58 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
         test to ask for a homeserver boots a fresh one.
         """
         type(self)._stop_shared_homeserver()
+
+    async def crash_and_restart(self) -> None:
+        """SIGKILL the class's homeserver and start it again on the same
+        database, as after a crash."""
+        shared: Homeserver = type(self).__dict__["_shared_homeserver"]
+        shared.server_process.kill()
+        shared.server_process.wait(timeout=10)
+        shared.stdout_thread.join(timeout=5)
+        shared.stderr_thread.join(timeout=5)
+        shared.server_process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "synapse.app.homeserver",
+                "--config-path",
+                shared.config_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=shared.synapse_dir,
+            text=True,
+        )
+
+        def pump(pipe: Union[IO[str], None], sink: list[str]) -> None:
+            if pipe is None:
+                return
+            for line in iter(pipe.readline, ""):
+                sink.append(line.rstrip("\n"))
+            pipe.close()
+
+        shared.stdout_thread = threading.Thread(
+            target=pump,
+            args=(shared.server_process.stdout, shared.stdout_lines),
+            daemon=True,
+        )
+        shared.stderr_thread = threading.Thread(
+            target=pump,
+            args=(shared.server_process.stderr, shared.stderr_lines),
+            daemon=True,
+        )
+        shared.stdout_thread.start()
+        shared.stderr_thread.start()
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                if requests.get(f"{shared.url}/health", timeout=2).ok:
+                    return
+            except requests.exceptions.ConnectionError:
+                pass
+            await asyncio.sleep(0.1)
+        self.fail(f"The homeserver did not restart.\n{shared.log_tail()}")
 
     def _attach_homeserver(self, homeserver: Homeserver) -> None:
         self._attached = homeserver
@@ -516,6 +569,9 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
                 ),
                 "cms_base_url": "http://127.0.0.1:9",
                 "cms_service_api_key": "test-cms-api-key",
+                # No app is waiting on a test's claim; a test of the hold
+                # sets its own.
+                "course_claim_response_hold_seconds": 0,
             }
             if module_config:
                 effective_module_config.update(module_config)
@@ -621,6 +677,8 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
             # #207). Run the queue back-to-back so it drains before the first
             # request, and `_wait_for_background_updates` below proves it did.
             config["background_updates"] = {"sleep_enabled": False}
+            # The generated path is under the working directory, the repo.
+            config["media_store_path"] = os.path.join(synapse_dir, "media_store")
             if synapse_config_overrides:
                 for key_name, value in synapse_config_overrides.items():
                     config[key_name] = value
@@ -776,6 +834,60 @@ class BaseSynapseE2ETest(aiounittest.AsyncTestCase):
             synapse_dir=synapse_dir,
             database=postgres,
         )
+
+    async def leave_as_last_teacher(self, room_id: str, teacher_token: str) -> None:
+        """The teacher behind ``teacher_token`` leaves a course and no teacher
+        is left in it. Its only teacher may not leave (#466), so a stand-in
+        co-teacher holds the course while she does, and a server admin then
+        deactivates the stand-in, whom Synapse parts from the room. The
+        teacher's own power stands as she left it."""
+        auth = {"Authorization": f"Bearer {teacher_token}"}
+        path = f"{self.server_url}/_matrix/client/v3/rooms/{quote(room_id, safe='')}"
+        stand_in_id, stand_in_token = await self.new_user("standin")
+        _, admin_token = await self.new_user("standinadmin", admin=True)
+        steps: Tuple[Tuple[str, Dict[str, str], Dict[str, Any]], ...] = (
+            (f"{path}/invite", auth, {"user_id": stand_in_id}),
+            (f"{path}/join", {"Authorization": f"Bearer {stand_in_token}"}, {}),
+        )
+        for url, headers, body in steps:
+            response = requests.post(url, json=body, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+        levels_url = f"{path}/state/m.room.power_levels/"
+        levels = requests.get(levels_url, headers=auth).json()
+        levels["users"] = {**levels.get("users", {}), stand_in_id: 100}
+        response = requests.put(levels_url, json=levels, headers=auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = requests.post(f"{path}/leave", json={}, headers=auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = requests.post(
+            f"{self.server_url}/_synapse/admin/v1/deactivate/"
+            f"{quote(stand_in_id, safe='')}",
+            json={"erase": False},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        members_url = (
+            f"{self.server_url}/_synapse/admin/v1/rooms/"
+            f"{quote(room_id, safe='')}/members"
+        )
+        for _ in range(100):
+            members = requests.get(
+                members_url, headers={"Authorization": f"Bearer {admin_token}"}
+            ).json()["members"]
+            if stand_in_id not in members:
+                return
+            await asyncio.sleep(0.1)
+        self.fail(f"{stand_in_id} was never parted from {room_id}")
+
+    def pangea_delete_room(self, room_id: str, access_token: str) -> None:
+        """Delete a room through Pangea's endpoint, as the app does: every
+        local member leaves it, its only teacher included."""
+        response = requests.post(
+            f"{self.server_url}/_synapse/client/pangea/v1/delete_room",
+            json={"room_id": room_id},
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
 
     async def create_private_room(self, access_token: str) -> str:
         headers = {"Authorization": f"Bearer {access_token}"}

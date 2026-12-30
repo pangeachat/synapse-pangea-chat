@@ -1344,6 +1344,22 @@ class TestLearnerLaunch(_Base):
         # The identity is the match: no request is written.
         self.assertIsNone(await self.c.h.store.get_request(exact["id"], STUDENT))
 
+    async def test_canvas_claim_records_management_started_via_canvas(self):
+        row = await self.canvas_row()
+        # The account also has the invited address verified: the claim still
+        # comes from the Canvas launch.
+        self.c.h.verify(STUDENT, "student@school.example")
+        status, body = await self.c.learner_l1(
+            STUDENT, await self.c.ticket(self.c.launch())
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual((await self.c.h.row(row["id"]))["joined_via"], "canvas")
+        (event,) = await self.c.h.managed_events()
+        self.assertEqual(
+            (event["user_id"], event["actor"], event["via"]),
+            (STUDENT, "system", "canvas"),
+        )
+
     async def test_canvas_claim_transaction_rechecks_the_identity_itself(self):
         row = await self.canvas_row()
         for identity in (
@@ -1592,9 +1608,10 @@ class TestNoUserIdsInLogs(_Base):
         captured = _capture()
         self.addCleanup(captured.detach)
         h = self.c.h
-        with patch.object(report, "sentry_sdk") as sentry, patch.object(
-            claim_by_email_module, "sentry_sdk"
-        ) as hook_sentry:
+        with (
+            patch.object(report, "sentry_sdk") as sentry,
+            patch.object(claim_by_email_module, "sentry_sdk") as hook_sentry,
+        ):
             # Invitations: add, send, revoke, decide, approve_all, invite_member.
             a, b, c, d = await h.add(
                 "a@school.example",
@@ -1650,7 +1667,7 @@ class TestNoUserIdsInLogs(_Base):
             h.verify(STUDENT, "a@school.example", 2)
             status, body = await h.open(STUDENT, a["invitation_id"])
             self.assertEqual(body["result"], "claimed", body)
-            release = MembershipRelease(h.store, h.claims)
+            release = MembershipRelease(h.api, h.store, h.claims)
             await release.on_new_event(
                 _member_event(ROOM, STUDENT, "leave", STUDENT), {}
             )
@@ -1699,10 +1716,13 @@ class TestNoUserIdsInLogs(_Base):
                 FOURTH, "email", "f@school.example"
             )
             self.assertEqual((await h.row(f["invitation_id"]))["claimant"], FOURTH)
-            with patch.object(
-                h.claims, "claim_matching_for", side_effect=RuntimeError("x")
-            ), patch.object(
-                h.claims, "repair_managed_for", side_effect=RuntimeError("x")
+            with (
+                patch.object(
+                    h.claims, "claim_matching_for", side_effect=RuntimeError("x")
+                ),
+                patch.object(
+                    h.claims, "repair_managed_for", side_effect=RuntimeError("x")
+                ),
             ):
                 await hook.on_user_login(FOURTH, None, None)
             legacy.prepared_for_emails = AsyncMock(side_effect=RuntimeError("x"))

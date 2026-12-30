@@ -8,8 +8,10 @@ What these prove end to end, on Synapse's own tables:
 * a profile is cleared only for the revision that was sent;
 * after a restart every profile is re-sent before the heartbeat reports
   profiles clean, and an invite left pending is accepted at startup;
-* a consented analytics invite is accepted, and the join's position fences the
-  batch that carries the invite; a co-teacher's invite is not;
+* a consented analytics invite is accepted, and the ingest holds the join's
+  position before the invite is released; a co-teacher's invite is not;
+* a discussion room is sent for the course its bot-written mark names, once that
+  course links it, and no other room is sent on the strength of a mark;
 * the head and snapshot endpoints answer only with the shared secret;
 * a safety incident, a DM's included, is pushed whole and its outbox mark
   cleared; a refused one is parked; a restart re-sends what code without the
@@ -17,22 +19,23 @@ What these prove end to end, on Synapse's own tables:
 """
 
 import asyncio
-import subprocess
-import sys
-import threading
 import time
 import uuid
-from typing import IO, Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import psycopg2
 import requests
 
-from .base_e2e import BaseSynapseE2ETest
-from .mock_analytics_ingest import MockIngest
+from synapse_pangea_chat.discussion_room.rooms import creation_content
+
+from .base_e2e import SERVER_NAME, BaseSynapseE2ETest
+from .mock_analytics_ingest import MockIngest, held_by_the_ingest
 
 SECRET = "analytics-forward-test-secret-0123456789"
 PROFILE_FIELD = "pangea.analytics_profile"
+DISCUSSION_BOT_LOCALPART = "discussion-bot"
+DISCUSSION_BOT = f"@{DISCUSSION_BOT_LOCALPART}:{SERVER_NAME}"
 
 
 class _ForwardHelpers(BaseSynapseE2ETest):
@@ -213,52 +216,6 @@ class _ForwardHelpers(BaseSynapseE2ETest):
         )
         return (int(rows[0][0]), bool(rows[0][1])) if rows else None
 
-    async def _crash_and_restart(self) -> None:
-        """SIGKILL the homeserver and start it again on the same database."""
-        shared = type(self).__dict__["_shared_homeserver"]
-        shared.server_process.kill()
-        shared.server_process.wait(timeout=10)
-        shared.stdout_thread.join(timeout=5)
-        shared.stderr_thread.join(timeout=5)
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "synapse.app.homeserver",
-                "--config-path",
-                shared.config_path,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=shared.synapse_dir,
-            text=True,
-        )
-
-        def pump(pipe: Union[IO[str], None], sink: List[str]) -> None:
-            if pipe is None:
-                return
-            for line in iter(pipe.readline, ""):
-                sink.append(line.rstrip("\n"))
-            pipe.close()
-
-        shared.stdout_thread = threading.Thread(
-            target=pump, args=(process.stdout, shared.stdout_lines), daemon=True
-        )
-        shared.stderr_thread = threading.Thread(
-            target=pump, args=(process.stderr, shared.stderr_lines), daemon=True
-        )
-        shared.stdout_thread.start()
-        shared.stderr_thread.start()
-        shared.server_process = process
-
-        def healthy() -> bool:
-            try:
-                return requests.get(f"{self.server_url}/health", timeout=2).ok
-            except requests.exceptions.ConnectionError:
-                return False
-
-        await self._until(healthy, "the restarted homeserver")
-
     def _course(
         self, teacher_token: str, teacher: str, co_admin: str, language: str
     ) -> str:
@@ -302,6 +259,23 @@ class _ForwardHelpers(BaseSynapseE2ETest):
             elif named:
                 return True
         return False
+
+    def _snapshot(self, room_id: str) -> Any:
+        resp = requests.post(
+            f"{self.server_url}/_synapse/client/pangea/v1/analytics_state",
+            json={"room_ids": [room_id], "user_ids": []},
+            headers=self._h(SECRET),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.json()["rooms"][room_id]
+
+    def _sent_from(self, room_id: str) -> List[dict]:
+        return [
+            e
+            for _, body in self.ingest.requests()
+            for e in body["events"]
+            if e["room_id"] == room_id
+        ]
 
     def _assert_no_forwarder_errors(self) -> None:
         failures = [
@@ -385,22 +359,39 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
         await self._until(lambda: self._acked_with(child), "the space child")
         self._assert_no_forwarder_errors()
 
-    def _snapshot(self, room_id: str) -> Any:
-        resp = requests.post(
-            f"{self.server_url}/_synapse/client/pangea/v1/analytics_state",
-            json={"room_ids": [room_id], "user_ids": []},
-            headers=self._h(SECRET),
+    async def test_a_space_that_becomes_a_course_goes_out_whole(self) -> None:
+        # admin-dash-api#504: a read between createRoom's create and its plan
+        # skips the create and the creator's join as no course's. Here the
+        # plan comes in a later request, so every read before it is such a read.
+        await self._start()
+        await self._until(
+            lambda: self._sql("SELECT to_regclass('pangea_analytics_forward_cursor')")[
+                0
+            ][0],
+            "the forwarder's cursor table",
         )
-        self.assertEqual(resp.status_code, 200, resp.text)
-        return resp.json()["rooms"][room_id]
+        teacher, t_token = await self.new_user("pteacher")
+        space = self._create_room(
+            t_token, preset="public_chat", creation_content={"type": "m.space"}
+        )
+        create = self._sql(
+            "SELECT event_id FROM current_state_events WHERE room_id = %s "
+            "AND type = 'm.room.create'",
+            (space,),
+        )[0][0]
+        join = self._member_event(space, teacher)
+        passed = max(self._pos(create), self._pos(join))
+        await self._until(lambda: self._cursor() >= passed, "the cursor past the space")
+        self.assertEqual(self._sent_from(space), [])
 
-    def _sent_from(self, room_id: str) -> List[dict]:
-        return [
-            e
-            for _, body in self.ingest.requests()
-            for e in body["events"]
-            if e["room_id"] == room_id
-        ]
+        plan = self._put_state(
+            t_token, space, "pangea.course_plan", "", {"uuid": "plan", "l2": "es"}
+        )
+        batches = await self._until(lambda: self._acked_with(plan), "the plan")
+        sent = {e["event_id"] for e in batches[0]["events"]}
+        self.assertIn(create, sent)
+        self.assertIn(join, sent)
+        self._assert_no_forwarder_errors()
 
     async def test_snapshot_answers_nothing_for_a_room_outside_courses(self) -> None:
         await self._start()
@@ -575,6 +566,9 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
         course = self._course(t_token, teacher, coteacher, "es")
         self._join(s_token, course)
         self._join(c_token, course)
+        # A colleague teaching the student Spanish in a course of their own.
+        colleague, l_token = await self.new_user("colleague")
+        self._join(s_token, self._course(l_token, colleague, colleague, "es"))
         analytics = self._analytics_room(s_token)
         self._point_profile(student, s_token, analytics)
 
@@ -597,8 +591,7 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
             (analytics, teacher),
         )[0][0]
         # Every POST that carried the invite either names it as owed or, if
-        # the join was already made, carries the join's position; and a later
-        # acknowledged batch carries the fence with the invite no longer owed.
+        # the join was already made, carries the join's position.
         owed = {"room_id": analytics, "user_id": teacher}
         await self._until(
             lambda: self._acked_with(invite_event), "the batch carrying the invite"
@@ -608,33 +601,63 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
                 owed in body["pending_accepts"]
                 or (body["accept_join_pos"] or 0) >= join_pos
             )
-        await self._until(
-            lambda: any(
-                (b["accept_join_pos"] or 0) >= join_pos
-                and owed not in b["pending_accepts"]
-                for b in self.ingest.acknowledged()
-            ),
-            "the fence after the join",
+
+        # The fence and the release can arrive in different batches. The
+        # analytics room's create goes out with the room's current state,
+        # which can already hold the invite; the next read brings the invite
+        # again, after the join, and it is answered again. That answer can
+        # land while the batch carrying the fence, and naming the invite, is
+        # in flight, so the release goes out later with no fence. The ingest
+        # keeps the highest fence it was sent, so the check is on what it
+        # holds, from the batch that brought the invite on: the invite is
+        # owed or the join's position is held, and in the end the position
+        # is held and the invite released.
+        first = next(
+            i
+            for i, body in enumerate(self.ingest.acknowledged())
+            if any(e["event_id"] == invite_event for e in body["events"])
         )
+
+        def held() -> List[Tuple[int, List[dict]]]:
+            return held_by_the_ingest(self.ingest.acknowledged()[first:])
+
+        def released_behind_the_fence() -> bool:
+            fence, owed_set = held()[-1]
+            return fence >= join_pos and owed not in owed_set
+
+        await self._until(
+            released_behind_the_fence, "the ingest to hold the fence, invite released"
+        )
+        for fence, owed_set in held():
+            self.assertTrue(
+                owed in owed_set or fence >= join_pos, "released before the fence"
+            )
         self.assertGreater(join_pos, self._pos(invite_event))
+
+        # One course proves it, so the student shares with that course: its
+        # other admin is let in too, by the course share (synapse#482).
+        await self._until(
+            lambda: self._membership(analytics, coteacher) == "join",
+            "the course's other admin",
+        )
 
         # Fact 3: a teacher the student approved inviting a colleague is not
         # the student's consent.
-        self._room_action(t_token, analytics, "invite", user_id=coteacher)
+        self._room_action(t_token, analytics, "invite", user_id=colleague)
         invite_pos = self._pos(
             self._sql(
                 "SELECT event_id FROM local_current_membership "
                 "WHERE room_id = %s AND user_id = %s",
-                (analytics, coteacher),
+                (analytics, colleague),
             )[0][0]
         )
         await self._until(
             lambda: self._cursor() >= invite_pos, "delivery of the invite"
         )
         await self._until(
-            lambda: self._answered(analytics, coteacher), "the consent answer"
+            lambda: self._answered(analytics, colleague), "the consent answer"
         )
-        self.assertEqual(self._membership(analytics, coteacher), "invite")
+        self.assertEqual(self._membership(analytics, colleague), "invite")
         self._assert_no_forwarder_errors()
 
     async def test_only_the_course_language_room_is_accepted(self) -> None:
@@ -717,6 +740,12 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
 
     async def test_course_progress_forwarded_live_and_in_the_snapshot(self) -> None:
         await self._start()
+        await self._until(
+            lambda: self._sql("SELECT to_regclass('pangea_analytics_forward_cursor')")[
+                0
+            ][0],
+            "the forwarder's cursor table",
+        )
         teacher, t_token = await self.new_user("pteacher")
         student, s_token = await self.new_user("pstudent")
         course = self._course(t_token, teacher, teacher, "es")
@@ -864,7 +893,7 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
         before_crash = len(self.ingest.requests())
         rev_before = max(b["pending_accepts_rev"] for _, b in self.ingest.requests())
 
-        await self._crash_and_restart()
+        await self.crash_and_restart()
 
         def resend_marked() -> bool:
             rows = self._sql(
@@ -946,7 +975,7 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
             "an attempt carrying the join",
         )
         before_crash = len(self.ingest.requests())
-        await self._crash_and_restart()
+        await self.crash_and_restart()
         self.ingest.set_status(200)
         await self._until(
             lambda: [s for s, _ in self.ingest.requests()[before_crash:] if s == 200],
@@ -954,6 +983,98 @@ class TestAnalyticsForwardE2E(_ForwardHelpers):
         )
         first = next(b for s, b in self.ingest.requests()[before_crash:] if s == 200)
         self.assertGreaterEqual(first["accept_join_pos"] or 0, join_pos)
+        self._assert_no_forwarder_errors()
+
+
+class TestDiscussionRoomForwardE2E(_ForwardHelpers):
+    """Discussion rooms: the bot creates them and is no member of the course, so
+    the course is found through the mark the bot wrote at creation."""
+
+    def _module_config(self) -> Dict[str, Any]:
+        return {
+            **super()._module_config(),
+            "user_activity_notification_bot_user_id": DISCUSSION_BOT,
+        }
+
+    async def _bot_token(self) -> str:
+        if not self._sql("SELECT 1 FROM users WHERE name = %s", (DISCUSSION_BOT,)):
+            await self.register_user("", "", DISCUSSION_BOT_LOCALPART, "pw", False)
+        return (await self.login_user(DISCUSSION_BOT_LOCALPART, "pw"))[1]
+
+    def _session_room(self, token: str, creation: Dict[str, Any]) -> str:
+        return self._create_room(
+            token, preset="private_chat", creation_content=creation
+        )
+
+    def _list_child(self, token: str, course: str, room_id: str, **content: Any) -> str:
+        """The space side only: a discussion room gets no ``m.space.parent``."""
+        return self._put_state(token, course, "m.space.child", room_id, content)
+
+    def _write_summary(self, token: str, room_id: str) -> str:
+        return self._put_state(
+            token, room_id, "pangea.activity_summary", "en", {"summary": {}}
+        )
+
+    async def _assert_never_sent(self, room_id: str, last_event: str) -> None:
+        self.assertIsNone(self._snapshot(room_id))
+        await self._until(
+            lambda: self._cursor() >= self._pos(last_event), "the cursor past the room"
+        )
+        self.assertEqual(self._sent_from(room_id), [])
+
+    async def test_a_discussion_room_its_course_links_is_sent(self) -> None:
+        await self._start()
+        bot = await self._bot_token()
+        teacher, t_token = await self.new_user("dteacher")
+        course = self._course(t_token, teacher, teacher, "es")
+        room = self._session_room(bot, creation_content(course, "activity-1"))
+        self.assertIsNone(self._snapshot(room))
+
+        self._list_child(t_token, course, room, via=[SERVER_NAME])
+        summary = self._write_summary(bot, room)
+        await self._until(lambda: self._acked_with(summary), "the room, live")
+        snap = self._snapshot(room)
+        self.assertIsNotNone(snap)
+        self.assertIn(summary, [e["event_id"] for e in snap["events"]])
+
+        # The course drops the room: an emptied child is no link.
+        self._list_child(t_token, course, room)
+        self.assertIsNone(self._snapshot(room))
+        self._assert_no_forwarder_errors()
+
+    async def test_a_discussion_room_its_course_does_not_link_is_not_sent(
+        self,
+    ) -> None:
+        await self._start()
+        bot = await self._bot_token()
+        teacher, t_token = await self.new_user("uteacher")
+        course = self._course(t_token, teacher, teacher, "es")
+        other = self._course(t_token, teacher, teacher, "es")
+        # One no course links, and one that only a course it does not name links.
+        unlinked = self._session_room(bot, creation_content(course, "activity-1"))
+        elsewhere = self._session_room(bot, creation_content(course, "activity-1"))
+        self._list_child(t_token, other, elsewhere, via=[SERVER_NAME])
+        for room in (unlinked, elsewhere):
+            await self._assert_never_sent(room, self._write_summary(bot, room))
+        self._assert_no_forwarder_errors()
+
+    async def test_a_link_alone_does_not_send_a_room_without_a_true_mark(self) -> None:
+        await self._start()
+        bot = await self._bot_token()
+        teacher, t_token = await self.new_user("mteacher")
+        _, o_token = await self.new_user("moutsider")
+        course = self._course(t_token, teacher, teacher, "es")
+        marked = creation_content(course, "activity-1")
+        # The bot's, with no mark, and with a mark for another activity; and a
+        # marked room made by someone else, who is not in the course.
+        for token, creation in (
+            (bot, {"type": marked["type"]}),
+            (bot, {**marked, "type": "p.activity.session:activity-2"}),
+            (o_token, marked),
+        ):
+            room = self._session_room(token, creation)
+            self._list_child(t_token, course, room, via=[SERVER_NAME])
+            await self._assert_never_sent(room, self._write_summary(token, room))
         self._assert_no_forwarder_errors()
 
 
@@ -1116,7 +1237,9 @@ class TestSafetyPushE2E(_ForwardHelpers):
         self.assertEqual(record["room_id"], dm)
         self.assertEqual(record["subject_id"], learner)
         self.assertEqual(record["reporter_id"], peer)
-        self.assertEqual(record["course_ids"], [course])
+        # A DM is owned by no course, so its report reaches no course (#874),
+        # though the learner is a student of `course`.
+        self.assertEqual(record["course_ids"], [])
         # Settled: not dirty, not parked. The revision can be 2: the start's
         # reconciliation may run after the report and mark it once more.
         await self._until(
@@ -1165,7 +1288,7 @@ class TestSafetyPushE2E(_ForwardHelpers):
             (dm, f'["{course}"]', now_ms + 1, now_ms + 1),
         )
         self.ingest.reject_safety(set())
-        await self._crash_and_restart()
+        await self.crash_and_restart()
         await self._until(
             lambda: self._pushed("report:unmarked"), "the unmarked incident pushed"
         )

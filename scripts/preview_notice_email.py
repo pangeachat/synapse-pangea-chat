@@ -80,9 +80,11 @@ class PreviewHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header(
             "Content-Type",
-            "text/plain; charset=utf-8"
-            if plain_requested
-            else "text/html; charset=utf-8",
+            (
+                "text/plain; charset=utf-8"
+                if plain_requested
+                else "text/html; charset=utf-8"
+            ),
         )
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))

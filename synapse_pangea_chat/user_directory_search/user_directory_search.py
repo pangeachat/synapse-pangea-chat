@@ -9,9 +9,8 @@ LIMIT is applied *after* filtering rather than before.
 
 from __future__ import annotations
 
-import json
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
 from synapse.api.errors import (
     AuthError,
@@ -26,7 +25,8 @@ from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
 from twisted.web.resource import Resource
 
-from synapse_pangea_chat.user_directory_search.is_rate_limited import is_rate_limited
+from synapse_pangea_chat.rate_limit import is_rate_limited
+from synapse_pangea_chat.request_body import extract_body_json
 from synapse_pangea_chat.user_directory_search.search_users import search_users_db
 
 if TYPE_CHECKING:
@@ -40,10 +40,18 @@ class UserDirectorySearch(Resource):
 
     isLeaf = True
 
-    def __init__(self, api: ModuleApi, config: PangeaChatConfig):
+    def __init__(
+        self,
+        api: ModuleApi,
+        config: PangeaChatConfig,
+        ensure_managed_table: Optional[Callable[[], Awaitable[None]]] = None,
+    ):
         super().__init__()
         self._api = api
         self._config = config
+        # The search reads pangea_managed_account, which the student
+        # invitations store creates on first use.
+        self._ensure_managed_table = ensure_managed_table
         self._auth = self._api._hs.get_auth()
         self._datastores = self._api._hs.get_datastores()
         self._server_name: str = self._api.server_name
@@ -61,14 +69,14 @@ class UserDirectorySearch(Resource):
             requester = await self._auth.get_user_by_req(request)
             requester_id = requester.user.to_string()
 
-            if is_rate_limited(requester_id, self._config):
+            if is_rate_limited("user_directory_search", requester_id, self._config):
                 respond_with_json(
                     request, 429, {"error": "Rate limited"}, send_cors=True
                 )
                 return
 
-            body = self._extract_body(request)
-            if body is None:
+            body = await extract_body_json(request)
+            if not isinstance(body, dict):
                 respond_with_json(
                     request,
                     400,
@@ -104,6 +112,8 @@ class UserDirectorySearch(Resource):
                 return
 
             json_path = path_str.split(".")
+            if self._ensure_managed_table is not None:
+                await self._ensure_managed_table()
 
             data = await search_users_db(
                 self._datastores.main.db_pool,
@@ -132,7 +142,7 @@ class UserDirectorySearch(Resource):
             InvalidClientCredentialsError,
             AuthError,
         ) as e:
-            logger.error("Forbidden: %s", e)
+            logger.info("Forbidden: %s", e)
             respond_with_json(request, 403, {"error": "Forbidden"}, send_cors=True)
         except Exception as e:
             logger.error("Unexpected error in user_directory_search: %s", e)
@@ -142,24 +152,3 @@ class UserDirectorySearch(Resource):
                 {"error": "Internal server error"},
                 send_cors=True,
             )
-
-    # ── Helpers ──────────────────────────────────────────────────────
-
-    @staticmethod
-    def _extract_body(request: SynapseRequest) -> dict | None:
-        content_type = request.getHeader("Content-Type")
-        if content_type is None:
-            return None
-        if not content_type.lower().strip().startswith("application/json"):
-            return None
-        try:
-            if request.content is None:
-                return None
-            raw = request.content.read()
-            parsed = json.loads(raw.decode("utf-8"))
-            if not isinstance(parsed, dict):
-                return None
-            return parsed
-        # silent-ok: any failure reading or parsing the body - the caller answers 400
-        except Exception:
-            return None

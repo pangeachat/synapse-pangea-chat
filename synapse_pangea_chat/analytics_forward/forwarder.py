@@ -26,8 +26,11 @@ import json
 import logging
 from typing import Any, Awaitable, Callable, List, Optional, Set, Tuple
 
+from synapse.api.errors import LimitExceededError
+
 from synapse_pangea_chat.analytics_forward import metrics
 from synapse_pangea_chat.analytics_forward.config import START_AT_CURRENT
+from synapse_pangea_chat.analytics_forward.consent import COURSE_PLAN_TYPE
 from synapse_pangea_chat.analytics_forward.wire import (
     BadAck,
     check_ack,
@@ -38,6 +41,7 @@ from synapse_pangea_chat.analytics_forward.wire import (
     is_forwarded,
     profile_record,
 )
+from synapse_pangea_chat.moderation.log_safety import error_site, report_failure
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat.analytics_forward")
 
@@ -48,6 +52,10 @@ logger = logging.getLogger("synapse.modules.synapse_pangea_chat.analytics_forwar
 PROFILE_CLOCK_GRACE_MS = 2000
 MIN_BACKOFF_SECONDS = 1.0
 MAX_BACKOFF_SECONDS = 60.0
+#: How long an owed join may keep failing before it is reported. A teacher
+#: with many owed joins waits minutes for Synapse's join limit as a matter of
+#: course; one still not made after this long needs a person.
+JOIN_REPORT_AFTER_MS = 15 * 60 * 1000
 #: The pause between reads while events keep arriving, so a busy homeserver
 #: costs a few indexed reads a second rather than one per event.
 BUSY_PAUSE_SECONDS = 0.25
@@ -63,6 +71,17 @@ MAX_ANSWER_BYTES = 64 * 1024
 #: Incidents per batch. A text can be an event's whole 64 KB, so twenty keep
 #: one POST bounded; the rest follow at the busy pace.
 SAFETY_BATCH_MAX = 20
+#: The most events the ingest takes in one batch (admin-dash-api
+#: ``matrix_ingest_router._MAX_RECORDS``); a larger batch is refused whole.
+INGEST_MAX_EVENTS = 1000
+
+
+def _carries_room_state(event: Any) -> bool:
+    """A room's create, and the plan that makes a space a course, go out with
+    the room's current state (``Forwarder.step``)."""
+    if not event.is_state() or event.get_state_key() != "":
+        return False
+    return event.type in ("m.room.create", COURSE_PLAN_TYPE)
 
 
 class DeliveryError(Exception):
@@ -183,8 +202,22 @@ class Forwarder:
         self._last_reconcile_try_ms = self._clock_ms()
         try:
             await self._store.reconcile_incidents()
-        except Exception:  # silent-ok: logged; retried each poll, batches say backlog
-            logger.exception("analytics forwarder: safety reconciliation failed")
+        except (
+            Exception
+        ) as exc:  # silent-ok: reported; retried each poll, batches say backlog
+            # Type and site, not a traceback: Sentry would ship each frame's
+            # locals, and this path holds incident rows.
+            logger.warning(
+                "analytics forwarder: safety reconciliation failed at %s (%s)",
+                error_site(exc),
+                type(exc).__name__,
+            )
+            report_failure(
+                "safety.forward.reconcile_failed",
+                "safety incident reconciliation failed; the Safety page reads "
+                "Couldn't refresh until it succeeds",
+                exc,
+            )
             self._reconcile_due = True
             return
         self._reconcile_due = False
@@ -199,19 +232,26 @@ class Forwarder:
         self._run_in_background(lambda: self.answer(room_id, user_id))
 
     async def answer(self, room_id: str, user_id: str) -> None:
-        """Run the proof and join for one owed invite, retrying failures once
-        per poll until there is an answer. The stream never waits on this."""
+        """Run the proof and join for one owed invite, retrying failures with
+        a growing pause until there is an answer. The stream never waits on
+        this."""
+        failures = 0
+        failing_since_ms = 0
         while True:
             self._seen_again.discard((room_id, user_id))
             try:
                 verdict, position = await self._consent.accept_if_consented(
                     room_id, user_id
                 )
-            except Exception:  # silent-ok: logged, counted, still owed and named
-                logger.exception("analytics forwarder: consented-invite join failed")
+            except Exception as exc:  # silent-ok: still owed; reported if it lasts
                 metrics.CONSENT.labels(verdict="error").inc()
-                await self._sleep(self._poll_ms / 1000)
+                if failures == 0:
+                    failing_since_ms = self._clock_ms()
+                failures += 1
+                wait = self._join_backoff(exc, failures, failing_since_ms)
+                await self._sleep(wait)
                 continue
+            failures = 0
             metrics.CONSENT.labels(verdict=verdict).inc()
             # Every join's position is fenced, even one whose invite is then
             # proven again; fence first, then release (a batch reads both).
@@ -223,6 +263,34 @@ class Forwarder:
         self._owed.discard((room_id, user_id))
         self._rev += 1
         self.wake()
+
+    def _join_backoff(
+        self, exc: Exception, failures: int, failing_since_ms: int
+    ) -> float:
+        """The pause before an owed join is tried again: one poll, doubling to
+        the cap, and never less than Synapse's join limit asks for."""
+        # Type and site, not a traceback: Sentry would ship each frame's
+        # locals, which hold Matrix ids.
+        logger.warning(
+            "analytics forwarder: consented-invite join failed at %s (%s); retrying",
+            error_site(exc),
+            type(exc).__name__,
+        )
+        if self._clock_ms() - failing_since_ms >= JOIN_REPORT_AFTER_MS:
+            # One reason per cause, so that a long rate limit does not
+            # throttle the report of a real fault.
+            cause = "rate_limited" if isinstance(exc, LimitExceededError) else "failed"
+            report_failure(
+                f"analytics_forward.join_{cause}",
+                "a teacher has waited over 15 minutes to be joined to a "
+                "student's analytics room; their Refresh is held until then",
+                exc,
+            )
+        doublings = min(failures - 1, 6)
+        wait = min(MAX_BACKOFF_SECONDS, self._poll_ms / 1000 * 2**doublings)
+        if isinstance(exc, LimitExceededError) and exc.retry_after_ms:
+            wait = max(wait, exc.retry_after_ms / 1000)
+        return wait
 
     # -- the loop -----------------------------------------------------------
 
@@ -272,10 +340,32 @@ class Forwarder:
                 "check analytics_forward.secret on both sides"
             )
             return MAX_BACKOFF_SECONDS
+        # While delivery is stalled the dashboard falls behind and every Safety
+        # page reads "Couldn't refresh": reported at most every 15 minutes.
         if isinstance(exc, DeliveryError):
+            # The detail is fixed text: an exception type, an HTTP status or
+            # the acknowledgement check that failed.
             logger.warning("analytics forwarder: delivery failed: %s", exc)
+            report_failure(
+                "safety.forward.delivery_failed",
+                "analytics forwarder delivery failed; the dashboard and every "
+                "Safety page fall behind",
+                tags={"cause": reason, "detail": str(exc)},
+            )
         else:
-            logger.exception("analytics forwarder: step failed")
+            # Type and site, not a traceback: Sentry would ship each frame's
+            # locals, and a step holds learner text and Matrix ids.
+            logger.warning(
+                "analytics forwarder: step failed at %s (%s)",
+                error_site(exc),
+                type(exc).__name__,
+            )
+            report_failure(
+                "safety.forward.step_failed",
+                "analytics forwarder step failed; the dashboard and every "
+                "Safety page fall behind",
+                exc,
+            )
         # The exponent is capped before it is used: a long outage counts
         # thousands of failures, and 2.0 ** 1024 overflows.
         doublings = min(self._failures - 1, 6)
@@ -293,7 +383,48 @@ class Forwarder:
         course_rooms = await self._store.course_rooms(
             {event.room_id for event in events}
         )
+        # A read can land between createRoom's first events and the rest of
+        # its initial state (admin-dash-api#504). The room's create goes out
+        # with the room's current state, so the dashboard never holds a new
+        # room without its plan; the later re-send is a no-op there.
+        # A course space is a course only once its plan is in current state,
+        # so a read in that window skipped its create and the creator's join
+        # as no course's; the plan goes out with the room's current state too,
+        # which carries them. Every plan does, not only the first: a re-send
+        # is a no-op at the ingest and plans are rare.
+        # The ingest refuses a batch of more than INGEST_MAX_EVENTS events, so
+        # the batch ends before an event whose state would not fit; the cut
+        # events go in the next batch and the cursor stops before them.
+        kept: List[Any] = []
+        added: List[Any] = []
+        seen: Set[str] = set()
         for event in events:
+            extra: List[Any] = []
+            if event.room_id in course_rooms and _carries_room_state(event):
+                for state in await self._store.current_state(event.room_id):
+                    if state.event_id not in seen and state.event_id != event.event_id:
+                        extra.append(state)
+                if len(extra) >= INGEST_MAX_EVENTS:
+                    logger.warning(
+                        "analytics forwarder: a room has %d state events; "
+                        "only its oldest %d go with its %s",
+                        len(extra),
+                        INGEST_MAX_EVENTS - 1,
+                        event.type,
+                    )
+                    extra = extra[: INGEST_MAX_EVENTS - 1]
+            if kept and len(kept) + len(added) + 1 + len(extra) > INGEST_MAX_EVENTS:
+                reached = int(kept[-1].internal_metadata.stream_ordering)
+                break
+            kept.append(event)
+            added.extend(extra)
+            seen.update(state.event_id for state in extra)
+        cut = len(kept) < len(events)
+        sent: Set[str] = set()
+        for event in [*kept, *added]:
+            if event.event_id in sent:
+                continue
+            sent.add(event.event_id)
             state_key = event.get_state_key() if event.is_state() else None
             if not is_forwarded(event.type, state_key):
                 continue
@@ -322,7 +453,7 @@ class Forwarder:
             self._last_post_ms is None or read_ms - self._last_post_ms >= self._poll_ms
         )
         fence, owed, rev = self._fence, sorted(self._owed), self._rev
-        full = len(events) >= self._batch_max
+        full = cut or len(events) >= self._batch_max
         send_due, self._send_due = self._send_due, False
         if not (
             records or dirty or marks or fence or full or heartbeat_due or send_due
@@ -338,6 +469,12 @@ class Forwarder:
         clean_before = oldest_change - PROFILE_CLOCK_GRACE_MS
         # A mark whose incident row is gone carries nothing and is cleared.
         incidents = [m for m in marks if m.incident is not None]
+        if len(incidents) < len(marks):
+            report_failure(
+                "safety.forward.orphan_mark",
+                "safety outbox marks with no incident row were cleared",
+                counts={"orphans": len(marks) - len(incidents)},
+            )
         sent_ids = {m.incident_id for m in incidents}
         order_ms = max(read_ms, self._last_order_ms + 1)
         self._last_order_ms = order_ms
@@ -408,6 +545,12 @@ class Forwarder:
                 "parked until the next reconciliation: %s",
                 len(safety_rejected),
                 ", ".join(sorted(safety_rejected)),
+            )
+            report_failure(
+                "safety.forward.incident_refused",
+                "the dashboard refused safety incidents; they are missing from "
+                "the Safety page until the next reconciliation",
+                counts={"refused": len(safety_rejected)},
             )
         metrics.LAG.set(max(0, head - self._cursor))
         return full or len(dirty) >= self._batch_max or safety_more

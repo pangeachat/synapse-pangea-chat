@@ -19,7 +19,7 @@ _DEAD_CMS_URL = "http://127.0.0.1:9"
 
 
 def _class_export_dir(cls: type[unittest.TestCase]) -> str:
-    """A directory for the class's homeserver to write export ZIPs into.
+    """A directory for the class's homeserver, such as for its export ZIPs.
 
     Every test of the class shares it, so a test reads only the ZIP named for
     its own user. Removed after the class's server has stopped.
@@ -500,8 +500,72 @@ class TestExportUserDataE2E(_ExportUserDataHelpers, BaseSynapseE2ETest):
 
 
 class TestExportUserDataMediaRepoDisabled(_ExportUserDataHelpers, BaseSynapseE2ETest):
+    """The main process as deployed: a worker serves media, so this process
+    does not load Synapse's media settings, and the media store is not under
+    its working directory."""
+
+    export_dir: str
+    media_dir: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.export_dir = _class_export_dir(cls)
+        cls.media_dir = _class_export_dir(cls)
+
+    async def _start(self) -> None:
+        await self.homeserver(
+            module_config={
+                "export_user_data_processor_interval_seconds": _PROCESSOR_IDLE_SECONDS,
+                "export_user_data_output_dir": self.export_dir,
+            },
+            synapse_config_overrides={
+                "enable_media_repo": False,
+                "media_store_path": self.media_dir,
+            },
+        )
+
+    async def test_export_holds_the_persons_uploaded_file(self):
+        await self._start()
+        user_id, _ = await self.new_user("mediaowner", password="pw1")
+        _, admin_token = await self.new_user("mediaadmin", password="pw1", admin=True)
+
+        # No worker serves uploads here, so the file and its row are put where
+        # one would leave them.
+        media_id = "aabbExportedMediaFile"
+        folder = os.path.join(
+            self.media_dir, "local_content", media_id[:2], media_id[2:4]
+        )
+        os.makedirs(folder)
+        with open(os.path.join(folder, media_id[4:]), "wb") as f:
+            f.write(b"a picture")
+        conn = connect(self.database_url)
+        try:
+            with conn, conn.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO local_media_repository (media_id, media_type,"
+                    " media_length, created_ts, upload_name, user_id)"
+                    " VALUES (%s, 'image/png', 9, 1, 'photo.png', %s)",
+                    (media_id, user_id),
+                )
+        finally:
+            conn.close()
+
+        for action in ("schedule", "force"):
+            response = requests.post(
+                self._export_url(),
+                json={"action": action, "user_id": user_id},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            self.assertEqual(response.status_code, 200)
+
+        zip_path = self._zip_path_for_user(self.export_dir, user_id)
+        with zipfile.ZipFile(zip_path) as zf:
+            self.assertEqual(zf.read(f"media/{media_id}/photo.png"), b"a picture")
+        self.assertEqual(self._read_export_json(zip_path)["media_not_included"], [])
+
     async def test_schedule_export_with_media_repo_disabled_still_starts(self):
-        await self.homeserver(synapse_config_overrides={"enable_media_repo": False})
+        await self._start()
 
         user_id, access_token = await self.new_user("workerboot", password="pw1")
 

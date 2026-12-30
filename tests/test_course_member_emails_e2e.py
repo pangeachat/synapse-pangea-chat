@@ -115,24 +115,26 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
             module_config=_module_config(),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (_, root) = await self.new_user("root", admin=True)
-        (teacher_id, teacher) = await self.new_user("teacher")
-        (coteacher_id, coteacher) = await self.new_user("coteacher")
-        (s1_id, s1) = await self.new_user("student1")
-        (s2_id, s2) = await self.new_user("student2")
-        (s3_id, s3) = await self.new_user("student3")
+        _, root = await self.new_user("root", admin=True)
+        teacher_id, teacher = await self.new_user("teacher")
+        coteacher_id, coteacher = await self.new_user("coteacher")
+        s1_id, s1 = await self.new_user("student1")
+        s2_id, s2 = await self.new_user("student2")
+        s3_id, s3 = await self.new_user("student3")
         # A bot by the module's naming rule (`bot-*`): every localpart here
         # carries the test's tag, so the bare `bot` form cannot be used.
-        (bot_id, bot) = await self.new_user("bot-helper")
-        (_, outsider) = await self.new_user("outsider")
+        bot_id, bot = await self.new_user("bot-helper")
+        _, outsider = await self.new_user("outsider")
 
         # Addresses are unique server-wide, so each carries the test's tag.
         tag = self.tag
         student1_email = f"student1.{tag}@school.edu"
         student2_email = f"student2.{tag}@school.edu"
+        teacher_email = f"teacher.{tag}@school.edu"
+        coteacher_email = f"coteacher.{tag}@school.edu"
         for user_id, address in (
-            (teacher_id, f"teacher.{tag}@school.edu"),
-            (coteacher_id, f"coteacher.{tag}@school.edu"),
+            (teacher_id, teacher_email),
+            (coteacher_id, coteacher_email),
             (s1_id, f"Student1.{tag}@School.edu"),
             (s2_id, student2_email),
             (bot_id, f"bot.{tag}@pangea.chat"),
@@ -146,21 +148,21 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
             self._join(course, token)
         self._set_power(course, teacher, coteacher_id, 100)
 
-        # The teacher sees each joined student with an email. The student
-        # with no email is omitted; the caller, the co-teacher and the bot
-        # are never listed.
-        self.assertEqual(
-            self._members(course, teacher),
+        # The teacher sees each joined member with an email, the co-teacher and
+        # herself included. The student with no email is omitted, and the bot
+        # is never listed.
+        everyone = sorted(
             [
+                {"user_id": teacher_id, "email": teacher_email},
+                {"user_id": coteacher_id, "email": coteacher_email},
                 {"user_id": s1_id, "email": student1_email},
                 {"user_id": s2_id, "email": student2_email},
             ],
+            key=lambda member: member["user_id"],
         )
-        # The co-teacher is a course admin too, and sees the same students.
-        self.assertEqual(
-            [m["user_id"] for m in self._members(course, coteacher)],
-            [s1_id, s2_id],
-        )
+        self.assertEqual(self._members(course, teacher), everyone)
+        # The co-teacher is a course admin too, and sees the same list.
+        self.assertEqual(self._members(course, coteacher), everyone)
 
         # Every refusal is the same 403 and the same body: a student in the
         # course, an outsider, an unknown room, and a non-space room.
@@ -183,7 +185,7 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
         self._leave(course, s2)
         self.assertEqual(
             self._members(course, teacher),
-            [{"user_id": s1_id, "email": student1_email}],
+            [member for member in everyone if member["user_id"] != s2_id],
         )
 
         # In a room version where creators hold unlimited power without a
@@ -197,7 +199,7 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
         self._join(v12_course, s1)
         self.assertEqual(
             self._members(v12_course, teacher),
-            [{"user_id": s1_id, "email": student1_email}],
+            [member for member in everyone if member["user_id"] in (teacher_id, s1_id)],
         )
         self.assertEqual(self._call(v12_course, s1).status_code, 403)
 
@@ -215,8 +217,8 @@ class TestCourseMemberEmailsEndpoint(CourseMemberEmailsHelpers, BaseSynapseE2ETe
         log_text = "\n".join(self.server_log())
         # (The module's own log line is captured, so the check below is live.)
         self.assertIn("course_member_emails: room=", log_text)
-        self.assertNotIn(student1_email, log_text)
-        self.assertNotIn(student2_email, log_text)
+        for member in everyone:
+            self.assertNotIn(member["email"], log_text)
 
 
 class TestCourseMemberEmailsDisabled(CourseMemberEmailsHelpers, BaseSynapseE2ETest):
@@ -227,7 +229,7 @@ class TestCourseMemberEmailsDisabled(CourseMemberEmailsHelpers, BaseSynapseE2ETe
             module_config=_module_config(enabled=False),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (_, teacher) = await self.new_user("teacher")
+        _, teacher = await self.new_user("teacher")
         course = self._create_room(teacher, creation_content={"type": "m.space"})
         # With the flag off the path does not exist.
         self.assertEqual(self._call(course, teacher).status_code, 404)
@@ -241,8 +243,8 @@ class TestCourseMemberEmailsRateLimit(CourseMemberEmailsHelpers, BaseSynapseE2ET
             module_config=_module_config(requests_per_burst=2),
             synapse_config_overrides=_SYNAPSE_CONFIG,
         )
-        (_, teacher) = await self.new_user("teacher")
-        (_, other) = await self.new_user("otherteacher")
+        _, teacher = await self.new_user("teacher")
+        _, other = await self.new_user("otherteacher")
         course = self._create_room(teacher, creation_content={"type": "m.space"})
         other_course = self._create_room(other, creation_content={"type": "m.space"})
         self.assertEqual(self._call(course, teacher).status_code, 200)

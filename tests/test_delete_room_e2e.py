@@ -288,7 +288,7 @@ class TestE2E(BaseSynapseE2ETest):
         """Add a parent space to a room."""
         headers = {"Authorization": f"Bearer {access_token}"}
         space_parent_url = f"{self.server_url}/_matrix/client/v3/rooms/{room_id}/state/m.space.parent/{parent_space_id}"
-        space_parent_data = {
+        space_parent_data: dict[str, Any] = {
             "via": ["my.domain.name"],
             "canonical": True,
         }

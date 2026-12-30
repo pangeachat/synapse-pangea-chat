@@ -31,7 +31,6 @@ from synapse.http.server import respond_with_json
 from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
-from synapse.types import RoomID
 from synapse.util.async_helpers import Linearizer
 from synapse.util.duration import Duration
 from twisted.web.resource import Resource
@@ -40,23 +39,27 @@ from synapse_pangea_chat.activity_session_previews.get_activity_session_previews
     has_valid_via,
 )
 from synapse_pangea_chat.blocked_join_gate import server_initiated_join
-from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
 from synapse_pangea_chat.course_default_chats.course_default_chats import (
     SPACE_ROOM_TYPE,
     wait_out_rate_limits,
 )
 from synapse_pangea_chat.course_member_emails.members import effective_power_levels
+from synapse_pangea_chat.matrix_ids import is_valid_room_id
+from synapse_pangea_chat.protected_refusal import (
+    control_by,
+    control_of,
+    is_own_choice,
+)
 from synapse_pangea_chat.public_courses.select_state_sender import (
     select_state_sender,
 )
 from synapse_pangea_chat.push_rules_writer import push_rules_writer, writes_push_rules
-from synapse_pangea_chat.room_code.extract_body_json import extract_body_json
-from synapse_pangea_chat.room_code.instructor_access import is_joined_instructor
-
-try:
-    import sentry_sdk  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - sentry is optional at runtime
-    sentry_sdk = None
+from synapse_pangea_chat.request_body import extract_body_json
+from synapse_pangea_chat.room_code.instructor_access import (
+    course_admins,
+    is_joined_instructor,
+)
+from synapse_pangea_chat.sentry_capture import capture_exception
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.course_session_admins")
 
@@ -75,6 +78,13 @@ ROOM_IDS_KEY = "room_ids"
 #: Synapse's priority class for ``override`` push rules
 #: (``synapse.push.rulekinds.PRIORITY_CLASS_MAP``).
 OVERRIDE_PRIORITY_CLASS = 5
+
+
+#: The controls that keep a managed student out of a course's rooms on
+#: purpose. Not direct messages: the app links a session under its course
+#: before the session names that course, and a join in between is judged as a
+#: direct message, which can refuse an admin whose controls allow the course.
+KEPT_OUT_CONTROLS = ("outside.other_courses", "in_course.other_courses")
 
 
 def is_activity_session_type(create_type: Any) -> bool:
@@ -175,17 +185,15 @@ def mute_rule_conditions(room_id: str) -> List[Dict[str, str]]:
     return [{"kind": "event_match", "key": "room_id", "pattern": room_id}]
 
 
-def _capture_exception(e: Exception) -> None:
-    # Background work never reaches Synapse's request-level Sentry capture.
-    if sentry_sdk is not None:
-        sentry_sdk.capture_exception(e)
-
-
 class CourseSessionAdmins:
     """The hook and the joins. One instance per Synapse process."""
 
-    def __init__(self, api: ModuleApi):
+    def __init__(self, api: ModuleApi, discussion_bot_user_id: Optional[str] = None):
         self._api = api
+        # A discussion room's power levels are its own: only its bot invites,
+        # so its admins are joined to read along and never raised to invite
+        # (discussion-room.instructions.md, "Power levels and the bot").
+        self._discussion_bot_user_id = discussion_bot_user_id
         # The hook fires on every Synapse process, and a push rule can only be
         # written on the push rules writer ("master" on a single process), so
         # that one process does all the joins and the others nothing.
@@ -195,8 +203,13 @@ class CourseSessionAdmins:
         self._store = api._hs.get_datastores().main
         self._clock = api._hs.get_clock()
         self._push_rules = api._hs.get_push_rules_handler()
-        # The account-data list is a read-modify-write with no compare-and-set,
-        # so two sessions linked together must not each drop the other's id.
+        # One admin's listing and mute, one session at a time. The account-data
+        # list is a read-modify-write with no compare-and-set, so two sessions
+        # linked together must not each drop the other's id; and Synapse's
+        # push-rule insert locks and reads all of her override rules, so two
+        # at once conflict and one is lost (SYNAPSE-F7). Every such write of
+        # this module runs on the push rules writer, so one per-process lock
+        # covers them all.
         self._user_locks = Linearizer("course_session_admins", clock=self._clock)
         # The power levels are a whole-event read-modify-write too: two admins
         # raised in one room (a link and a backfill together, or two courses
@@ -234,12 +247,13 @@ class CourseSessionAdmins:
                 )
         except Exception as e:
             # A failure here must never reject or delay the event itself.
-            logger.exception(
+            logger.warning(
                 "course_session_admins hook failed for %s in %s",
                 event.event_id,
                 event.room_id,
+                exc_info=True,
             )
-            _capture_exception(e)
+            capture_exception(e)
 
     async def join_admins(self, space_id: str, session_id: str) -> List[str]:
         """Join every admin of the course ``space_id`` to ``session_id`` when it
@@ -261,13 +275,25 @@ class CourseSessionAdmins:
                 if await self._join_admin(space_id, session_id, user_id):
                     joined.append(user_id)
             except Exception as e:
+                control = control_of(e)
+                if control in KEPT_OUT_CONTROLS and is_own_choice(
+                    control, control_by(e)
+                ):
+                    # silent-ok: intended: a Protected course managing her keeps her out of other courses, her own included, or a student could get out of management by making a course and being its admin
+                    logger.info(
+                        "course_session_admins %s not joined to %s: refused by the control %s",
+                        user_id,
+                        session_id,
+                        control,
+                    )
+                    continue
                 logger.warning(
                     "course_session_admins join failed for %s in %s: %s",
                     user_id,
                     session_id,
                     e,
                 )
-                _capture_exception(e)
+                capture_exception(e)
                 continue
             try:
                 await self._raise_to_invite_level(space_id, session_id, user_id)
@@ -279,7 +305,7 @@ class CourseSessionAdmins:
                     session_id,
                     e,
                 )
-                _capture_exception(e)
+                capture_exception(e)
         logger.info(
             "course_session_admins %s linked into %s: joined %s",
             session_id,
@@ -345,7 +371,7 @@ class CourseSessionAdmins:
                     space_id,
                     e,
                 )
-                _capture_exception(e)
+                capture_exception(e)
             logger.info(
                 "course_session_admins backfill of %s: %d/%d sessions, %d joins",
                 space_id,
@@ -370,29 +396,14 @@ class CourseSessionAdmins:
         """Joined, local, non-bot members of the space at admin power."""
         if not await self.is_space(space_id):
             return frozenset()
-        state = await self._api.get_room_state(
-            space_id,
-            event_filter=[
-                (EventTypes.Create, ""),
-                (EventTypes.PowerLevels, ""),
-                (EventTypes.Member, None),
-            ],
-        )
-        return frozenset(
-            user_id
-            for (event_type, user_id), _ in state.items()
-            if event_type == EventTypes.Member
-            and isinstance(user_id, str)
-            and self._api.is_mine(user_id)
-            and not is_probable_bot_user_id(user_id)
-            and is_joined_instructor(state, user_id)
-        )
+        return await course_admins(self._api, space_id)
 
     async def _join_admin(self, space_id: str, room_id: str, user_id: str) -> bool:
         """List, mute, then join. Whether the admin may still be joined is read
-        again right before every attempt, since an attempt can wait out a rate
-        limit: she is not already in the room, has not left it or been banned,
-        is still a course admin, and the course still links the room. A room
+        again in every attempt, once her lock is held and right before the
+        writes, since an attempt can wait out a rate limit or queue behind her
+        other sessions: she is not already in the room, has not left it or been
+        banned, is still a course admin, and the course still links the room. A room
         that could not be listed or muted is not joined, so it never lands in
         her chats or notifies her. The mute comes first because Synapse decides
         who to notify as each message is created: a message sent between the
@@ -401,10 +412,13 @@ class CourseSessionAdmins:
 
         async def attempt() -> None:
             nonlocal joined
-            if not await self._still_eligible(space_id, room_id, user_id):
-                return
-            await self._list(user_id, room_id)
-            await self._mute(user_id, room_id)
+            # Not re-entrant: neither write takes this lock itself. Eligibility
+            # is read under it: a wait in the queue must not hide a change.
+            async with self._user_locks.queue(user_id):
+                if not await self._still_eligible(space_id, room_id, user_id):
+                    return
+                await self._list(user_id, room_id)
+                await self._mute(user_id, room_id)
             await server_initiated_join(self._api, room_id, user_id)
             joined = True
 
@@ -474,6 +488,14 @@ class CourseSessionAdmins:
             )
             power = state.get((EventTypes.PowerLevels, ""))
             create = state.get((EventTypes.Create, ""))
+            if self._is_discussion_room(create):
+                logger.info(
+                    "course_session_admins left %s at its level in discussion "
+                    "room %s: only the bot invites there",
+                    user_id,
+                    room_id,
+                )
+                return
             creators: FrozenSet[str] = frozenset()
             if create is not None and getattr(
                 create.room_version, "msc4289_creator_power_enabled", False
@@ -513,20 +535,30 @@ class CourseSessionAdmins:
         async with self._room_locks.queue(room_id):
             await wait_out_rate_limits(self._clock, attempt, "course_session_admins")
 
+    def _is_discussion_room(self, create: Optional[EventBase]) -> bool:
+        # Imported here: the discussion module imports this one.
+        from synapse_pangea_chat.discussion_room.rooms import discussion_marker
+
+        return create is not None and (
+            discussion_marker(
+                create.sender, create.content, self._discussion_bot_user_id
+            )
+            is not None
+        )
+
     async def _list(self, user_id: str, room_id: str) -> None:
-        async with self._user_locks.queue(user_id):
-            manager = self._api.account_data_manager
-            current = await manager.get_global(user_id, ADMIN_REVIEW_ACCOUNT_DATA_TYPE)
-            content = with_room_listed(current, room_id)
-            if content is not None:
-                await manager.put_global(
-                    user_id, ADMIN_REVIEW_ACCOUNT_DATA_TYPE, content
-                )
+        """Called under ``_user_locks`` for ``user_id``."""
+        manager = self._api.account_data_manager
+        current = await manager.get_global(user_id, ADMIN_REVIEW_ACCOUNT_DATA_TYPE)
+        content = with_room_listed(current, room_id)
+        if content is not None:
+            await manager.put_global(user_id, ADMIN_REVIEW_ACCOUNT_DATA_TYPE, content)
 
     async def _mute(self, user_id: str, room_id: str) -> None:
         """The app's own mute: an override rule matching the room, with no
         actions. The app also drops a mentions-only rule for the room first;
-        a room created moments ago cannot have one yet."""
+        a room created moments ago cannot have one yet. Called under
+        ``_user_locks`` for ``user_id``."""
         await self._store.add_push_rule(
             user_id=user_id,
             rule_id=f"global/override/{room_id}",
@@ -583,7 +615,7 @@ class BackfillCourseSessionAdmins(Resource):
 
             body = await extract_body_json(request)
             room_id = body.get("room_id") if isinstance(body, dict) else None
-            if not isinstance(room_id, str) or not _is_valid_room_id(room_id):
+            if not isinstance(room_id, str) or not is_valid_room_id(room_id):
                 respond_with_json(
                     request,
                     400,
@@ -625,17 +657,8 @@ class BackfillCourseSessionAdmins(Resource):
                 send_cors=True,
             )
         except Exception as e:
-            logger.exception("Error backfilling course session admins")
-            _capture_exception(e)
+            logger.warning("Error backfilling course session admins", exc_info=True)
+            capture_exception(e)
             respond_with_json(
                 request, 500, {"error": "Internal server error"}, send_cors=True
             )
-
-
-def _is_valid_room_id(room_id: str) -> bool:
-    try:
-        RoomID.from_string(room_id)
-    # silent-ok: validation only - the caller answers 400 for an invalid id
-    except Exception:
-        return False
-    return True

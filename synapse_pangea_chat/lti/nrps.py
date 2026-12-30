@@ -39,13 +39,11 @@ LEARNER_ROLES = frozenset(
 
 
 class Http(Protocol):
-    async def post_form(self, url: str, fields: Dict[str, str]) -> Any:
-        ...
+    async def post_form(self, url: str, fields: Dict[str, str]) -> Any: ...
 
     async def get_page(
         self, url: str, bearer: str, accept: str
-    ) -> Tuple[Any, Optional[str]]:
-        ...
+    ) -> Tuple[Any, Optional[str]]: ...
 
 
 @attr.s(frozen=True, auto_attribs=True)

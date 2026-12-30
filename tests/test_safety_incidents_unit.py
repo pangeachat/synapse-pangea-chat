@@ -14,6 +14,7 @@ parameter converter (`tests/moderation_doubles.py` says why), and Tier 1 and
 Tier 2 are driven through the real `ChatModeration` handlers.
 """
 
+import asyncio
 import logging
 import sqlite3
 import unittest
@@ -25,14 +26,19 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Sequence,
     Set,
     Tuple,
     cast,
 )
 from unittest.mock import AsyncMock, create_autospec, patch
 
-from synapse.logging.context import LoggingContext, current_context
-from synapse.module_api import ModuleApi
+from synapse.logging.context import (
+    LoggingContext,
+    current_context,
+    make_deferred_yieldable,
+)
+from synapse.module_api import NOT_SPAM, ModuleApi
 from twisted.internet import defer
 
 from synapse_pangea_chat.moderation import ChatModeration
@@ -42,12 +48,18 @@ from synapse_pangea_chat.moderation.courses import (
     CREATE_EVENT_TYPE,
     MEMBER_EVENT_TYPE,
     POWER_LEVELS_EVENT_TYPE,
-    StudentCourses,
+    ChatCourses,
     is_course_admin_in,
-    is_student_in,
+)
+from synapse_pangea_chat.moderation.courses import (
+    SPACE_CHILD_EVENT_TYPE as SPACE_CHILD,
+)
+from synapse_pangea_chat.moderation.courses import (
+    SPACE_PARENT_EVENT_TYPE as SPACE_PARENT,
 )
 from synapse_pangea_chat.moderation.dispatch import ModerationJob
 from synapse_pangea_chat.moderation.incidents import (
+    _CREATE_INCIDENTS_SQL,
     ACTION_BLOCKED,
     ACTION_KEPT,
     ACTION_PRESERVED,
@@ -55,11 +67,11 @@ from synapse_pangea_chat.moderation.incidents import (
     ACTION_REPORTED,
     CREATE_STATEMENTS,
     OUTCOME_FAILED,
-    OUTCOME_PENDING,
     OUTCOME_REMOVED,
     OUTCOME_SKIPPED,
     OUTCOME_UNKNOWN,
     SOURCE_MODERATION,
+    SOURCE_NAME,
     STATEMENTS,
     Incident,
     IncidentStore,
@@ -68,6 +80,7 @@ from synapse_pangea_chat.moderation.incidents import (
     merge_action,
     merge_incident,
     merge_outcome,
+    name_incident_id,
     next_updated_ms,
     read_outbox,
     remark_outbox,
@@ -75,9 +88,12 @@ from synapse_pangea_chat.moderation.incidents import (
 )
 from synapse_pangea_chat.moderation.recorder import IncidentRecorder
 from synapse_pangea_chat.moderation.room_names import (
+    MAX_MEMBERS,
     NAME_EVENT_TYPE,
     RoomNames,
+    RoomSnapshot,
     label_from_state,
+    snapshot_from_state,
 )
 
 from .moderation_doubles import (
@@ -88,6 +104,7 @@ from .moderation_doubles import (
     sqlite_engine,
     tier1_refusal_code,
 )
+from .sentry_doubles import capture_sentry
 from .test_moderation_unit import (
     MODERATE_TEXT,
     FakeEvent,
@@ -136,7 +153,9 @@ class CourseWorld:
         self.created: Dict[str, int] = {}
         self.timeline: List[Tuple[int, str, str, bool]] = []
         self.position = 0
-        self.reads: List[Tuple[str, str]] = []
+        self.links: List[Tuple[int, str, str, bool, bool]] = []
+        self.dead_parents: Set[Tuple[str, str]] = set()
+        self.reads: List[str] = []
         self.error: Optional[Exception] = None
         self.names: List[Tuple[int, str, str]] = []
         self.display_names: Dict[str, str] = {}
@@ -173,22 +192,30 @@ class CourseWorld:
                 result.setdefault(user, set()).add(room)
         return result
 
-    async def rooms_ever_joined(self, user_id: str) -> Set[str]:
-        if self.error is not None:
-            raise self.error
-        return {
-            room
-            for _at, user, room, is_join in self.timeline
-            if user == user_id and is_join
-        }
+    def link(
+        self, parent: str, child: str, *, back: bool = True, live: bool = True
+    ) -> None:
+        """`child` names `parent` in `m.space.parent` (emptied unless `live`);
+        with `back`, the parent also lists it in a live `m.space.child`."""
+        self.links.append((self._tick(), parent, child, True, back))
+        if not live:
+            self.dead_parents.add((parent, child))
 
-    async def is_course_now(self, room_id: str) -> bool:
-        return bool(self.plans.get(room_id))
+    def unlink(self, parent: str, child: str) -> None:
+        self.links.append((self._tick(), parent, child, False, False))
 
-    async def state_at(
-        self, room_id: str, user_id: str, position: int
-    ) -> Dict[Any, Any]:
-        self.reads.append((room_id, user_id))
+    def _links_at(self, position: int) -> Dict[Tuple[str, str], bool]:
+        """`(parent, child) -> linked back` for each live link at `position`."""
+        live: Dict[Tuple[str, str], bool] = {}
+        for at, parent, child, on, back in self.links:
+            if at <= position:
+                if on:
+                    live[(parent, child)] = back
+                else:
+                    live.pop((parent, child), None)
+        return live
+
+    def _state(self, room_id: str, position: int) -> Dict[Any, Any]:
         if self.error is not None:
             raise self.error
         if self.created.get(room_id, 10**9) > position:
@@ -201,11 +228,30 @@ class CourseWorld:
         }
         if self.plans.get(room_id):
             state[(COURSE_PLAN_EVENT_TYPE, "")] = _state_event({"uuid": "plan"})
-        if self.joined_at(user_id, room_id, position):
-            state[(MEMBER_EVENT_TYPE, user_id)] = _state_event(
-                {"membership": "join"}, sender=user_id
-            )
+        for (parent, child), back in self._links_at(position).items():
+            if child == room_id:
+                via = {} if (parent, child) in self.dead_parents else {"via": ["x"]}
+                state[(SPACE_PARENT, parent)] = _state_event(via)
+            if parent == room_id and back:
+                state[(SPACE_CHILD, child)] = _state_event({"via": ["example.org"]})
+        for user in {user for _at, user, room, _join in self.timeline}:
+            if self.joined_at(user, room_id, position):
+                state[(MEMBER_EVENT_TYPE, user)] = _state_event(
+                    {"membership": "join"}, sender=user
+                )
         return state
+
+    async def state_at(
+        self, room_id: str, keys: Sequence[Tuple[str, Optional[str]]], position: int
+    ) -> Dict[Any, Any]:
+        """The given keys of the room's state at `position`; a key with no
+        state key reads every state key of its type."""
+        self.reads.append(room_id)
+        return {
+            key: event
+            for key, event in self._state(room_id, position).items()
+            if any(t == key[0] and k in (None, key[1]) for t, k in keys)
+        }
 
     def rename(self, room_id: str, name: str) -> None:
         self.names.append((self._tick(), room_id, name))
@@ -235,27 +281,30 @@ class CourseWorld:
 
     async def read_state(self, room_id: str, user_id: str) -> Dict[Any, Any]:
         """Current state, for the read endpoint's admin check."""
-        return await self.state_at(room_id, user_id, self.position)
+        return self._state(room_id, self.position)
 
-    def courses(
-        self, is_exempt: Callable[[str], bool] = lambda _user: False
-    ) -> StudentCourses:
-        return StudentCourses(
-            rooms_ever_joined=self.rooms_ever_joined,
-            is_course_now=self.is_course_now,
+    def courses(self) -> ChatCourses:
+        return ChatCourses(
             state_at=self.state_at,
             current_position=lambda: self.position,
-            is_exempt=is_exempt,
+            joined_courses=self.joined_courses,
         )
+
+    async def joined_courses(self, user_id: str) -> Set[str]:
+        """Joined rooms with a course plan, as the module's one query reads."""
+        if self.error is not None:
+            raise self.error
+        return {r for r in self.joined.get(user_id, set()) if self.plans.get(r)}
 
 
 def _classroom() -> CourseWorld:
     """A learner and a teacher in course A; the teacher also teaches B and
-    is a learner in nothing; the learner also sits in an ordinary room."""
+    is a learner in nothing; both sit in ROOM, a chat of course A."""
     world = CourseWorld()
     world.room(COURSE_A, course=True, teacher=100)
     world.room(COURSE_B, course=True, teacher=100)
     world.room(ROOM, course=False)
+    world.link(COURSE_A, ROOM)
     for room in (COURSE_A, ROOM):
         world.join(STUDENT, room)
     for room in (COURSE_A, COURSE_B, ROOM):
@@ -371,7 +420,6 @@ class TestMergeRules(unittest.TestCase):
     def test_no_attempt_never_changes_the_outcome(self) -> None:
         for existing in (
             None,
-            OUTCOME_PENDING,
             OUTCOME_REMOVED,
             OUTCOME_FAILED,
             OUTCOME_SKIPPED,
@@ -380,13 +428,12 @@ class TestMergeRules(unittest.TestCase):
             self.assertEqual(merge_outcome(existing, None), existing)
 
     def test_removed_is_final(self) -> None:
-        for new in (OUTCOME_PENDING, OUTCOME_FAILED, OUTCOME_SKIPPED, OUTCOME_UNKNOWN):
+        for new in (OUTCOME_FAILED, OUTCOME_SKIPPED, OUTCOME_UNKNOWN):
             self.assertEqual(merge_outcome(OUTCOME_REMOVED, new), OUTCOME_REMOVED)
 
     def test_a_later_attempt_supersedes_failed_skipped_and_unknown(self) -> None:
         for existing in (OUTCOME_FAILED, OUTCOME_SKIPPED, OUTCOME_UNKNOWN, None):
             for new in (
-                OUTCOME_PENDING,
                 OUTCOME_REMOVED,
                 OUTCOME_FAILED,
                 OUTCOME_UNKNOWN,
@@ -395,7 +442,7 @@ class TestMergeRules(unittest.TestCase):
 
     def test_skipped_fills_only_an_empty_outcome(self) -> None:
         self.assertEqual(merge_outcome(None, OUTCOME_SKIPPED), OUTCOME_SKIPPED)
-        for existing in (OUTCOME_FAILED, OUTCOME_UNKNOWN, OUTCOME_PENDING):
+        for existing in (OUTCOME_FAILED, OUTCOME_UNKNOWN):
             self.assertEqual(
                 merge_outcome(existing, OUTCOME_SKIPPED),
                 existing,
@@ -527,39 +574,30 @@ class TestIncidentStore(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after.top_score, 0.95)
         self.assertGreater(after.updated_ms, before.updated_ms)
 
+    async def test_a_later_self_harm_verdict_keeps_the_first_writes_courses(
+        self,
+    ) -> None:
+        """A direct message is private (Will on synapse#450): a verdict that
+        first finds self-harm adds no course to a row its first write filed
+        under none. A managed sender's Protected courses are on that first
+        write already (`recorder`)."""
+        store, _hs = _store()
+        await store.upsert_verdict(_incident(course_ids=()))
+        await store.upsert_verdict(
+            _incident(course_ids=(COURSE_A,), categories=("self_harm",), self_harm=True)
+        )
+        row = await store.get("mod:$e1")
+        assert row is not None
+        self.assertTrue(row.self_harm)
+        self.assertEqual(row.course_ids, ())
+        self.assertEqual(await store.for_course(COURSE_A), [])
+
     async def test_upsert_returns_the_outcome_it_replaced(self) -> None:
         store, _hs = _store()
         self.assertIsNone(await store.upsert_verdict(_incident(outcome=OUTCOME_FAILED)))
         self.assertEqual(
-            await store.upsert_verdict(_incident(outcome=OUTCOME_PENDING)),
+            await store.upsert_verdict(_incident(outcome=OUTCOME_UNKNOWN)),
             OUTCOME_FAILED,
-        )
-
-    async def test_set_outcome_never_replaces_removed(self) -> None:
-        store, _hs = _store()
-        await store.insert(_incident(outcome=OUTCOME_REMOVED))
-        self.assertFalse(await store.set_outcome("mod:$e1", OUTCOME_FAILED))
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual(row.outcome, OUTCOME_REMOVED)
-
-    async def test_set_outcome_can_be_conditional(self) -> None:
-        store, homeserver = _store()
-        await store.insert(_incident(outcome=OUTCOME_PENDING, attempt_id="a"))
-        self.assertFalse(
-            await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN, attempt_id="b"),
-            "a result from an attempt that does not own the row was written",
-        )
-        self.assertFalse(
-            await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN, only_if=OUTCOME_FAILED)
-        )
-        self.assertTrue(
-            await store.set_outcome(
-                "mod:$e1", OUTCOME_UNKNOWN, attempt_id="a", only_if=OUTCOME_PENDING
-            )
-        )
-        self.assertFalse(
-            await store.set_outcome("mod:$e1", OUTCOME_REMOVED, only_if=OUTCOME_PENDING)
         )
 
 
@@ -596,7 +634,7 @@ class TestForwardOutbox(unittest.IsolatedAsyncioTestCase):
     async def test_every_write_path_marks_the_outbox(self) -> None:
         db_pool = DbPoolDouble()
         store, homeserver = _store(db_pool)
-        await store.insert(_incident(outcome=OUTCOME_PENDING, attempt_id="a"))
+        await store.insert(_incident())
         self.assertEqual(_outbox(db_pool)["mod:$e1"], (1, True, False))
         await store.insert(_incident(text="again"))  # an existing row: no write
         self.assertEqual(_outbox(db_pool)["mod:$e1"][0], 1)
@@ -608,19 +646,6 @@ class TestForwardOutbox(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_outbox(db_pool)["mod:$e1"], (2, True, False))
         await store.upsert_verdict(_incident(top_score=0.9))  # nothing new
         self.assertEqual(_outbox(db_pool)["mod:$e1"][0], 2)
-
-        homeserver.clock.advance(1.0)
-        self.assertTrue(
-            await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN, attempt_id="a")
-        )
-        self.assertEqual(_outbox(db_pool)["mod:$e1"][0], 3)
-
-        await store.upsert_verdict(
-            _incident(outcome=OUTCOME_PENDING, attempt_id="b", top_score=0.9)
-        )
-        self.assertEqual(_outbox(db_pool)["mod:$e1"][0], 4)
-        self.assertTrue(await store.abandon_attempt("mod:$e1", "b"))
-        self.assertEqual(_outbox(db_pool)["mod:$e1"], (5, True, False))
 
         await store.upsert_verdict(_incident(incident_id="mod:$new"))
         self.assertEqual(_outbox(db_pool)["mod:$new"], (1, True, False))
@@ -786,96 +811,73 @@ class TestForwardOutbox(unittest.IsolatedAsyncioTestCase):
 # ---------------------------------------------------------------------------
 
 
-class TestStudentCourses(unittest.IsolatedAsyncioTestCase):
-    async def test_a_student_course_is_a_joined_course_below_100(self) -> None:
+DM = "!dm:example.org"
+
+
+class TestChatCourses(unittest.IsolatedAsyncioTestCase):
+    async def test_a_course_chat_reaches_only_its_own_course(self) -> None:
+        """The learner is in A and B; a chat of A reaches A, never B."""
         world = _classroom()
-        courses = world.courses()
-        self.assertEqual(await courses.for_user(STUDENT, world.position), (COURSE_A,))
+        world.join(STUDENT, COURSE_B)
         self.assertEqual(
-            await courses.for_user(TEACHER, world.position),
-            (),
-            "a course admin is nobody's student",
+            await world.courses().for_room(ROOM, world.position), (COURSE_A,)
         )
 
-    async def test_a_room_without_a_course_plan_is_not_a_course(self) -> None:
+    async def test_the_course_space_itself_is_its_own_course(self) -> None:
         world = _classroom()
-        world.room(ROOM, course=False)
-        self.assertNotIn(ROOM, await world.courses().for_user(STUDENT, world.position))
+        self.assertEqual(
+            await world.courses().for_room(COURSE_A, world.position), (COURSE_A,)
+        )
 
-    async def test_exempt_users_and_bots_are_nobodys_students(self) -> None:
+    async def test_a_chat_no_course_owns_reaches_no_course(self) -> None:
+        """A direct message between two learners of course A."""
         world = _classroom()
-        bot = "@bot:example.org"
-        world.join(bot, COURSE_A)
-        exempt = world.courses(is_exempt=lambda user: user == STUDENT)
-        self.assertEqual(await exempt.for_user(STUDENT, world.position), ())
-        self.assertEqual(await world.courses().for_user(bot, world.position), ())
+        world.room(DM, course=False)
+        world.join(STUDENT, DM)
+        world.join(OUTSIDER, DM)
+        self.assertEqual(await world.courses().for_room(DM, world.position), ())
 
-    async def test_a_read_that_fails_is_an_error_and_not_a_student_nowhere(
+    async def test_a_parent_the_course_does_not_link_back_is_no_course(
         self,
     ) -> None:
+        """A room can name any space its parent; only the course's own
+        `m.space.child` makes it the course's chat."""
+        world = _classroom()
+        world.room(DM, course=False)
+        world.link(COURSE_B, DM, back=False)
+        self.assertEqual(await world.courses().for_room(DM, world.position), ())
+
+    async def test_a_removed_parent_link_is_no_course(self) -> None:
+        """The chat's `m.space.parent` was emptied; the course's own child
+        link alone does not make it the course's chat."""
+        world = _classroom()
+        world.room(DM, course=False)
+        world.link(COURSE_B, DM, live=False)
+        self.assertEqual(await world.courses().for_room(DM, world.position), ())
+
+    async def test_a_parent_without_a_course_plan_is_no_course(self) -> None:
+        world = _classroom()
+        space = "!space:example.org"
+        world.room(space, course=False)
+        world.room(DM, course=False)
+        world.link(space, DM)
+        self.assertEqual(await world.courses().for_room(DM, world.position), ())
+
+    async def test_the_parent_is_read_as_of_the_position_not_now(self) -> None:
+        """The chat moved from A to B after the incident: it stays A's."""
+        world = _classroom()
+        at_incident = world.position
+        world.unlink(COURSE_A, ROOM)
+        world.link(COURSE_B, ROOM)
+        courses = world.courses()
+        self.assertEqual(await courses.for_room(ROOM, at_incident), (COURSE_A,))
+        self.assertEqual(await courses.for_room(ROOM, world.position), (COURSE_B,))
+
+    async def test_a_read_that_fails_is_an_error_and_not_no_course(self) -> None:
         world = _classroom()
         world.error = RuntimeError("store down")
         with self.assertRaises(RuntimeError):
-            await world.courses().for_user(STUDENT, world.position)
-
-    async def test_a_teachers_report_reaches_only_the_learners_course(self) -> None:
-        """The teacher teaches A and B; the learner is in A. A report the
-        teacher files about the learner must reach A only - B's admins have
-        no business seeing a message from a learner who is not theirs."""
-        world = _classroom()
-        self.assertEqual(
-            await world.courses().for_report(STUDENT, TEACHER, world.position),
-            (COURSE_A,),
-        )
-
-    async def test_a_reporters_own_student_courses_are_not_added(self) -> None:
-        """The reporter is a LEARNER in another course too. Their own
-        courses are a fallback for a subject who is a student nowhere, never
-        an addition: course C's admins must not see a message from course A."""
-        world = _classroom()
-        course_c = "!course-c:example.org"
-        world.room(course_c, course=True, someone=100)
-        world.join(TEACHER, course_c)
-        self.assertEqual(
-            await world.courses().for_user(TEACHER, world.position), (course_c,)
-        )
-        self.assertEqual(
-            await world.courses().for_report(STUDENT, TEACHER, world.position),
-            (COURSE_A,),
-        )
-
-    async def test_a_report_about_an_outsider_goes_to_the_reporters_courses(
-        self,
-    ) -> None:
-        world = _classroom()
-        world.join(OUTSIDER, ROOM)
-        self.assertEqual(
-            await world.courses().for_report(OUTSIDER, STUDENT, world.position),
-            (COURSE_A,),
-        )
-
-    async def test_nobodys_report_reaches_no_course(self) -> None:
-        world = _classroom()
-        self.assertEqual(
-            await world.courses().for_report(OUTSIDER, TEACHER, world.position), ()
-        )
-
-    async def test_courses_are_read_as_of_the_position_not_now(self) -> None:
-        """The learner was in A at the incident, then left A and joined B as
-        a learner. Asked at the incident's position, the answer is A - and
-        only A - however late the question is asked."""
-        world = _classroom()
-        at_incident = world.position
-        world.leave(STUDENT, COURSE_A)
-        course_c = "!course-c:example.org"
-        world.room(course_c, course=True, teacher=100)
-        world.join(STUDENT, COURSE_B)
-        world.join(STUDENT, course_c)
-        courses = world.courses()
-        self.assertEqual(await courses.for_user(STUDENT, at_incident), (COURSE_A,))
-        self.assertEqual(
-            await courses.for_user(STUDENT, world.position), (COURSE_B, course_c)
-        )
+            await world.courses().for_room(ROOM, world.position)
 
     async def test_a_creator_with_no_power_levels_event_is_an_admin(self) -> None:
         """No `m.room.power_levels` in the room: the spec gives the creator
@@ -895,16 +897,12 @@ class TestStudentCourses(unittest.IsolatedAsyncioTestCase):
             (MEMBER_EVENT_TYPE, STUDENT): _state_event({"membership": "join"}),
         }
         self.assertTrue(is_course_admin_in(state, TEACHER))
-        self.assertFalse(is_student_in(state, TEACHER))
-        self.assertTrue(is_student_in(state, STUDENT))
 
     async def test_admin_and_student_predicates(self) -> None:
         world = _classroom()
         state = await world.read_state(COURSE_A, TEACHER)
         self.assertTrue(is_course_admin_in(state, TEACHER))
-        self.assertFalse(is_student_in(state, TEACHER))
         state = await world.read_state(COURSE_A, STUDENT)
-        self.assertTrue(is_student_in(state, STUDENT))
         self.assertFalse(is_course_admin_in(state, STUDENT))
         world.leave(TEACHER, COURSE_A)
         departed = await world.read_state(COURSE_A, TEACHER)
@@ -991,7 +989,7 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
         never: "defer.Deferred[bool]" = defer.Deferred()
 
         async def _hang(_incident: Any) -> bool:
-            return await never
+            return await make_deferred_yieldable(never)
 
         with patch.object(module._recorder, "record_block", _hang):
             result = await module.check_event_for_spam(
@@ -999,6 +997,10 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
             )
         tier1_refusal_code(result)
         self.assertFalse(never.called)
+        # Let the detached write finish now, so it is not left parked for the
+        # garbage collector to finish at some arbitrary later point (see
+        # `RecordingClock.stop`).
+        never.callback(True)
 
     async def test_the_detached_write_has_its_own_logging_context(self) -> None:
         """The write outlives the refused request, so it must not run in -
@@ -1028,6 +1030,7 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
         reader = MetricReader()
         reader.snapshot("pangea_safety_incident_courses_unresolved_total")
         world.error = RuntimeError("state unreadable")
+        sent = capture_sentry(self)
         tier1_refusal_code(
             await module.check_event_for_spam(_event(PHONE_TEXT, sender=STUDENT))
         )
@@ -1035,6 +1038,9 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 1, "the row was held back")
         self.assertEqual(rows[0][3], "[]")
         self.assertEqual(rows[0][6], PHONE_TEXT)
+        self.assertEqual(
+            [e["reason"] for e in sent], ["safety.incident.courses_unresolved"]
+        )
         self.assertEqual(
             reader.delta("pangea_safety_incident_courses_unresolved_total"), 1.0
         )
@@ -1044,8 +1050,9 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
         reader = MetricReader()
         reader.snapshot("pangea_safety_incident_lost_total", kind="block")
         db_pool.error = RuntimeError("database down")
+        sent = capture_sentry(self)
         with self.assertLogs(
-            "synapse.modules.synapse_pangea_chat.moderation", level="ERROR"
+            "synapse.modules.synapse_pangea_chat.moderation", level="WARNING"
         ) as logs:
             tier1_refusal_code(
                 await module.check_event_for_spam(_event(PHONE_TEXT, sender=STUDENT))
@@ -1060,6 +1067,12 @@ class TestTier1RecordsEveryBlock(unittest.IsolatedAsyncioTestCase):
             reader.delta("pangea_safety_incident_lost_total", kind="block"), 1.0
         )
         self.assertTrue(any("not written after every retry" in m for m in logs.output))
+        # One Sentry report with no id: the log line is a warning, so it is
+        # not a second, id-bearing event.
+        self.assertFalse(any(m.startswith("ERROR") for m in logs.output))
+        self.assertEqual([s["reason"] for s in sent], ["safety.incident.lost"])
+        self.assertEqual(sent[0]["context"], {"kind": "block"})
+        self.assertEqual(sent[0]["tags"]["error_type"], "RuntimeError")
         homeserver.clock.advance(64)
         self.assertEqual(len(db_pool.interactions) - attempts_before, 5)
 
@@ -1278,9 +1291,9 @@ class TestTier2RecordsEveryVerdict(Tier2Case):
             store.redacted = True
             raise RuntimeError("raised after the write")
 
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = _land_then_raise
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            _land_then_raise
+        )
         with patch(MODERATE_TEXT, _verdict("harassment")):
             await module._check_and_redact(_job())
         self.assertEqual((await self._row(module)).outcome, OUTCOME_REMOVED)
@@ -1293,9 +1306,9 @@ class TestTier2RecordsEveryVerdict(Tier2Case):
             store.missing = True
             raise RuntimeError("raised")
 
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = _vanish_then_raise
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            _vanish_then_raise
+        )
         with patch(MODERATE_TEXT, _verdict("harassment")):
             await module._check_and_redact(_job())
         self.assertEqual((await self._row(module)).outcome, OUTCOME_UNKNOWN)
@@ -1375,15 +1388,15 @@ class TestCourseIsFrozenAtQueueTime(Tier2Case):
             "the course was read at verdict time, after the learner had left",
         )
 
-    async def test_leaving_and_joining_another_course_before_the_read(self) -> None:
-        """The window a lookup scheduled for later cannot close: the learner
-        leaves A and joins B between the queue and ANY read. The answer must
+    async def test_a_chat_moved_to_another_course_before_the_read(self) -> None:
+        """The window a lookup scheduled for later cannot close: the chat
+        moves from A to B between the queue and ANY read. The answer must
         still be A, and only A."""
         world = _classroom()
         module, _api, _hs, _db = self._module(world)
         job = await self._queue(module, _sent_event(world, "you are awful"))
-        world.leave(STUDENT, COURSE_A)
-        world.join(STUDENT, COURSE_B)
+        world.unlink(COURSE_A, ROOM)
+        world.link(COURSE_B, ROOM)
         with patch(MODERATE_TEXT, _verdict("harassment")):
             await module._check_and_redact(job)
         self.assertEqual((await self._row(module)).course_ids, (COURSE_A,))
@@ -1476,6 +1489,52 @@ class TestACancellationDoesNotLoseTheFinding(Tier2Case):
         self.assertEqual((row.action, row.outcome), (ACTION_REDACTED, OUTCOME_SKIPPED))
 
 
+def _transcript(*texts: str, **extra: Any) -> Any:
+    """A `pangea.call_transcript` event as the client writes it (#872)."""
+    content = {"segments": [{"text": text, "at_ms": 0} for text in texts], **extra}
+    return _event(sender=STUDENT, event_type="pangea.call_transcript", content=content)
+
+
+class TestCallTranscriptsAreRecordedNotRedacted(Tier2Case):
+    """A flagged call transcript writes a Safety row and is never redacted or
+    blocked (pangeachat/.github#872)."""
+
+    async def test_a_transcript_is_queued_as_its_sender(self) -> None:
+        module, _api, _hs, _db = self._module()
+        event = _transcript("hello", "you are awful", spoken_by="@peer:example.org")
+        job = await self._queue(module, event)
+        self.assertEqual(job.text, "hello\nyou are awful")
+        self.assertEqual(job.sender, STUDENT)
+        self.assertTrue(job.transcript)
+
+    async def test_a_transcript_with_no_text_is_not_queued(self) -> None:
+        module, _api, _hs, _db = self._module()
+        assert module._dispatcher is not None
+        queued: List[ModerationJob] = []
+        with patch.object(
+            module._dispatcher, "enqueue", side_effect=_accepting(queued)
+        ):
+            await module.on_new_event(_transcript(" "), {})
+            await module.on_new_event(_event(sender=STUDENT, content={}), {})
+        self.assertEqual(queued, [])
+
+    async def test_a_flagged_transcript_is_recorded_and_not_redacted(self) -> None:
+        module, api, _hs, _db = self._module()
+        with patch(MODERATE_TEXT, _verdict("harassment")):
+            await module._check_and_redact(_job(transcript=True))
+        cast(AsyncMock, api.create_and_send_event_into_room).assert_not_awaited()
+        row = await self._row(module)
+        self.assertEqual((row.action, row.outcome), (ACTION_KEPT, None))
+        self.assertEqual(row.subject_id, STUDENT)
+        self.assertEqual(row.categories, ("harassment",))
+
+    async def test_tier1_never_blocks_a_transcript(self) -> None:
+        module, _hs, db_pool = _tier1(_classroom())
+        result = await module.check_event_for_spam(_transcript(PHONE_TEXT))
+        self.assertIs(result, NOT_SPAM)
+        self.assertEqual(db_pool.interactions, [])
+
+
 class TestAnUnconfirmedScreenIsStillRecorded(Tier2Case):
     async def _screened(self, module: ChatModeration, confirmation: Any) -> None:
         assert module._checker is not None
@@ -1503,47 +1562,6 @@ class TestAnUnconfirmedScreenIsStillRecorded(Tier2Case):
             module, {"flagged": False, "categories": [], "evaluated": True}
         )
         self.assertIsNone(await module._incidents.get("mod:$e1"))
-
-
-class TestAttemptsDoNotOverwriteEachOther(unittest.IsolatedAsyncioTestCase):
-    async def test_a_stale_result_cannot_replace_a_later_attempts(self) -> None:
-        store, _hs = _store()
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="a")
-        )
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="b")
-        )
-        self.assertTrue(
-            await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN, attempt_id="b")
-        )
-        self.assertFalse(
-            await store.set_outcome("mod:$e1", OUTCOME_FAILED, attempt_id="a"),
-            "attempt a's late result overwrote attempt b's",
-        )
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual(row.outcome, OUTCOME_UNKNOWN)
-
-    async def test_a_new_attempt_moves_updated_ms_even_when_still_pending(self) -> None:
-        store, _hs = _store()
-        await store.insert(
-            _incident(
-                action=ACTION_REDACTED,
-                outcome=OUTCOME_PENDING,
-                attempt_id="crashed",
-                updated_ms=1,
-            )
-        )
-        await store.upsert_verdict(
-            _incident(
-                action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="live"
-            )
-        )
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual(row.attempt_id, "live")
-        self.assertGreater(row.updated_ms, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -1673,7 +1691,6 @@ class TestNoTextInSynapsesSqlLog(unittest.IsolatedAsyncioTestCase):
         await store.upsert_verdict(
             _incident(text=self.SECRET_TEXT, action=ACTION_PRESERVED, self_harm=True)
         )
-        await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN)
         row = await store.get("report:r")
         assert row is not None
         self.assertEqual((row.text, row.reason), (self.SECRET_TEXT, self.SECRET_REASON))
@@ -1703,42 +1720,6 @@ class TestRoundTwoFindings(Tier2Case):
         row = await self._row(module)
         self.assertEqual(row.action, ACTION_PRESERVED)
         self.assertIsNone(row.top_score)
-
-    async def test_a_declined_repeat_gives_ownership_back(self) -> None:
-        """Attempt A's send raised and its result is still on its way; a
-        second verdict starts attempt B, whose claim is declined. B must put
-        back A's outcome AND A's ownership, or A's result can never land."""
-        store, _hs = _store()
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="a")
-        )
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="b")
-        )
-        self.assertTrue(await store.abandon_attempt("mod:$e1", "b"))
-        self.assertTrue(
-            await store.set_outcome("mod:$e1", OUTCOME_UNKNOWN, attempt_id="a"),
-            "attempt a's result could not land after b declined",
-        )
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual(row.outcome, OUTCOME_UNKNOWN)
-
-    async def test_abandoning_a_first_attempt_is_skipped_and_removed_is_final(
-        self,
-    ) -> None:
-        store, _hs = _store()
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="a")
-        )
-        self.assertTrue(await store.abandon_attempt("mod:$e1", "a"))
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual(row.outcome, OUTCOME_SKIPPED)
-        await store.insert(
-            _incident(incident_id="mod:$gone", outcome=OUTCOME_REMOVED, attempt_id="x")
-        )
-        self.assertFalse(await store.abandon_attempt("mod:$gone", "x"))
 
     async def test_cancelled_after_the_pending_row_committed(self) -> None:
         """The upsert commits, then the coroutine is cancelled at the re-read.
@@ -1795,6 +1776,44 @@ class TestRoundTwoFindings(Tier2Case):
         self.assertEqual(row.action, ACTION_KEPT)
         self.assertTrue(row.self_harm)
 
+    async def test_a_split_batch_keeps_a_confirmed_self_harm_verdict(
+        self,
+    ) -> None:
+        """#245: a split batch answers one message by a single-text call and
+        another positionally. The confirmed self-harm verdict is acted on as
+        it stands; only the screened flag is asked again, so a clean second
+        answer cannot erase the self-harm finding."""
+        module, _api, homeserver, _db = self._module()
+        jobs = (_job("$e1", text="i want to hurt myself"), _job("$e2"))
+        batch = SimpleNamespace(
+            results=[
+                {
+                    "flagged": True,
+                    "categories": ["self-harm/intent"],
+                    "evaluated": True,
+                },
+                {"flagged": True, "categories": ["harassment"], "evaluated": True},
+            ],
+            confirmed=[True, False],
+        )
+        asked: List[str] = []
+
+        async def _check_batch(texts: Any) -> Any:
+            return batch
+
+        async def _check(text: str) -> Any:
+            asked.append(text)
+            return {"flagged": False, "categories": [], "evaluated": True}
+
+        with patch.object(module._checker, "check_batch", _check_batch):
+            with patch.object(module._checker, "check", _check):
+                await module._screen_batch(jobs)
+        homeserver.clock.advance(1.0)
+        self.assertEqual(asked, [jobs[1].text])
+        first = await self._row(module, "$e1")
+        self.assertEqual(first.action, ACTION_PRESERVED)
+        self.assertTrue(first.self_harm)
+
     async def test_a_cancelled_batch_hands_on_the_answers_it_did_not_reach(
         self,
     ) -> None:
@@ -1806,7 +1825,7 @@ class TestRoundTwoFindings(Tier2Case):
             {"flagged": False, "categories": [], "evaluated": True},
         ]
         assert module._checker is not None
-        batch = SimpleNamespace(results=results, confirmed=True)
+        batch = SimpleNamespace(results=results, confirmed=[True] * len(results))
 
         async def _check_batch(texts: Any) -> Any:
             return batch
@@ -1834,7 +1853,7 @@ class TestRoundTwoFindings(Tier2Case):
             {"flagged": True, "categories": ["self-harm/intent"], "evaluated": True},
         ]
         assert module._checker is not None
-        batch = SimpleNamespace(results=results, confirmed=False)
+        batch = SimpleNamespace(results=results, confirmed=[False] * len(results))
 
         async def _check_batch(texts: Any) -> Any:
             return batch
@@ -1876,7 +1895,6 @@ class TestCreatorsByRoomVersion(unittest.TestCase):
         }
         self.assertTrue(is_course_admin_in(state, TEACHER))
         self.assertFalse(is_course_admin_in(state, STUDENT))
-        self.assertTrue(is_student_in(state, STUDENT))
 
 
 class TestAFailedWriteNeverCarriesTheRow(unittest.IsolatedAsyncioTestCase):
@@ -1916,36 +1934,6 @@ class TestAFailedWriteNeverCarriesTheRow(unittest.IsolatedAsyncioTestCase):
             await store.insert(_incident())
 
 
-class TestCandidatesWithoutCurrentState(unittest.IsolatedAsyncioTestCase):
-    async def test_a_room_with_no_current_state_stays_a_candidate(self) -> None:
-        """Synapse drops a room's current state when its last local member
-        leaves. That says nothing about whether the room was a course at the
-        incident's position, so it must not exclude it."""
-        from synapse_pangea_chat.moderation import courses as courses_module
-
-        answers: Dict[str, Dict[Any, str]] = {
-            "!gone:example.org": {},
-            "!course:example.org": {
-                (CREATE_EVENT_TYPE, ""): "$c",
-                (COURSE_PLAN_EVENT_TYPE, ""): "$p",
-            },
-            "!chat:example.org": {(CREATE_EVENT_TYPE, ""): "$c"},
-        }
-
-        async def _current(room_id: str, state_filter: Any) -> Dict[Any, str]:
-            return answers[room_id]
-
-        homeserver = SimpleNamespace(
-            get_storage_controllers=lambda: SimpleNamespace(
-                state=SimpleNamespace(get_current_state_ids=_current)
-            )
-        )
-        check = courses_module._is_course_now(homeserver)
-        self.assertTrue(await check("!gone:example.org"))
-        self.assertTrue(await check("!course:example.org"))
-        self.assertFalse(await check("!chat:example.org"))
-
-
 class TestRoundThreeFindings(Tier2Case):
     async def test_a_rescued_confirmed_self_harm_verdict_is_still_protected(
         self,
@@ -1957,7 +1945,7 @@ class TestRoundThreeFindings(Tier2Case):
             {"flagged": True, "categories": ["self-harm/intent"], "evaluated": True},
         ]
         assert module._checker is not None
-        batch = SimpleNamespace(results=results, confirmed=True)
+        batch = SimpleNamespace(results=results, confirmed=[True] * len(results))
 
         async def _check_batch(texts: Any) -> Any:
             return batch
@@ -1990,24 +1978,6 @@ class TestRoundThreeFindings(Tier2Case):
         self.assertEqual((row.action, row.outcome), (ACTION_REDACTED, OUTCOME_REMOVED))
         self.assertIsNone(row.top_score)
 
-    async def test_a_suspended_owners_result_survives_the_abandon(self) -> None:
-        """Attempt A's result lands while attempt B is provisional, and B is
-        then abandoned. B must put back A's RESULT, not A's stale pending."""
-        store, _hs = _store()
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="a")
-        )
-        await store.upsert_verdict(
-            _incident(action=ACTION_REDACTED, outcome=OUTCOME_PENDING, attempt_id="b")
-        )
-        self.assertTrue(
-            await store.set_outcome("mod:$e1", OUTCOME_REMOVED, attempt_id="a")
-        )
-        self.assertTrue(await store.abandon_attempt("mod:$e1", "b"))
-        row = await store.get("mod:$e1")
-        assert row is not None
-        self.assertEqual((row.outcome, row.attempt_id), (OUTCOME_REMOVED, "a"))
-
 
 class TestHistoricalStateIsReadAsSent(unittest.IsolatedAsyncioTestCase):
     async def _behaviour(self, historical: bool) -> Any:
@@ -2018,7 +1988,7 @@ class TestHistoricalStateIsReadAsSent(unittest.IsolatedAsyncioTestCase):
         seen: List[Any] = []
         ids = {
             (COURSE_PLAN_EVENT_TYPE, ""): "$plan",
-            (CREATE_EVENT_TYPE, ""): "$create",
+            (SPACE_CHILD, ROOM): "$link",
         }
 
         async def _ids(_target: str, _filter: Any) -> Dict[Any, str]:
@@ -2027,7 +1997,7 @@ class TestHistoricalStateIsReadAsSent(unittest.IsolatedAsyncioTestCase):
         async def _get_events(
             event_ids: List[str], redact_behaviour: Any = EventRedactBehaviour.redact
         ) -> Dict[str, Any]:
-            seen.append(redact_behaviour)
+            seen.append((tuple(event_ids), redact_behaviour))
             return {}
 
         homeserver = SimpleNamespace(
@@ -2041,17 +2011,26 @@ class TestHistoricalStateIsReadAsSent(unittest.IsolatedAsyncioTestCase):
             ),
         )
         if historical:
-            await courses_module.state_after_event_reader(homeserver)("$e", STUDENT)
+            await courses_module.state_after_event_reader(homeserver)(
+                "$e", [(COURSE_PLAN_EVENT_TYPE, "")]
+            )
         else:
             await courses_module.current_state_reader(homeserver)("!r", STUDENT)
-        return seen[0]
+        return seen
 
     async def test_a_later_redaction_does_not_rewrite_the_past(self) -> None:
         from synapse.storage.databases.main.events_worker import EventRedactBehaviour
 
-        self.assertEqual(await self._behaviour(True), EventRedactBehaviour.as_is)
         self.assertEqual(
-            await self._behaviour(False),
+            await self._behaviour(True),
+            [
+                (("$plan",), EventRedactBehaviour.as_is),
+                (("$link",), EventRedactBehaviour.redact),
+            ],
+            "only the plan is read as sent; a redacted child link is removed",
+        )
+        self.assertEqual(
+            (await self._behaviour(False))[0][1],
             EventRedactBehaviour.redact,
             "the read endpoint's gate must see the room as it is now",
         )
@@ -2114,6 +2093,155 @@ class TestRoomNames(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await world.room_names().label(ROOM, STUDENT, None))
 
 
+class TestPrivateChatMembers(unittest.IsolatedAsyncioTestCase):
+    """Only a chat with no name records who was in it; a named one records
+    only its name, and a list that was not read is None, never empty."""
+
+    def _state(self, name: Optional[str], *members: str) -> Any:
+        state: Dict[Any, Any] = {}
+        if name is not None:
+            state[(NAME_EVENT_TYPE, "")] = _state_event({"name": name})
+        for user in members:
+            state[(MEMBER_EVENT_TYPE, user)] = _state_event({"membership": "join"})
+        return state
+
+    def test_a_named_chat_records_no_members(self) -> None:
+        self.assertEqual(
+            snapshot_from_state(self._state("Week 3 chat", STUDENT, TEACHER), STUDENT),
+            RoomSnapshot(name="Week 3 chat"),
+        )
+
+    def test_a_private_chat_records_its_members_subject_first(self) -> None:
+        snap = snapshot_from_state(
+            self._state(None, TEACHER, OUTSIDER, STUDENT), STUDENT
+        )
+        self.assertIsNone(snap.name, "a group of three keeps no direct-chat label")
+        self.assertEqual(snap.members, (STUDENT, OUTSIDER, TEACHER))
+        self.assertEqual(snap.member_count, 3)
+
+    def test_a_direct_chat_keeps_its_label_and_records_both(self) -> None:
+        snap = snapshot_from_state(self._state("  ", STUDENT, TEACHER), STUDENT)
+        self.assertEqual(snap.name, f"Direct chat with {TEACHER}")
+        self.assertEqual(snap.members, (STUDENT, TEACHER))
+        self.assertEqual(snap.member_count, 2)
+
+    def test_only_joined_members_count(self) -> None:
+        state = self._state(None, STUDENT, TEACHER)
+        state[(MEMBER_EVENT_TYPE, OUTSIDER)] = _state_event({"membership": "leave"})
+        self.assertEqual(
+            snapshot_from_state(state, STUDENT).members, (STUDENT, TEACHER)
+        )
+
+    def test_a_large_chat_is_capped_and_counted(self) -> None:
+        others = [f"@u{n:03d}:example.org" for n in range(MAX_MEMBERS + 5)]
+        snap = snapshot_from_state(self._state(None, *others, STUDENT), STUDENT)
+        assert snap.members is not None
+        self.assertEqual(len(snap.members), MAX_MEMBERS)
+        self.assertEqual(snap.members[0], STUDENT, "the subject is never cut")
+        self.assertEqual(snap.member_count, MAX_MEMBERS + 6)
+
+    def test_no_members_read_is_not_recorded_never_nobody(self) -> None:
+        self.assertEqual(snapshot_from_state({}, STUDENT), RoomSnapshot())
+
+    async def test_an_unreadable_room_records_nothing(self) -> None:
+        world = _classroom()
+        world.name_error = RuntimeError("state unreadable")
+        self.assertEqual(
+            await world.room_names().snapshot(ROOM, STUDENT, None), RoomSnapshot()
+        )
+
+    async def test_members_are_read_at_the_incidents_position(self) -> None:
+        world = _classroom()
+        names = world.room_names()
+        at = world.position
+        world.join(OUTSIDER, ROOM)
+        self.assertEqual(
+            (await names.snapshot(ROOM, STUDENT, at)).members, (STUDENT, TEACHER)
+        )
+        self.assertEqual(
+            (await names.snapshot(ROOM, STUDENT, None)).members,
+            (STUDENT, OUTSIDER, TEACHER),
+        )
+
+    async def test_a_repeat_verdict_keeps_the_first_list_whole(self) -> None:
+        merged = merge_incident(
+            _incident(room_members=(STUDENT,), room_member_count=1),
+            _incident(room_members=(STUDENT, TEACHER), room_member_count=2),
+        )
+        self.assertEqual(
+            (merged.room_members, merged.room_member_count), ((STUDENT,), 1)
+        )
+        filled = merge_incident(
+            _incident(), _incident(room_members=(STUDENT, TEACHER), room_member_count=2)
+        )
+        self.assertEqual(
+            (filled.room_members, filled.room_member_count), ((STUDENT, TEACHER), 2)
+        )
+
+    async def test_a_named_rooms_incident_sends_null_members(self) -> None:
+        self.assertIsNone(_incident(room_name="Week 3 chat").to_json()["room_members"])
+
+    async def test_the_members_survive_a_round_trip(self) -> None:
+        store, _hs = _store(DbPoolDouble())
+        await store.insert(
+            _incident(room_members=(STUDENT, TEACHER), room_member_count=2)
+        )
+        row = await store.get("mod:$e1")
+        assert row is not None
+        self.assertEqual(
+            (row.room_members, row.room_member_count), ((STUDENT, TEACHER), 2)
+        )
+        await store.insert(_incident(incident_id="mod:$e2", event_id="$e2"))
+        legacy = await store.get("mod:$e2")
+        assert legacy is not None
+        self.assertIsNone(legacy.room_members, "not recorded reads as None")
+        self.assertIsNone(legacy.room_member_count)
+
+    async def test_a_table_from_before_the_columns_gains_them(self) -> None:
+        db_pool = DbPoolDouble()
+        legacy = _CREATE_INCIDENTS_SQL_BEFORE_MEMBERS
+        db_pool.connection.execute(legacy)
+        store, _hs = _store(db_pool)
+        await store.insert(_incident(room_members=(STUDENT,), room_member_count=1))
+        row = await store.get("mod:$e1")
+        assert row is not None
+        self.assertEqual(row.room_members, (STUDENT,))
+        # A second process finds the columns there and adds nothing.
+        again, _ = _store(db_pool)
+        await again.ensure_table()
+
+
+_CREATE_INCIDENTS_SQL_BEFORE_MEMBERS = """
+    CREATE TABLE pangea_safety_incidents (
+        incident_id TEXT PRIMARY KEY, source TEXT NOT NULL,
+        action TEXT NOT NULL, outcome TEXT, subject_id TEXT, reporter_id TEXT,
+        room_id TEXT NOT NULL, event_id TEXT, course_ids TEXT NOT NULL,
+        categories TEXT NOT NULL, self_harm BOOLEAN NOT NULL, rule TEXT,
+        top_score DOUBLE PRECISION, text TEXT, reason TEXT,
+        created_ms BIGINT NOT NULL, updated_ms BIGINT NOT NULL,
+        attempt_id TEXT, prior_outcome TEXT, prior_attempt_id TEXT,
+        room_name TEXT
+    )
+"""
+
+
+class TestTier2RecordsPrivateChatMembers(Tier2Case):
+    async def test_a_tier2_verdict_in_a_private_chat_stores_and_sends_members(
+        self,
+    ) -> None:
+        world = _classroom()
+        world.join(OUTSIDER, ROOM)
+        module, _api, _hs, _db = self._module(world)
+        with patch(MODERATE_TEXT, _verdict("harassment")):
+            await module._check_and_redact(_job())
+        row = await self._row(module)
+        self.assertEqual(row.room_members, (STUDENT, OUTSIDER, TEACHER))
+        self.assertEqual(row.room_member_count, 3)
+        wire = row.to_json()
+        self.assertEqual(wire["room_members"], [STUDENT, OUTSIDER, TEACHER])
+        self.assertEqual(wire["room_member_count"], 3)
+
+
 class TestIncidentsCarryTheRoomName(Tier2Case):
     async def test_tier2_snapshots_the_name_at_the_messages_position(self) -> None:
         world = _classroom()
@@ -2159,3 +2287,156 @@ class TestIncidentsCarryTheRoomName(Tier2Case):
         self.assertEqual(merged.room_name, "First")
         filled = merge_incident(_incident(room_name=None), _incident(room_name="Late"))
         self.assertEqual(filled.room_name, "Late")
+
+
+# ---------------------------------------------------------------------------
+# A display name refused as self-harm (name-checks.instructions.md)
+# ---------------------------------------------------------------------------
+
+
+class TestCoursesOfAUser(unittest.IsolatedAsyncioTestCase):
+    async def test_every_course_the_user_is_joined_to_and_no_chat(self) -> None:
+        world = _classroom()
+        world.join(STUDENT, COURSE_B)
+        self.assertEqual(
+            await world.courses().for_user(STUDENT, world.position),
+            (COURSE_A, COURSE_B),
+        )
+
+    async def test_a_user_in_no_course_has_no_courses(self) -> None:
+        world = _classroom()
+        world.room(DM, course=False)
+        world.join(OUTSIDER, DM)
+        self.assertEqual(await world.courses().for_user(OUTSIDER, world.position), ())
+
+    async def test_a_course_left_is_not_one_of_them(self) -> None:
+        world = _classroom()
+        world.leave(STUDENT, COURSE_A)
+        self.assertEqual(await world.courses().for_user(STUDENT, world.position), ())
+
+    async def test_a_failed_read_raises_rather_than_answering_none(self) -> None:
+        world = _classroom()
+        world.error = RuntimeError("state down")
+        with self.assertRaises(RuntimeError):
+            await world.courses().for_user(STUDENT, world.position)
+
+
+class TestARefusedSelfHarmName(unittest.IsolatedAsyncioTestCase):
+    NAME = "quokka-name-7731"
+
+    def _recorder(self, world: CourseWorld) -> Tuple[IncidentRecorder, Any, Any]:
+        db_pool = DbPoolDouble()
+        store, homeserver = _store(db_pool)
+        return IncidentRecorder(homeserver, store, world.courses()), store, homeserver
+
+    async def _written(self, store: IncidentStore) -> List[Incident]:
+        return [
+            row
+            for course in (COURSE_A, COURSE_B)
+            for row in await store.for_course(course)
+        ]
+
+    async def test_it_reaches_every_course_the_student_is_in(self) -> None:
+        world = _classroom()
+        world.join(STUDENT, COURSE_B)
+        recorder, store, _hs = self._recorder(world)
+        recorder.record_refused_name(STUDENT, self.NAME, "refused_score_self_harm")
+        await asyncio.sleep(0)
+        rows_a = await store.for_course(COURSE_A)
+        rows_b = await store.for_course(COURSE_B)
+        self.assertEqual(len(rows_a), 1)
+        self.assertEqual(rows_a, rows_b, "one incident, filed under both courses")
+        row = rows_a[0]
+        self.assertTrue(row.incident_id.startswith("name:"))
+        self.assertEqual(
+            (row.source, row.action, row.subject_id, row.room_id, row.event_id),
+            (SOURCE_NAME, ACTION_BLOCKED, STUDENT, None, None),
+        )
+        self.assertEqual(row.course_ids, (COURSE_A, COURSE_B))
+        self.assertEqual((row.self_harm, row.categories), (True, ("self_harm",)))
+        self.assertEqual((row.text, row.rule), (self.NAME, "refused_score_self_harm"))
+        self.assertIsNone(row.room_name)
+        wire = row.to_json()
+        self.assertIsNone(wire["room_id"])
+        self.assertEqual(wire["source"], "name")
+
+    async def test_the_same_name_the_same_day_is_one_incident(self) -> None:
+        """A retried save adds no row; another name, or the next day, does."""
+        world = _classroom()
+        recorder, store, homeserver = self._recorder(world)
+        for _ in range(2):
+            recorder.record_refused_name(STUDENT, self.NAME, "refused_score_self_harm")
+        await asyncio.sleep(0)
+        self.assertEqual(len(await store.for_course(COURSE_A)), 1)
+        recorder.record_refused_name(STUDENT, "another", "refused_score_self_harm")
+        homeserver.clock.advance(86_400.0)
+        recorder.record_refused_name(STUDENT, self.NAME, "refused_score_self_harm")
+        await asyncio.sleep(0)
+        self.assertEqual(len(await store.for_course(COURSE_A)), 3)
+
+    def test_the_id_never_carries_the_name(self) -> None:
+        incident_id = name_incident_id(STUDENT, self.NAME, 0)
+        self.assertTrue(incident_id.startswith("name:"))
+        self.assertNotIn(self.NAME, incident_id)
+
+    async def test_a_student_in_no_course_reaches_no_course(self) -> None:
+        world = _classroom()
+        recorder, store, _hs = self._recorder(world)
+        recorder.record_refused_name(OUTSIDER, self.NAME, "refused_score_self_harm")
+        await asyncio.sleep(0)
+        self.assertEqual(await self._written(store), [])
+
+    async def test_a_failed_write_is_retried_with_the_courses_it_resolved(
+        self,
+    ) -> None:
+        world = _classroom()
+        recorder, store, homeserver = self._recorder(world)
+        homeserver.store.db_pool.error = RuntimeError("down")
+        recorder.record_refused_name(STUDENT, self.NAME, "refused_score_self_harm")
+        await asyncio.sleep(0)
+        world.leave(STUDENT, COURSE_A)
+        homeserver.store.db_pool.error = None
+        homeserver.clock.advance(1.0)
+        rows = await store.for_course(COURSE_A)
+        self.assertEqual([r.text for r in rows], [self.NAME])
+
+    async def test_the_name_is_never_logged(self) -> None:
+        world = _classroom()
+        recorder, _store_, homeserver = self._recorder(world)
+        # The write fails, so a retry waits on the clock; end it with the test.
+        self.addCleanup(homeserver.clock.stop)
+        homeserver.store.db_pool.error = RuntimeError("down")
+        with self.assertLogs(level=logging.DEBUG) as logs:
+            logging.getLogger("synapse.modules").warning("marker")
+            recorder.record_refused_name(STUDENT, self.NAME, "refused_score_self_harm")
+            await asyncio.sleep(0)
+        self.assertNotIn(self.NAME, "\n".join(logs.output))
+
+
+class TestAnOldTableAcceptsAnIncidentWithNoChat(unittest.TestCase):
+    """A table created while `room_id` was NOT NULL is rebuilt, rows kept."""
+
+    def test_sqlite_rebuild_keeps_every_row(self) -> None:
+        db_pool = DbPoolDouble()
+        old = _CREATE_INCIDENTS_SQL.replace("room_id TEXT,", "room_id TEXT NOT NULL,")
+        connection = db_pool.connection
+        connection.execute(old)
+        connection.execute(
+            "INSERT INTO pangea_safety_incidents (incident_id, source, action,"
+            " room_id, course_ids, categories, self_harm, created_ms, updated_ms)"
+            " VALUES ('mod:$old', 'moderation', 'kept', ?, '[]', '[]', 0, 1, 1)",
+            (ROOM,),
+        )
+        connection.commit()
+        store, _hs = _store(db_pool)
+        asyncio.run(store.insert(_incident(incident_id="name:x", room_id=None)))
+        rows = connection.execute(
+            "SELECT incident_id, room_id FROM pangea_safety_incidents"
+            " ORDER BY incident_id"
+        ).fetchall()
+        self.assertEqual(rows, [("mod:$old", ROOM), ("name:x", None)])
+        indexes = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+            " AND tbl_name = 'pangea_safety_incidents'"
+        ).fetchall()
+        self.assertIn(("pangea_safety_incidents_outcome",), indexes)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-import json
 import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, cast
@@ -43,6 +42,10 @@ from synapse_pangea_chat.notice_delivery.common import (
     token_secret,
     unsubscribe_url,
 )
+from synapse_pangea_chat.notice_delivery.contact_refusal import (
+    ContactRefusals,
+    ContactRefusalUnavailable,
+)
 from synapse_pangea_chat.notice_delivery.delivery_log import (
     DeliveryConflict,
     DeliveryLog,
@@ -65,6 +68,8 @@ from synapse_pangea_chat.notice_delivery.transport_claim import (
     PHASE_PENDING,
     TransportClaims,
 )
+from synapse_pangea_chat.request_body import read_json_object
+from synapse_pangea_chat.sentry_capture import capture_exception, capture_throttled
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -75,11 +80,23 @@ BOT_NOTICE_EVENT_TYPE = "p.room.notice"
 EMAIL_MEDIUM = "email"
 MAX_SUBJECT_LENGTH = 120
 
+# The one channel a use-available notice goes by, in this order: refused; in_app (presence
+# online and currently_active); push (a pusher Sygnal accepted, see DirectPush); email (email
+# enabled and a verified address); else none with a reason: email_disabled,
+# no_email_address, no_public_baseurl, no_token_secret or send_failed, prefixed
+# push_failed_then_ when a push device existed but every push failed. A forced push does not
+# fall through to email, a forced email does not try push, and email-only categories go by
+# email whatever the presence.
 CHANNEL_REFUSED = "refused"
 CHANNEL_IN_APP = "in_app"
 CHANNEL_PUSH = "push"
 CHANNEL_EMAIL = "email"
 CHANNEL_NONE = "none"
+
+# A failure that can repeat at every send of a batch while it lasts reaches
+# Sentry at most once in this window per process, carrying its reason code and
+# error type only; each send still logs its own warning.
+FAILURE_REPORT_EVERY_SECONDS = 900.0
 
 
 def _optional_str(value: Any) -> Optional[str]:
@@ -118,6 +135,7 @@ class DeliverNotice(Resource):
             config.notice_admin_requests_per_minute, config.notice_admin_burst
         )
         self._delivery_log = DeliveryLog(api, config)
+        self._contact_refusals = ContactRefusals(api, config)
         self._transport_claims = TransportClaims(api)
         self.schedule = NoticeSchedule(
             api, self._deliver_scheduled, config.notice_external_link_hosts
@@ -171,7 +189,7 @@ class DeliverNotice(Resource):
                 respond_with_json(request, 200, response, send_cors=True)
                 return
 
-            body = self._parse_body(request)
+            body = read_json_object(request)
             if body is None:
                 respond_with_json(
                     request, 400, {"error": "Invalid JSON"}, send_cors=True
@@ -217,16 +235,6 @@ class DeliverNotice(Resource):
             )
 
     @staticmethod
-    def _parse_body(request: SynapseRequest) -> Optional[Dict[str, Any]]:
-        try:
-            content = request.content.read()
-            parsed = json.loads(content) if content else {}
-        # silent-ok: malformed body - the caller answers 400
-        except (json.JSONDecodeError, ValueError):
-            return None
-        return parsed if isinstance(parsed, dict) else None
-
-    @staticmethod
     def _validate(
         body: Dict[str, Any], external_link_hosts: Optional[Iterable[str]] = None
     ) -> Optional[str]:
@@ -257,9 +265,11 @@ class DeliverNotice(Resource):
             try:
                 Destination.parse(
                     body["destination"],
-                    DEFAULT_NOTICE_EXTERNAL_LINK_HOSTS
-                    if external_link_hosts is None
-                    else external_link_hosts,
+                    (
+                        DEFAULT_NOTICE_EXTERNAL_LINK_HOSTS
+                        if external_link_hosts is None
+                        else external_link_hosts
+                    ),
                 )
             except ValueError as error:
                 return str(error)
@@ -318,7 +328,7 @@ class DeliverNotice(Resource):
         record_id = None
         # The push stands in for the notice event, so it is sent as that event's
         # sender: a scheduled notice's sender_id, or the admin that asked when
-        # there is no event to read (notice-delivery.instructions.md, Direct push).
+        # there is no event to read (notice-delivery.instructions.md, "Direct push").
         body["_push_sender"] = body.get("sender_id") or body.get("_requested_by")
 
         if req is not None:
@@ -344,7 +354,10 @@ class DeliverNotice(Resource):
             else:
                 record_id, previous = await self._delivery_log.reserve(req)
                 if previous is not None:
+                    # The stored summary holds no recipient id (#414); callers
+                    # still get the same answer a first request gets.
                     return {
+                        "user_id": req.user_id,
                         **previous,
                         "notification_log_id": record_id,
                         "log_status": "complete",
@@ -484,6 +497,28 @@ class DeliverNotice(Resource):
             )
             return result
 
+        # A contact holding one of the account's confirmed addresses may have
+        # refused this kind by its own unsubscribe link; that stops push and
+        # in-app of the kind too. Every caller is checked, the runner's own rows
+        # included: its scheduled sends go out later than its consent check.
+        # Only nudge and marketing kinds ask; event mail never reaches here.
+        if category in GLOBAL_OFF_CATEGORIES:
+            try:
+                contact = await self._contact_refusals.standing(user_id, category)
+            except ContactRefusalUnavailable as error:
+                logger.warning(
+                    "notice not sent: contact refusal unreadable for category=%s: %s",
+                    category,
+                    error,
+                )
+                capture_exception(error)
+                result["reason"] = error.reason
+                return result
+            if contact.refused:
+                result["channel"] = CHANNEL_REFUSED
+                result["reason"] = "contact_refused"
+                return result
+
         if self._config.notice_suppress_notice_push_rules:
             result["push_rule_installed"] = await ensure_bot_notice_push_rule(
                 self._api, user_id
@@ -531,7 +566,10 @@ class DeliverNotice(Resource):
 
         if method == "email-only":
             email = await self._send_email(
-                body, user_id=user_id, category=category, req=req
+                body,
+                user_id=user_id,
+                category=category,
+                req=req,
             )
             result["email"] = email
             result["channel"] = CHANNEL_EMAIL if email["sent"] else CHANNEL_NONE
@@ -564,7 +602,10 @@ class DeliverNotice(Resource):
             return result
 
         email = await self._send_email(
-            body, user_id=user_id, category=category, req=req
+            body,
+            user_id=user_id,
+            category=category,
+            req=req,
         )
         result["email"] = email
         if email["sent"]:
@@ -592,6 +633,13 @@ class DeliverNotice(Resource):
             # otherwise due; the worst case is one push to someone in the app.
             logger.warning(
                 "presence lookup failed for notice delivery: %s", type(e).__name__
+            )
+            capture_throttled(
+                "notice_presence_read_failed",
+                "notice delivery could not read presence",
+                level="error",
+                every_seconds=FAILURE_REPORT_EVERY_SECONDS,
+                tags={"error_type": type(e).__name__},
             )
             return False
         # `currently_active` can survive an offline transition, so the state
@@ -636,6 +684,23 @@ class DeliverNotice(Resource):
         address = await self._first_email_address(user_id)
         if address is None:
             return {"sent": False, "reason": "no_email_address"}
+        if category in GLOBAL_OFF_CATEGORIES:
+            # A permanent bounce or a complaint stops mail to that one address;
+            # push and in-app were tried first and are unaffected.
+            try:
+                suppressed = await self._contact_refusals.address_suppressed(
+                    address, category
+                )
+            except ContactRefusalUnavailable as error:
+                logger.warning(
+                    "notice email not sent: suppression unreadable for category=%s: %s",
+                    category,
+                    error,
+                )
+                capture_exception(error)
+                return {"sent": False, "reason": error.reason}
+            if suppressed:
+                return {"sent": False, "reason": "contact_suppressed"}
 
         now = now_ms(self._api)
         ttl_ms = self._config.notice_token_ttl_days * MILLISECONDS_PER_DAY
@@ -754,6 +819,13 @@ class DeliverNotice(Resource):
                 "notice email send failed for category=%s: %s",
                 category,
                 type(e).__name__,
+            )
+            capture_throttled(
+                "notice_email_send_failed",
+                "notice email send failed",
+                level="error",
+                every_seconds=FAILURE_REPORT_EVERY_SECONDS,
+                tags={"error_type": type(e).__name__},
             )
             return {"sent": False, "reason": "send_failed"}
         return {"sent": True, "reason": None}

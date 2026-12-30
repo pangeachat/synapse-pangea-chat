@@ -35,7 +35,7 @@ the only thing standing between "we are shedding" and "we are fine".
 from typing import Any, Optional, Tuple
 
 from synapse_pangea_chat.moderation import metrics
-from synapse_pangea_chat.moderation.log_safety import scrubbing_logger
+from synapse_pangea_chat.moderation.log_safety import report_failure, scrubbing_logger
 
 logger = scrubbing_logger("synapse.modules.synapse_pangea_chat.moderation.breaker")
 
@@ -133,6 +133,11 @@ class CircuitBreaker:
             return REFUSED_PROBE_BUSY, None
         self._probe_outstanding = True
         return None, self._generation
+
+    def is_shedding(self) -> bool:
+        """True while open and inside its cooldown, when a check would be
+        refused without a call. Reads only; moves no state."""
+        return self._state == BREAKER_OPEN and self._clock.time() < self._open_until
 
     def _is_current(self, ticket: Optional[int]) -> bool:
         return ticket is not None and ticket == self._generation
@@ -236,6 +241,12 @@ class CircuitBreaker:
                 "unchecked until it closes",
                 self._name,
                 self._cooldown,
+            )
+            report_failure(
+                "moderation.tier2.breaker_open",
+                "moderation breaker opened; messages go unchecked until it closes",
+                tags={"breaker": self._name},
+                counts={"cooldown_seconds": int(self._cooldown)},
             )
         self._set_state(BREAKER_OPEN)
 

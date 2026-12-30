@@ -48,22 +48,11 @@ from synapse_pangea_chat.room_code.instructor_access import (
     joined_local_instructors,
     user_power,
 )
+from synapse_pangea_chat.sentry_capture import capture_exception
 
 logger = logging.getLogger(
     "synapse.module.synapse_pangea_chat.course_trip.slice_course"
 )
-
-try:
-    import sentry_sdk  # type: ignore[import-not-found]
-except ImportError:  # silent-ok: Sentry is optional in the module's environments
-    sentry_sdk = None
-
-
-def _capture_exception(e: Exception) -> None:
-    # Background work never reaches Synapse's request-level Sentry capture.
-    if sentry_sdk is not None:
-        sentry_sdk.capture_exception(e)
-
 
 #: The power level a copy's sender must hold for the copy to count.
 INSTRUCTOR_POWER_LEVEL = 100
@@ -316,12 +305,13 @@ class AutoSlice:
                 )
         except Exception as e:
             # A failure here must never reject or delay the event itself.
-            logger.exception(
+            logger.warning(
                 "course_trip auto-slice hook failed for %s in %s",
                 event.event_id,
                 event.room_id,
+                exc_info=True,
             )
-            _capture_exception(e)
+            capture_exception(e)
 
     async def slice(self, room_id: str) -> None:
         code, answer = await self._slice.apply(

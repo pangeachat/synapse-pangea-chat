@@ -106,12 +106,6 @@ class TestDirectPushConfig(unittest.TestCase):
 
 
 class TestDirectPushHelpers(unittest.IsolatedAsyncioTestCase):
-    async def test_extract_body_json_rejects_non_object_json(self):
-        handler = _make_handler()
-        request = SimpleNamespace(content=BytesIO(b"[]"))
-
-        self.assertIsNone(await handler._extract_body_json(request))
-
     async def test_get_pushers_filters_disabled_and_device_id(self):
         handler = _make_handler()
         pushers = [
@@ -324,33 +318,44 @@ class TestDirectPushHelpers(unittest.IsolatedAsyncioTestCase):
 
     async def test_post_to_sygnal_posts_to_the_given_url(self):
         handler = _make_handler()
-        fake_response = SimpleNamespace(code=200)
-        fake_agent = MagicMock()
-        # Twisted's Agent returns Deferreds, not coroutines; the handler relies
-        # on that to hand them to `make_deferred_yieldable`.
-        fake_agent.request = MagicMock(return_value=defer.succeed(fake_response))
-
-        with (
-            unittest.mock.patch(
-                "synapse_pangea_chat.direct_push.direct_push.Agent",
-                return_value=fake_agent,
-            ),
-            unittest.mock.patch(
-                "synapse_pangea_chat.direct_push.direct_push.readBody",
-                new=MagicMock(return_value=defer.succeed(b"{}")),
-            ),
-        ):
+        with unittest.mock.patch(
+            "synapse_pangea_chat.direct_push.direct_push.cms_request",
+            AsyncMock(return_value=(200, b"{}")),
+        ) as sent:
             result = await handler._post_to_sygnal(
                 "https://sygnal.custom.test/_matrix/push/v1/notify",
                 {"notification": {}},
             )
 
         self.assertTrue(result)
-        fake_agent.request.assert_called_once()
+        sent.assert_awaited_once()
         self.assertEqual(
-            fake_agent.request.call_args.args[1],
-            b"https://sygnal.custom.test/_matrix/push/v1/notify",
+            sent.await_args.args[:3],
+            (
+                handler._api.http_client,
+                "POST",
+                "https://sygnal.custom.test/_matrix/push/v1/notify",
+            ),
         )
+        self.assertEqual(sent.await_args.kwargs["body"], {"notification": {}})
+        self.assertIsNotNone(sent.await_args.kwargs["timeout_seconds"])
+
+    async def test_a_sygnal_that_refuses_or_stalls_is_a_failed_push(self):
+        handler = _make_handler()
+        for outcome in (
+            {"return_value": (502, b"")},
+            {"side_effect": defer.TimeoutError()},
+        ):
+            with (
+                self.subTest(outcome=outcome),
+                unittest.mock.patch(
+                    "synapse_pangea_chat.direct_push.direct_push.cms_request",
+                    AsyncMock(**outcome),
+                ),
+            ):
+                self.assertFalse(
+                    await handler._post_to_sygnal("https://sygnal.test/x", {})
+                )
 
     async def test_post_to_sygnal_without_a_url_is_a_failed_push(self):
         handler = _make_handler(send_push_sygnal_url=None)
@@ -359,7 +364,7 @@ class TestDirectPushHelpers(unittest.IsolatedAsyncioTestCase):
 
 
 class TestSygnalChoice(unittest.IsolatedAsyncioTestCase):
-    """notice-delivery.instructions.md, "Which Sygnal"."""
+    """Which Sygnal a push goes to (``DirectPush._sygnal_url_for``)."""
 
     def _pusher(self, device_id: str, data: dict | None) -> dict:
         return {

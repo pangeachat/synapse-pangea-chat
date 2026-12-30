@@ -4,16 +4,13 @@ import unittest
 
 from synapse_pangea_chat import PangeaChat
 from synapse_pangea_chat.config import PangeaChatConfig
-from synapse_pangea_chat.course_member_emails.is_rate_limited import (
-    is_rate_limited,
-    request_log,
-)
 from synapse_pangea_chat.course_member_emails.members import (
     COURSE_ADMIN_POWER_LEVEL,
     effective_power_levels,
     pick_email_per_user,
     visible_member_ids,
 )
+from synapse_pangea_chat.rate_limit import forget_requests, is_rate_limited
 
 
 def _is_mine(user_id: str) -> bool:
@@ -53,7 +50,7 @@ class TestEffectivePowerLevels(unittest.TestCase):
 
 
 class TestVisibleMemberIds(unittest.TestCase):
-    def test_excludes_caller_bots_admins_and_remote_users(self):
+    def test_lists_admins_with_the_students_but_no_bots_or_remote_users(self):
         joined = [
             "@teacher:home",
             "@coteacher:home",
@@ -65,29 +62,20 @@ class TestVisibleMemberIds(unittest.TestCase):
             "@alice:home",
             "@mod:home",
         ]
-        levels = {
-            "@teacher:home": 100,
-            "@coteacher:home": 150,
-            "@mod:home": 50,
-        }
         self.assertEqual(
-            visible_member_ids(
-                joined_member_ids=joined,
-                power_levels=levels,
-                caller_id="@teacher:home",
-                is_mine=_is_mine,
-            ),
-            ["@alice:home", "@bob:home", "@mod:home"],
+            visible_member_ids(joined_member_ids=joined, is_mine=_is_mine),
+            [
+                "@alice:home",
+                "@bob:home",
+                "@coteacher:home",
+                "@mod:home",
+                "@teacher:home",
+            ],
         )
 
     def test_a_human_whose_name_starts_with_bot_is_not_a_bot(self):
         self.assertEqual(
-            visible_member_ids(
-                joined_member_ids=["@bottomley:home"],
-                power_levels={},
-                caller_id="@teacher:home",
-                is_mine=_is_mine,
-            ),
+            visible_member_ids(joined_member_ids=["@bottomley:home"], is_mine=_is_mine),
             ["@bottomley:home"],
         )
 
@@ -118,17 +106,17 @@ class TestPickEmailPerUser(unittest.TestCase):
 
 class TestRateLimit(unittest.TestCase):
     def setUp(self) -> None:
-        request_log.clear()
+        forget_requests()
 
     def test_limit_is_per_caller(self):
         config = PangeaChatConfig(
             course_member_emails_requests_per_burst=2,
             course_member_emails_burst_duration_seconds=60,
         )
-        self.assertFalse(is_rate_limited("@a:home", config))
-        self.assertFalse(is_rate_limited("@a:home", config))
-        self.assertTrue(is_rate_limited("@a:home", config))
-        self.assertFalse(is_rate_limited("@b:home", config))
+        self.assertFalse(is_rate_limited("course_member_emails", "@a:home", config))
+        self.assertFalse(is_rate_limited("course_member_emails", "@a:home", config))
+        self.assertTrue(is_rate_limited("course_member_emails", "@a:home", config))
+        self.assertFalse(is_rate_limited("course_member_emails", "@b:home", config))
 
 
 _BASE_CONFIG = {

@@ -5,15 +5,14 @@ double.
 On test doubles, because the choice is what decides whether these tests can
 fail at all. An unrestricted `MagicMock` accepts every call, so a test written
 against one asserts that our code called SOMETHING, not that it called the
-thing correctly: reverting `_background_process_args` to the 1.124 shape left
-`test_plain_room_dispatches` green while, under the real runner on 1.159, the
+thing correctly: leaving the server name out of `background_process_args` left
+`test_plain_room_dispatches` green while, under the real runner, the
 event was passed where the callable belongs and Tier 2 never ran. That is the
 production bug this chunk exists to fix, and the test could not see it.
 
 So: `create_autospec` for `ModuleApi`, and `_BackgroundProcessDouble` for
 `run_as_background_process` — the latter binds against the INSTALLED Synapse's
-signature and then does what the real runner does with the result, which is the
-only way a test on one pin can be right about both.
+signature and then does what the real runner does with the result.
 """
 
 import asyncio
@@ -26,7 +25,7 @@ import traceback
 import unittest
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple, cast
-from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
+from unittest.mock import AsyncMock, MagicMock, call, create_autospec, patch
 
 from synapse.api.errors import Codes
 from synapse.events import EventBase
@@ -47,7 +46,6 @@ from synapse_pangea_chat.moderation import (
     MATCHER_MAX_CHARS,
     UNKNOWN_CATEGORY,
     ChatModeration,
-    _background_process_args,
     _displayed_reading,
     _displayed_text,
     _normalize_category,
@@ -67,6 +65,7 @@ from synapse_pangea_chat.moderation.choreo_client import (
     moderate_text,
     moderate_texts,
 )
+from synapse_pangea_chat.moderation.compat import background_process_args
 from synapse_pangea_chat.moderation.dispatch import ModerationJob
 from synapse_pangea_chat.moderation.disposition import (
     DISPOSITION_TABLE,
@@ -89,11 +88,13 @@ from .moderation_doubles import (
     EventStoreDouble,
     HomeServerDouble,
     MetricReader,
+    RecordingClock,
     http_client_double,
     sqlite_engine,
     tier1_refusal_code,
 )
 from .moderation_doubles import module_api as module_api_double
+from .sentry_doubles import capture_sentry
 
 
 class FakeEvent:
@@ -258,10 +259,14 @@ def _tier2_module(
 
 def _stop_tier2(module: ChatModeration) -> None:
     dispatcher = module._dispatcher
-    if dispatcher is None:
-        return
-    dispatcher._stopping = True
-    dispatcher._wake_all()
+    if dispatcher is not None:
+        dispatcher._stopping = True
+        dispatcher._wake_all()
+    # Then run whatever is still parked on the clock, the safety-incident
+    # retries among it, to its end (see `RecordingClock.stop`).
+    clock = module._api._hs.get_clock()
+    if isinstance(clock, RecordingClock):
+        clock.stop()
 
 
 class TestBackgroundProcessDouble(unittest.IsolatedAsyncioTestCase):
@@ -281,7 +286,7 @@ class TestBackgroundProcessDouble(unittest.IsolatedAsyncioTestCase):
             seen["flag"] = flag
 
         double = _BackgroundProcessDouble()
-        args = _background_process_args(
+        args = background_process_args(
             SimpleNamespace(hostname="example.org"), "desc", job
         )
         double(*args, 1, flag=True)
@@ -293,27 +298,18 @@ class TestBackgroundProcessDouble(unittest.IsolatedAsyncioTestCase):
             return None
 
         double = _BackgroundProcessDouble()
-        args = _background_process_args(
+        args = background_process_args(
             SimpleNamespace(hostname="example.org"), "desc", job
         )
         with self.assertRaises(TypeError):
             double(*args, 1, unsupported=True)
 
     def test_it_rejects_the_wrong_call_shape(self) -> None:
-        """Asserted on whichever Synapse is installed, never skipped.
-
-        On 1.159 the 1.124 shape puts the event where the callable belongs -
-        the production bug this chunk fixes. On 1.124 the 1.159 shape does the
-        same thing in the other direction. A test that asserts only under one
-        `if` proves nothing on the other pin.
-        """
+        """Leaving out the server name puts the event where the callable
+        belongs, which is the production bug this double exists to catch."""
         double = _BackgroundProcessDouble()
-        if "server_name" in double.signature.parameters:
-            wrong_shape: Tuple[Any, ...] = ("desc", _event("hi"), "text")
-        else:
-            wrong_shape = ("desc", "example.org", _event("hi"), "text")
         with self.assertRaises(TypeError):
-            double(*wrong_shape)
+            double("desc", _event("hi"), "text")
 
     def test_it_records_a_call_it_then_rejects(self) -> None:
         """`started` holds only the calls that ran, so a skip assertion written
@@ -1402,29 +1398,6 @@ class TestTier2RefusesToRunThroughAProxy(unittest.TestCase):
         self.assertTrue(_bypasses_proxy(with_config, "choreo.example.org"))
         self.assertFalse(_bypasses_proxy(with_config, "elsewhere.example.org"))
 
-    def test_the_older_synapse_pin_keeps_its_no_proxy(self) -> None:
-        """Synapse 1.124's agent holds a bare `no_proxy` string and passes
-        `{"no": self.no_proxy}`; 1.159 holds a `proxy_config` object. Reading
-        only the newer shape refused startup on a 1.124 deployment that had
-        done exactly what the error message asks for, and COMPAT.yml declares
-        both pins supported."""
-        from synapse_pangea_chat.moderation.choreo_client import _bypasses_proxy
-
-        legacy = SimpleNamespace(
-            http_proxy_endpoint=None,
-            https_proxy_endpoint=object(),
-            no_proxy="choreo.example.org",
-        )
-        self.assertTrue(_bypasses_proxy(legacy, "choreo.example.org"))
-        self.assertFalse(_bypasses_proxy(legacy, "elsewhere.example.org"))
-        api = module_api_double(http_client=SimpleNamespace(agent=legacy))
-        module = ChatModeration(
-            api,
-            _tier2_config(moderation_choreo_base_url="https://choreo.example.org"),
-        )
-        self.addCleanup(_stop_tier2, module)
-        self.assertIsNotNone(module._dispatcher)
-
     def test_tier_1_only_deployments_are_unaffected(self) -> None:
         """The leak is Tier 2's transport. A homeserver running the pre-filter
         alone has no outbound call to proxy."""
@@ -1712,12 +1685,16 @@ class TestAnUnusableVerdictIsNoVerdict(unittest.IsolatedAsyncioTestCase):
             "pangea_moderation_tier2_redaction_skipped_total",
             cause="unusable_verdict",
         )
+        sent = capture_sentry(self)
         api, mod = self._module()
         verdict = create_autospec(moderate_text)
         verdict.return_value = {"flagged": True, "categories": None}
         with patch(MODERATE_TEXT, verdict):
             await mod._check_and_redact(self._job())
         cast(AsyncMock, api.create_and_send_event_into_room).assert_not_awaited()
+        self.assertEqual(
+            [r["reason"] for r in sent], ["moderation.tier2.unusable_verdict"]
+        )
         self.assertEqual(
             reader.delta(
                 "pangea_moderation_tier2_redaction_skipped_total",
@@ -2030,9 +2007,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
         # delivers into the coroutine and is an `Exception` - asyncio's is a
         # `BaseException` that no handler in this module catches, so a test
         # built on `Task.cancel()` would be testing a different thing.
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = defer.CancelledError()
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            defer.CancelledError()
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             with self.assertRaises(defer.CancelledError):
                 await mod._check_and_redact(self._job())
@@ -2081,9 +2058,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
             homeserver.store.redacted = True
             raise defer.CancelledError()
 
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = _landed_then_cancelled
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            _landed_then_cancelled
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             with self.assertRaises(defer.CancelledError):
                 await mod._check_and_redact(self._job())
@@ -2127,9 +2104,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
             homeserver.store.redacted = True
             raise RuntimeError("the fan-out after the persist blew up")
 
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = _landed_then_raised
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            _landed_then_raised
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             await mod._check_and_redact(self._job())
         row = db_pool.connection.execute(
@@ -2164,9 +2141,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
                 store.error = RuntimeError("the datastore is going down")
 
         store.on_read = _break_after_the_pre_send_read
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = defer.CancelledError()
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            defer.CancelledError()
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             with self.assertRaises(defer.CancelledError):
                 await mod._check_and_redact(self._job())
@@ -2363,9 +2340,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
                 store.missing = True
 
         store.on_read = _vanish_after_the_pre_send_read
-        cast(
-            AsyncMock, api.create_and_send_event_into_room
-        ).side_effect = defer.CancelledError()
+        cast(AsyncMock, api.create_and_send_event_into_room).side_effect = (
+            defer.CancelledError()
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             with self.assertRaises(defer.CancelledError):
                 await mod._check_and_redact(self._job())
@@ -2412,9 +2389,9 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
                 await b._check_and_redact(self._job())
             raise defer.CancelledError()
 
-        cast(
-            AsyncMock, api_a.create_and_send_event_into_room
-        ).side_effect = _preserved_underneath_then_cancelled
+        cast(AsyncMock, api_a.create_and_send_event_into_room).side_effect = (
+            _preserved_underneath_then_cancelled
+        )
         with patch(self.MODERATE, self._verdict("harassment")):
             with self.assertRaises(defer.CancelledError):
                 await a._check_and_redact(self._job())
@@ -2754,9 +2731,13 @@ class TestSelfHarmIsNeverRedacted(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("database is unhappy")
 
         homeserver.store.db_pool.on_statement = _disposition_unreadable
+        sent = capture_sentry(self)
         with patch(self.MODERATE, self._verdict("harassment")):
             await mod._check_and_redact(self._job())
         cast(AsyncMock, api.create_and_send_event_into_room).assert_not_awaited()
+        self.assertIn(
+            "moderation.redaction.disposition_unknown", [e["reason"] for e in sent]
+        )
         self.assertEqual(
             reader.delta(
                 "pangea_moderation_tier2_redaction_skipped_total",
@@ -3081,9 +3062,14 @@ class TestExtractionFailureIsNotACleanNegative(unittest.IsolatedAsyncioTestCase)
         reader = MetricReader()
         reader.snapshot("pangea_moderation_tier1_failed_total")
         mod = _moderation(_config())
+        sent = capture_sentry(self)
         with patch.object(mod, "_extract_text", side_effect=RuntimeError("boom")):
             self.assertEqual(await mod.check_event_for_spam(_event("hello")), NOT_SPAM)
         self.assertEqual(reader.delta("pangea_moderation_tier1_failed_total"), 1.0)
+        self.assertEqual(
+            [(e["reason"], e["level"]) for e in sent],
+            [("moderation.tier1.failed", "warning")],
+        )
 
     async def test_an_unreadable_surface_still_reaches_tier_2(self) -> None:
         """Escalation is the other half. Tier 1 cannot ask anybody; Tier 2
@@ -3149,6 +3135,7 @@ class TestExtractionFailureIsNotACleanNegative(unittest.IsolatedAsyncioTestCase)
             _module_api(homeserver),
             _tier2_config(moderation_tier2_moderate_activity_rooms=False),
         )
+        sent = capture_sentry(self)
         with patch.object(
             mod, "_room_has_activity_plan", side_effect=RuntimeError("boom")
         ):
@@ -3158,6 +3145,9 @@ class TestExtractionFailureIsNotACleanNegative(unittest.IsolatedAsyncioTestCase)
                 "pangea_moderation_tier2_dropped_total", cause="dispatch_error"
             ),
             1.0,
+        )
+        self.assertEqual(
+            [e["reason"] for e in sent], ["moderation.tier2.dispatch_failed"]
         )
 
 
@@ -4858,23 +4848,46 @@ class TestCallbackRegistration(unittest.TestCase):
                 moderation_choreo_access_token="syt_x",
             ),
         )
-        api.register_spam_checker_callbacks.assert_called_once_with(
-            check_event_for_spam=mod.check_event_for_spam
+        self.addCleanup(_stop_tier2, mod)
+        self.assertEqual(
+            api.register_spam_checker_callbacks.call_args_list,
+            [
+                call(check_event_for_spam=mod.refuse_encrypted_event),
+                call(check_event_for_spam=mod.check_event_for_spam),
+            ],
         )
-        api.register_third_party_rules_callbacks.assert_called_once_with(
-            on_new_event=mod.on_new_event
+        self.assertEqual(
+            api.register_third_party_rules_callbacks.call_args_list,
+            [
+                call(
+                    check_event_allowed=mod.check_event_allowed,
+                    on_create_room=mod.on_create_room,
+                ),
+                call(on_new_event=mod.on_new_event),
+            ],
         )
 
     def test_a_disabled_tier_registers_nothing(self) -> None:
         """Both directions, because a test that only ever disables Tier 2
-        passes when Tier-1 registration is made unconditional."""
+        passes when Tier-1 registration is made unconditional. The encryption
+        refusal is registered whichever tier is on, and nothing else is."""
         tier1_only = _module_api()
-        ChatModeration(tier1_only, _config(moderation_tier1_enabled=True))
-        tier1_only.register_spam_checker_callbacks.assert_called_once()
-        tier1_only.register_third_party_rules_callbacks.assert_not_called()
+        mod = ChatModeration(tier1_only, _config(moderation_tier1_enabled=True))
+        self.assertEqual(
+            tier1_only.register_spam_checker_callbacks.call_args_list,
+            [
+                call(check_event_for_spam=mod.refuse_encrypted_event),
+                call(check_event_for_spam=mod.check_event_for_spam),
+            ],
+        )
+        tier1_only.register_third_party_rules_callbacks.assert_called_once_with(
+            check_event_allowed=mod.check_event_allowed,
+            on_create_room=mod.on_create_room,
+        )
 
         tier2_only = _module_api()
-        ChatModeration(
+        mod = _tier2_module(
+            self,
             tier2_only,
             _config(
                 moderation_tier1_enabled=False,
@@ -4883,8 +4896,19 @@ class TestCallbackRegistration(unittest.TestCase):
                 moderation_choreo_access_token="syt_x",
             ),
         )
-        tier2_only.register_spam_checker_callbacks.assert_not_called()
-        tier2_only.register_third_party_rules_callbacks.assert_called_once()
+        tier2_only.register_spam_checker_callbacks.assert_called_once_with(
+            check_event_for_spam=mod.refuse_encrypted_event
+        )
+        self.assertEqual(
+            tier2_only.register_third_party_rules_callbacks.call_args_list,
+            [
+                call(
+                    check_event_allowed=mod.check_event_allowed,
+                    on_create_room=mod.on_create_room,
+                ),
+                call(on_new_event=mod.on_new_event),
+            ],
+        )
 
 
 class TestExemptGlobContainer(unittest.TestCase):
@@ -5036,6 +5060,7 @@ class TestParseConfig(unittest.TestCase):
         """
         cfg = PangeaChat.parse_config(dict(self.BASE))
         self.assertTrue(cfg.moderation_tier2_moderate_activity_rooms)
+        bad: object
         for bad in ("false", 0, 1, [], None):
             with self.subTest(value=bad):
                 with self.assertRaises(ValueError) as caught:

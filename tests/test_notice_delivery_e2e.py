@@ -78,7 +78,7 @@ class TestNoticeDeliveryE2E(BaseSynapseE2ETest):
         self.assertEqual(self._deliver(alice_token, alice_id).status_code, 403)
         self.assertEqual(self._deliver("not-a-token", alice_id).status_code, 401)
 
-    async def test_legacy_routes_share_authentication_and_refusals(self):
+    async def test_routes_require_an_admin_and_honour_refusals(self):
         alice_id, alice, admin = await self._alice_and_admin()
         response = requests.put(
             f"{self.server_url}/_matrix/client/v3/user/{alice_id}/account_data/{PREFERENCES_TYPE}",
@@ -86,7 +86,7 @@ class TestNoticeDeliveryE2E(BaseSynapseE2ETest):
             headers={"Authorization": f"Bearer {alice}"},
         )
         self.assertEqual(response.status_code, 200, response.text)
-        for route in ("deliver_nudge", "deliver_notice"):
+        for route in ("deliver_notice",):
             url = f"{self.server_url}/_synapse/client/pangea/v1/{route}"
             body = {
                 "user_id": alice_id,
@@ -103,7 +103,7 @@ class TestNoticeDeliveryE2E(BaseSynapseE2ETest):
             self.assertEqual(delivered.status_code, 200, delivered.text)
             self.assertEqual(delivered.json()["channel"], "refused")
             self.assertEqual(delivered.json()["reason"], "category_refused")
-        for route in ("prepare_nudge", "prepare_notice"):
+        for route in ("prepare_notice",):
             url = f"{self.server_url}/_synapse/client/pangea/v1/{route}"
             body = {"user_id": alice_id}
             denied = requests.post(
@@ -149,6 +149,51 @@ class TestNoticeDeliveryE2E(BaseSynapseE2ETest):
         self.assertEqual(data["channel"], "refused")
         self.assertEqual(data["reason"], "category_refused")
         self.assertIsNone(data["push"])
+
+    async def test_a_minted_unsubscribe_link_is_the_one_the_page_answers(self):
+        # Account mail the engagement runner sends itself carries this link; one-click on it refuses the category.
+        from urllib.parse import urlparse
+
+        alice_id, alice_token, admin_token = await self._alice_and_admin()
+        mint_url = (
+            f"{self.server_url}/_synapse/client/pangea/v1/notice_unsubscribe_link"
+        )
+        refused = requests.post(
+            mint_url,
+            json={"user_id": alice_id, "category": "suggestions"},
+            headers={"Authorization": f"Bearer {alice_token}"},
+        )
+        self.assertEqual(refused.status_code, 403, refused.text)
+        minted = requests.post(
+            mint_url,
+            json={"user_id": alice_id, "category": "suggestions"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        self.assertEqual(minted.status_code, 200, minted.text)
+        link = urlparse(minted.json()["url"])
+        self.assertEqual(link.path, "/_synapse/client/pangea/v1/unsubscribe")
+        page = requests.get(f"{self.server_url}{link.path}?{link.query}")
+        self.assertEqual(page.status_code, 200, page.text)
+        unknown = requests.post(
+            mint_url,
+            json={
+                "user_id": f"@nobody-{self.tag}:{SERVER_NAME}",
+                "category": "suggestions",
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        self.assertEqual(unknown.status_code, 404, unknown.text)
+        done = requests.post(
+            f"{self.server_url}{link.path}?{link.query}",
+            data="List-Unsubscribe=One-Click",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(done.status_code, 200, done.text)
+        after = requests.get(
+            f"{self.server_url}/_matrix/client/v3/user/{alice_id}/account_data/{PREFERENCES_TYPE}",
+            headers={"Authorization": f"Bearer {alice_token}"},
+        ).json()
+        self.assertEqual(after["refused"], ["suggestions"])
 
     async def test_unsubscribe_round_trip_writes_account_data(self):
         alice_id, alice_token, _admin_token = await self._alice_and_admin()

@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
+from synapse.api.errors import SynapseError
 from synapse.http import server
 from synapse.http.server import respond_with_redirect
 from synapse.http.site import SynapseRequest
@@ -20,6 +21,7 @@ from synapse.module_api import ModuleApi
 from twisted.web.resource import Resource
 
 from synapse_pangea_chat.notice_delivery.common import (
+    CLICK_ORIGIN_CLAIM_MAIL,
     LINK_NAMES,
     TOKEN_KIND_CLICK,
     app_url,
@@ -30,6 +32,7 @@ from synapse_pangea_chat.notice_delivery.common import (
 )
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
 from synapse_pangea_chat.notice_delivery.tokens import verify_token
+from synapse_pangea_chat.sentry_capture import capture_throttled
 
 if TYPE_CHECKING:
     from synapse_pangea_chat.config import PangeaChatConfig
@@ -37,6 +40,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.notice_delivery.click")
 
 BOT_NOTICE_OPENED_EVENT_TYPE = "p.room.notice.opened"
+
+# The room refusing the write: the person left their bot DM, or it is gone.
+# Expected for a link that lives 90 days, so it is not reported.
+_ROOM_REFUSAL_CODES = (403, 404)
 
 
 def _first_arg(request: SynapseRequest, key: bytes) -> Optional[str]:
@@ -101,6 +108,8 @@ class NoticeClick(Resource):
                 self._config.app_base_url,
                 token_destination(payload),
                 self._config.notice_external_link_hosts,
+                self._config.admin_dash_base_url,
+                self._api.server_name,
             )
             if not self._open_limiter.is_rate_limited(str(token)):
                 await self.record_open(payload)
@@ -126,6 +135,10 @@ class NoticeClick(Resource):
 
     async def record_open(self, payload: Dict[str, Any]) -> bool:
         """Persist the opened event; True when it was written."""
+        if payload.get("o") == CLICK_ORIGIN_CLAIM_MAIL:
+            # silent-ok: claim mail is not a notice in the bot DM, so there is no event to
+            # record its open against; its links are signed for the destination only.
+            return False
         room_id = payload.get("r")
         notice_event_id = payload.get("e")
         if not isinstance(room_id, str) or not isinstance(notice_event_id, str):
@@ -143,14 +156,26 @@ class NoticeClick(Resource):
                         "notification_event_id": notice_event_id,
                         "check_in_type": payload.get("v") or "default",
                         "opened_at_ts": now_ms(self._api),
-                        "link": payload.get("l")
-                        if payload.get("l") in LINK_NAMES
-                        else "cta",
+                        "link": (
+                            payload.get("l")
+                            if payload.get("l") in LINK_NAMES
+                            else "cta"
+                        ),
                         "destination_kind": token_destination(payload)["k"],
                     },
                 }
             )
         except Exception as e:  # noqa: BLE001
             logger.warning("notice open not recorded: %s", type(e).__name__)
+            if not (isinstance(e, SynapseError) and e.code in _ROOM_REFUSAL_CODES):
+                # Reported at most once in 15 minutes: a class clicking during
+                # one outage is one failure.
+                capture_throttled(
+                    "notice_open_not_recorded",
+                    "notice open could not be recorded",
+                    level="error",
+                    every_seconds=900.0,
+                    tags={"error_type": type(e).__name__},
+                )
             return False
         return True

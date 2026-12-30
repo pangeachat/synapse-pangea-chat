@@ -27,8 +27,9 @@ Both mechanisms implement identical visibility rules. The **first match wins**:
    - If the resolved value is a boolean `true` or string `"true"` (case-insensitive) → **public**.
    - Otherwise → **not public**.
 
-5. **Public user** → include (bypass room-sharing check)
+5. **Public user** → include (bypass room-sharing check), unless a Protected course manages them
    - If the user is public, they appear in search results for all requesters. No room-sharing check needed.
+   - A managed student is treated as not public, whatever their setting: the app hides a public profile from them, so only someone who shares a room with them finds them ([managed accounts](../../../.github/.github/instructions/managed-accounts.instructions.md)). If whether they are managed cannot be read, they are treated as managed.
 
 6. **Not-public user: check shared rooms** → include only if requester shares at least one room (private or public) with the candidate.
 

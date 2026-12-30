@@ -1,13 +1,15 @@
-Your quest is ready
-{% if request_summary %}
-Your request: "{{ request_summary }}"
+Your course is ready
+
+This email is your invitation to claim the course we built for your class: conversation activities for your students to do together as homework.
+{% if teacher_email %}
+Sign up with {{ teacher_email }}
+This address is linked to your course. You can also sign up with Apple, Google or another address. Click below to get started as the admin of your course.
 {% endif %}
 {{ course_title }}
 {% if course_description %}{{ course_description }}
 {% endif %}
-Open it and try an activity to see how your students can use the language together. You'll be taken to {{ app_name }} to sign up or log in, and the quest is yours as soon as you do.
-
-Start my quest:
+Claim my course:
 {{ claim_url }}
+Opens {{ app_name }}, where you create your account.
 
 Installed the app first? Tap the link again after you sign in.

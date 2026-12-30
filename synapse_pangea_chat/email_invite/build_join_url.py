@@ -30,3 +30,15 @@ def build_join_url(
     if invitation_id is not None:
         url += "?inv=" + quote(invitation_id, safe="")
     return url
+
+
+def build_claim_url(app_base_url: str, claim_code: str, invitation_id: str) -> str:
+    """The claim link of a course invitation, ``<app>/<code>?cinv=<id>``.
+
+    The code alone claims the course. The id lets the app show a signed-out
+    educator which address to sign up with (claim_hint.py). It is not ``inv``:
+    an app version that knows only that one would open the invitation as a
+    student's.
+    """
+    url = build_join_url(app_base_url, claim_code)
+    return f"{url}?cinv={quote(invitation_id, safe='')}"

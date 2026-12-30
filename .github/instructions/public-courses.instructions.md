@@ -24,11 +24,16 @@ The public course catalog behind Browse — where a learner finds a course to jo
 public room directory and has a current `pangea.course_plan` state event carrying a
 plan id.
 
-Nothing else is checked: not the member count, the join rule or the quest's contents, so a quest with zero missions appears. Synapse cannot see quest content and must not be taught to; holding the rule to Matrix state keeps it one rule, applied the same way with or without a filter.
+Nothing else is checked — not the member count, not the join rule, and above all not
+the contents of the quest. A quest with zero Can-Dos is a published course and
+appears. Synapse cannot see quest content and must not be taught to: holding the rule
+to Matrix state is what keeps it one rule, applied the same way whether or not a
+filter is passed. Two code paths that each decided eligibility separately are how the
+catalog came to disagree with itself.
 
 Only current room state counts, so a room that once had a course plan and no longer does is not a course.
 
-The id is a `quest-plans` row id — that is what a course space pins (see the cross-repo [quests and learning objectives](../../../.github/.github/instructions/quests.instructions.md) spec). Anything resolving a plan id against the CMS asks `quest-plans` alone. A room still holding an id from the retired v1 collection does not resolve, so the CMS gives it no language.
+The id is a `quest-plans` row id — that is what a course space pins (see the cross-repo [quests](../../../.github/.github/instructions/quests.instructions.md) spec). Anything resolving a plan id against the CMS asks `quest-plans` alone. A room still holding an id from the retired v1 collection does not resolve, so the CMS gives it no language.
 
 ## Language
 
@@ -48,10 +53,6 @@ There are no `language_of_instructions` or `cefr_level` filters. They had no cal
 and serving them would put a CMS lookup back on the read path. A client that wants a
 course's L1 or level reads them from the plan it already fetches to render the card.
 
-## The central mark
-
-Where a learner lands is the org [course spaces](../../../.github/.github/instructions/course-spaces.instructions.md#where-a-learner-lands) doc's, and nothing routes on a catalog mark any more. The catalog still reports a `central` field for every course, true only when the course's own settings event says so and that event was written by a central admin's account; a mark from anyone else is ignored rather than refused, and the catalog reports the course as not central. Retiring the field is later work.
-
 ## Pagination
 
 Filtering happens before pagination, so a page is full unless the catalog is exhausted, and a non-null `next_batch` means more results genuinely exist; a caller never has to guess whether a thin page means the end.
@@ -67,7 +68,7 @@ Each course carries its [trip](course-trip.instructions.md): `course_missions` a
 
 ## Who runs a course
 
-`admins` lists each course admin still in the course who is not a bot, with the name and avatar they show there. The client says Pangea for a central course. `institution` is the school the course names, `{name, id}` from its own `pangea.course_institution` event, read as the trip is; `id` is a ROR or NCES id when one was picked, as on a course request.
+`admins` lists each course admin still in the course who is not a bot, with the name and avatar they show there. `institution` is the school the course names, `{name, id}` from its own `pangea.course_institution` event, read as the trip is; `id` is a ROR or NCES id when one was picked, as on a course request.
 
 ## When the CMS is unavailable
 

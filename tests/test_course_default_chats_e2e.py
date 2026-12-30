@@ -104,9 +104,9 @@ class TestCourseDefaultChatsE2E(BaseSynapseE2ETest):
         }
         if alias_prefix is not None:
             space_localpart = space_id.split(":", 1)[0][1:]
-            body[
-                "room_alias_name"
-            ] = f"{alias_prefix}_{space_localpart}_{self.tag}_{self._alias_counter}"
+            body["room_alias_name"] = (
+                f"{alias_prefix}_{space_localpart}_{self.tag}_{self._alias_counter}"
+            )
         if power_levels is not None:
             body["power_level_content_override"] = power_levels
         response = requests.post(
