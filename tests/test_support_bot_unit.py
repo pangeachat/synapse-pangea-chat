@@ -171,10 +171,26 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._reasons(), [])
 
     async def test_a_person_who_wrote_meanwhile_is_not_talked_over(self) -> None:
-        self.ask.return_value = SupportAnswer("Late", True, True)
+        for answer in (
+            SupportAnswer("Late", False),
+            SupportAnswer("Late", True, False),
+            None,
+        ):
+            self.ask.return_value = answer
+            self.ask.side_effect = None if answer else ModerationCheckError("down")
+            self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+            await self.bot._answer(_event())
+            self.assertIsNone(self._posted())
+
+    async def test_a_ping_that_was_made_is_recorded_whoever_wrote_meanwhile(
+        self,
+    ) -> None:
+        self.ask.return_value = SupportAnswer("The team was told.", True, True)
         self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
         await self.bot._answer(_event())
-        self.assertIsNone(self._posted())
+        posted = self._posted()
+        assert posted is not None
+        self.assertIs(posted["content"][ESCALATED_KEY], True)
 
     async def test_an_unexpected_failure_is_captured_without_the_text(self) -> None:
         self.quiet.side_effect = RuntimeError("help me please")

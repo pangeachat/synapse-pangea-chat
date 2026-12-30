@@ -193,14 +193,16 @@ class SupportBot:
                 await self._ask(event, request)
             return
         answer = await self._ask(event, request)
-        # A person may have written while the handler was working.
-        if await self._leaves_it_to_a_person(event, request):
+        reached = answer is not None and answer.team_reached is True
+        # A person may have written while the handler was working. A reply that
+        # says the team was told is still posted: it is the only record of it.
+        if not reached and await self._leaves_it_to_a_person(event, request):
             return
         if answer is None:
             await self._post(event, no_answer_text(self._email))
             return
         extra = _button(answer)
-        if answer.team_reached:
+        if reached:
             extra[ESCALATED_KEY] = True
         # The reply says whether the team was told. When it was not, nobody is
         # coming, so the bot keeps answering.
