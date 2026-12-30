@@ -32,9 +32,9 @@ from synapse_pangea_chat.protected_refusal import (
     CONTROL_BY_FIELD,
     CONTROL_FIELD,
     THEM,
-    UNAVAILABLE,
     YOU,
     acting_for,
+    is_own_choice,
 )
 from synapse_pangea_chat.student_invitations.accounts import Accounts
 from synapse_pangea_chat.student_invitations.events import SYSTEM
@@ -83,11 +83,10 @@ class ClaimJoinFailed(Exception):
     @property
     def refused_by_claimants_course(self) -> bool:
         """At sign-in, where the claimant is the requester: a course managing
-        them has the control off, as its admins chose. Not when the controls
-        could not be read (``UNAVAILABLE``), nor when the control is the
-        inviting admin's (``THEM``), which would refuse every student that
-        admin's course invites."""
-        return self.control not in (None, UNAVAILABLE) and self.by == YOU
+        them has the control off. Not when the control is the inviting admin's
+        (``THEM``), which would refuse every student that admin's course
+        invites."""
+        return is_own_choice(self.control, self.by)
 
 
 def now_ms() -> int:

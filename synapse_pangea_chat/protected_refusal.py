@@ -64,6 +64,13 @@ def control_by(error: BaseException) -> str:
     return said if said in (YOU, THEM) else YOU
 
 
+def is_own_choice(control: Optional[str], by: str) -> bool:
+    """A refusal to expect, not to report: a course managing the requester has
+    the control off, as its admins chose. Not controls that could not be read
+    (``UNAVAILABLE``), nor the other party's control (``THEM``)."""
+    return control not in (None, UNAVAILABLE) and by == YOU
+
+
 def refusal_body(control: str, by: str) -> Dict[str, Any]:
     """The answer to the caller, in the shape of the controls' other
     refusals: ``M_FORBIDDEN``, the control and whose it is."""

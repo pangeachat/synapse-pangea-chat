@@ -847,6 +847,130 @@ class TestProtectedCoursesE2E(ProtectedE2E):
         self.assertIn("control=outside.other_courses", teachers)
         self.assertIn("control_by=them", teachers)
 
+    async def test_a_managed_course_admin_is_kept_out_of_a_new_session_unreported(
+        self,
+    ) -> None:
+        """A managed student who is admin of a course of their own is refused
+        when the module joins that course's admins to a new session, on
+        purpose: making a course is no way out of management. The refusal
+        names the control and is not reported (SYNAPSE-F2), and the course's
+        other admin is still joined."""
+        await self.homeserver(
+            module_config=self.config(), synapse_config_overrides=LIMITS
+        )
+        _, t_token = await self.teacher()
+        student, s_token = await self.new_user("student")
+        # Sorts after the student, so is joined after the refusal.
+        other_admin, a_token = await self.new_user("the_other_admin")
+        learner, l_token = await self.new_user("learner")
+        # Made before they are managed: afterwards they cannot make one.
+        own = self.ok(
+            "POST",
+            "/_matrix/client/v3/createRoom",
+            s_token,
+            body={
+                "preset": "public_chat",
+                "creation_content": {"type": "m.space"},
+                "power_level_content_override": {"events": {"m.space.child": 0}},
+                "initial_state": [
+                    {
+                        "type": "pangea.course_plan",
+                        "state_key": "",
+                        "content": {"uuid": "p"},
+                    }
+                ],
+            },
+        )["room_id"]
+        for token in (a_token, l_token):
+            self.assertEqual(self.join(own, token).status_code, 200)
+        levels = self.state(own, "m.room.power_levels")
+        power = self.ok("GET", levels, s_token)
+        power["users"] = {**power.get("users", {}), other_admin: 100}
+        self.ok("PUT", levels, s_token, body=power)
+
+        protected = self.course(t_token)
+        self.set_controls(protected, t_token, protected=True)
+        self.invite_and_join(protected, t_token, student, s_token)
+        self.becomes(
+            lambda: set(self.records(protected, t_token)), {student}, "managed"
+        )
+
+        server = learner.split(":", 1)[1]
+
+        def share(parent_first: bool) -> Tuple[str, str]:
+            """A session of the learner's linked into the course, and what
+            the module logged of the student. The app links the session under
+            the course first and names its parent just after, while the joins
+            run, so they can see it either way."""
+            initial: List[Dict[str, Any]] = [
+                {
+                    "type": "m.room.join_rules",
+                    "state_key": "",
+                    "content": {
+                        "join_rule": "knock_restricted",
+                        "allow": [{"type": "m.room_membership", "room_id": own}],
+                    },
+                }
+            ]
+            if parent_first:
+                initial.append(
+                    {
+                        "type": "m.space.parent",
+                        "state_key": own,
+                        "content": {"via": [server]},
+                    }
+                )
+            session = self.ok(
+                "POST",
+                "/_matrix/client/v3/createRoom",
+                l_token,
+                body={
+                    "preset": "private_chat",
+                    "creation_content": {"type": "p.activity.session:act-1"},
+                    "initial_state": initial,
+                },
+            )["room_id"]
+            self.ok(
+                "PUT",
+                self.state(own, "m.space.child", session),
+                l_token,
+                body={"via": [server]},
+            )
+
+            def lines() -> List[str]:
+                return [
+                    line
+                    for line in self.server_log()
+                    if "- course_session_admins " in line and session in line
+                ]
+
+            self.becomes(
+                lambda: any("linked into" in line for line in lines()), True, "handled"
+            )
+            return session, "\n".join(line for line in lines() if student in line)
+
+        # Other courses are off, then on. With them on, a join that runs before
+        # the session names its course is judged as a direct message and
+        # refused though the controls allow the course: a fault, so reported.
+        for parent_first, said, unsaid in (
+            (True, "refused by the control outside.other_courses", "failed"),
+            (False, "join failed", "refused by the control"),
+        ):
+            with self.subTest(parent_first=parent_first):
+                if not parent_first:
+                    self.set_controls(
+                        protected, t_token, outside={"other_courses": True}
+                    )
+                session, about = share(parent_first)
+                self.assertIn(said, about)
+                self.assertNotIn(unsaid, about)
+                joined = self.ok(
+                    "GET",
+                    f"/_matrix/client/v3/rooms/{quote(session, safe='')}/joined_members",
+                    l_token,
+                )["joined"]
+                self.assertEqual(set(joined), {learner, other_admin})
+
     async def test_a_refused_way_in_names_the_control(self) -> None:
         """Every module route that joins or invites a managed student answers
         the controls' refusal as a 403 naming the control, not a 500 or an
