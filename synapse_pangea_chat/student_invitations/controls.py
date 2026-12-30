@@ -117,7 +117,7 @@ SPACE = "m.space"
 # leaving other processes' caches silently stale.
 STREAM_INVALIDATION = "_send_invalidation_to_replication"
 STREAM_INVALIDATION_PARAMS = ("txn", "cache_name", "keys")
-SYNAPSE_VERIFIED = "1.159.0"
+SYNAPSE_VERIFIED = "1.164.2"
 # Whether the teachers of a managed student's other courses (ones they were
 # already in, which keep them on the roster) may be added to the student's
 # analytics room. managed-accounts both keeps "their progress" with those

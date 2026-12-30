@@ -194,7 +194,7 @@ class TestDelayedPushConfig(unittest.TestCase):
         self.assertFalse(config.delayed_push_enabled)
         self.assertEqual(config.delayed_push_delay_ms, 60_000)
         self.assertEqual(config.delayed_push_max_delay_ms, 600_000)
-        self.assertEqual(config.delayed_push_require_synapse_version, "1.159.0")
+        self.assertEqual(config.delayed_push_require_synapse_version, "1.164.2")
 
     def test_parse_config_includes_delayed_push_overrides(self):
         config = PangeaChat.parse_config(
@@ -249,7 +249,7 @@ class TestDelayedPushPatch(unittest.TestCase):
             "synapse.__version__",
             "1.124.0",
         ):
-            with self.assertRaisesRegex(ValueError, "audited for Synapse 1.159.0"):
+            with self.assertRaisesRegex(ValueError, "audited for Synapse 1.164.2"):
                 configure_delayed_push(config)
 
     def test_configure_delayed_push_rejects_config_contradicting_code_audit(self):
@@ -275,7 +275,7 @@ class TestDelayedPushPatch(unittest.TestCase):
 
         with patch(
             "synapse.__version__",
-            "1.159.0",
+            "1.164.2",
         ):
             configure_delayed_push(config)
 

@@ -104,7 +104,7 @@ modules:
         enabled: false
         delay_ms: 60000
         max_delay_ms: 600000
-        require_synapse_version: "1.159.0"
+        require_synapse_version: "1.164.2"
 ```
 
 All config keys are optional and have sensible defaults. The `limit_user_directory` spam checker is only activated when `limit_user_directory_public_attribute_search_path` is set.
@@ -376,7 +376,7 @@ When enabled, normal HTTP pushers reschedule unread notifications for users whos
 | `delayed_push.enabled`                   | bool | `false` | Enables the HttpPusher monkey patch |
 | `delayed_push.delay_ms`                  | int  | `60000` | Recheck interval while the user remains active |
 | `delayed_push.max_delay_ms`              | int  | `600000` | Maximum event age before sending even if still active |
-| `delayed_push.require_synapse_version`   | str  | `1.159.0` | Exact audited Synapse version required when enabled |
+| `delayed_push.require_synapse_version`   | str  | `1.164.2` | Exact audited Synapse version required when enabled |
 
 ---
 
