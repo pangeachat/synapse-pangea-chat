@@ -13,6 +13,7 @@ ANSWER: Dict[str, Any] = {
     "explained": True,
     "escalate": False,
     "escalation_reason": None,
+    "team_reached": None,
 }
 
 

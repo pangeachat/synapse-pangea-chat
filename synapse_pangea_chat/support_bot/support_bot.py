@@ -2,9 +2,9 @@
 
 Every account can have a support chat: a direct chat with the Support account.
 When its user writes there, this asks the choreographer's support handler and
-posts the answer as Support. What the bot says, and when it escalates, is the
-handler's; this owns noticing the message, the quiet rule, the ping and the
-post.
+posts the answer as Support. What the bot says, when it escalates and telling
+the team are the handler's; this owns noticing the message, the quiet rule and
+the post.
 
 The hook is ``on_new_event``: it runs after the message is stored, on every
 process, and Synapse awaits it, so it decides from the event and the state it
@@ -16,6 +16,7 @@ stops is lost.
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from typing import Any, Awaitable, Callable, Dict, Mapping, Optional
 
 from synapse.api.constants import AccountDataTypes, EventTypes, Membership
@@ -45,11 +46,6 @@ from synapse_pangea_chat.support_bot.keys import (
     SUPPORT_BOT_KEY,
 )
 from synapse_pangea_chat.support_bot.quiet import Quiet, quiet_state
-from synapse_pangea_chat.support_bot.team_ping import (
-    Escalation,
-    TeamNotReached,
-    ping_team,
-)
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat.support_bot")
 
@@ -59,6 +55,9 @@ _MEDIA_TYPES = frozenset({"m.image", "m.video", "m.audio", "m.file"})
 #: What a person sends. Leaves out ``m.notice``, which is for automated
 #: messages, so two bots never answer each other.
 _ANSWERED_TYPES = _MEDIA_TYPES | {"m.text", "m.emote"}
+
+#: How many handled event ids are remembered.
+_HANDLED_MAX = 1000
 
 _PROFILE_ACCOUNT_DATA_TYPE = "profile"
 
@@ -73,13 +72,6 @@ def no_answer_text(support_email: str) -> str:
     )
 
 
-def team_not_reached_text(support_email: str) -> str:
-    return (
-        "This is an automated message. I could not reach the team. "
-        f"Please email us at {support_email}."
-    )
-
-
 class SupportBot:
     def __init__(
         self, api: ModuleApi, config: PangeaChatConfig, mark_direct: MarkDirect
@@ -88,7 +80,6 @@ class SupportBot:
         self._api = api
         self._support = config.support_bot_user_id
         self._email = config.support_bot_email
-        self._app_base_url = config.app_base_url.rstrip("/")
         self._choreo_base_url = config.moderation_choreo_base_url or ""
         self._choreo_token = config.moderation_choreo_access_token or ""
         self._mark_direct = mark_direct
@@ -99,6 +90,8 @@ class SupportBot:
         self._chats = Linearizer("pangea_support_bot", clock=self._clock)
         # Support's m.direct is one read-modify-write list for every chat.
         self._direct = Linearizer("pangea_support_bot_direct", clock=self._clock)
+        # Synapse can announce one event to a process more than once.
+        self._handled: "OrderedDict[str, None]" = OrderedDict()
         if api.should_run_background_tasks():
             # Raises. Tier 2 asks the same, but only when it is on.
             assert_no_proxy_in_front_of(
@@ -116,6 +109,11 @@ class SupportBot:
                 event.sender, state
             ):
                 return
+            if event.event_id in self._handled:
+                return
+            self._handled[event.event_id] = None
+            if len(self._handled) > _HANDLED_MAX:
+                self._handled.popitem(last=False)
             support = state[(EventTypes.Member, self._support)]
             self._clock.call_later(
                 Duration(milliseconds=0),
@@ -201,17 +199,12 @@ class SupportBot:
         if answer is None:
             await self._post(event, no_answer_text(self._email))
             return
-        if not answer.escalate:
-            await self._post(event, answer.reply, _button(answer))
-            return
-        if await self._reach_team(event, answer):
-            await self._post(
-                event, answer.reply, {**_button(answer), ESCALATED_KEY: True}
-            )
-        else:
-            # Not the handler's reply, which says the team was told. And not
-            # an escalation: nobody is coming, so the bot keeps answering.
-            await self._post(event, team_not_reached_text(self._email))
+        extra = _button(answer)
+        if answer.team_reached:
+            extra[ESCALATED_KEY] = True
+        # The reply says whether the team was told. When it was not, nobody is
+        # coming, so the bot keeps answering.
+        await self._post(event, answer.reply, extra)
 
     async def _leaves_it_to_a_person(
         self, event: EventBase, request: Mapping[str, Any]
@@ -275,22 +268,6 @@ class SupportBot:
         except ModerationCheckError as e:
             self._report("handler_failed", event, e, kind=e.kind)
             return None
-
-    async def _reach_team(self, event: EventBase, answer: SupportAnswer) -> bool:
-        try:
-            await ping_team(
-                Escalation(
-                    user_id=event.sender,
-                    reason=answer.escalation_reason or "",
-                    chat_link=f"{self._app_base_url}/room/{event.room_id}",
-                )
-            )
-            return True
-        except Exception as e:
-            reraise_if_cancelled(e)
-            cause = e.reason if isinstance(e, TeamNotReached) else "unexpected"
-            self._report("team_not_reached", event, e, kind=cause)
-            return False
 
     async def _join(self, event: EventBase) -> None:
         """Take the invitation the app sends when a user opens the chat;

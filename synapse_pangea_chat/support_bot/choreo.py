@@ -28,8 +28,9 @@ REQUEST_TIMEOUT_SECONDS = 60.0
 class SupportAnswer:
     reply: str
     escalate: bool
-    #: One line for the team, without message text. Set when ``escalate`` is.
-    escalation_reason: Optional[str] = None
+    #: Whether the handler told the team. Set when ``escalate`` is, and
+    #: ``reply`` already says it.
+    team_reached: Optional[bool] = None
     screen: Optional[str] = None
     destination_path: Optional[str] = None
 
@@ -72,9 +73,9 @@ def _validated(result: Any) -> SupportAnswer:
     escalate = result.get("escalate")
     if not isinstance(escalate, bool):
         raise ModerationCheckError("support did not say if it escalates", KIND_SHAPE)
-    reason = _text(result, "escalation_reason")
-    if escalate and reason is None:
-        raise ModerationCheckError("support escalated without a reason", KIND_SHAPE)
+    reached = result.get("team_reached")
+    if not isinstance(reached, bool) if escalate else reached is not None:
+        raise ModerationCheckError("support returned a bad team_reached", KIND_SHAPE)
     screen = _text(result, "screen")
     path = _text(result, "destination_path")
     # An app path only: "//host" is another site to a browser.
@@ -85,7 +86,7 @@ def _validated(result: Any) -> SupportAnswer:
     return SupportAnswer(
         reply=reply,
         escalate=escalate,
-        escalation_reason=" ".join(reason.split()) if reason else None,
+        team_reached=reached,
         screen=screen,
         destination_path=path,
     )

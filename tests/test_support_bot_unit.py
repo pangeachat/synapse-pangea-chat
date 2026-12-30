@@ -20,7 +20,6 @@ from synapse_pangea_chat.support_bot.quiet import (
     quiet_state,
 )
 from synapse_pangea_chat.support_bot.support_bot import SupportBot, message_text
-from synapse_pangea_chat.support_bot.team_ping import Escalation, TeamNotReached
 
 SUPPORT = "@support:test"
 USER = "@ana:test"
@@ -128,7 +127,6 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.api.account_data_manager.get_global = AsyncMock(return_value=None)
         self.quiet = self._patch("quiet_state", AsyncMock(return_value=Quiet.NO))
         self.ask = self._patch("ask_support", AsyncMock())
-        self.ping = self._patch("ping_team", AsyncMock())
         self.sentry = self._patch("capture_message", MagicMock())
         self.proxy_guard = self._patch("assert_no_proxy_in_front_of", MagicMock())
         self.bot = self._bot()
@@ -143,7 +141,6 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         config = SimpleNamespace(
             support_bot_user_id=SUPPORT,
             support_bot_email="help@example.org",
-            app_base_url="https://app.example.org/",
             moderation_choreo_base_url="https://choreo.test",
             moderation_choreo_access_token="token",
         )
@@ -157,44 +154,26 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
     def _reasons(self) -> List[str]:
         return [c.kwargs["tags"]["reason"] for c in self.sentry.call_args_list]
 
-    async def test_escalation_pings_without_message_text_then_quiets(self) -> None:
-        self.ask.return_value = SupportAnswer(
-            "I have told the team.", True, "Billing question"
-        )
-        await self.bot._answer(_event())
-        self.ping.assert_awaited_once_with(
-            Escalation(
-                user_id=USER,
-                reason="Billing question",
-                chat_link=f"https://app.example.org/room/{ROOM}",
-            )
-        )
-        posted = self._posted()
-        assert posted is not None
-        self.assertEqual(posted["sender"], SUPPORT)
-        self.assertEqual(posted["content"]["body"], "I have told the team.")
-        self.assertIs(posted["content"][ESCALATED_KEY], True)
-        self.assertEqual(self._reasons(), [])
-
-    async def test_failed_ping_is_captured_and_the_user_told(self) -> None:
-        self.ask.return_value = SupportAnswer("I have told the team.", True, "Billing")
-        for error in (TeamNotReached("no_ping_path"), RuntimeError("help me please")):
+    async def test_only_an_escalation_that_reached_the_team_is_marked(self) -> None:
+        for answer, marked in (
+            (SupportAnswer("The team was told.", True, True), True),
+            (SupportAnswer("The team was not reached.", True, False), False),
+            (SupportAnswer("Open Settings.", False), False),
+        ):
             self.api.create_and_send_event_into_room.reset_mock()
-            self.sentry.reset_mock()
-            self.ping.side_effect = error
+            self.ask.return_value = answer
             await self.bot._answer(_event())
             posted = self._posted()
             assert posted is not None
-            self.assertIn("help@example.org", posted["content"]["body"])
-            self.assertNotIn(ESCALATED_KEY, posted["content"])
-            self.assertEqual(self._reasons(), ["team_not_reached"])
-            self.assertNotIn("help me please", str(self.sentry.call_args_list))
+            self.assertEqual(posted["sender"], SUPPORT)
+            self.assertEqual(posted["content"]["body"], answer.reply)
+            self.assertEqual(ESCALATED_KEY in posted["content"], marked)
+        self.assertEqual(self._reasons(), [])
 
     async def test_a_person_who_wrote_meanwhile_is_not_talked_over(self) -> None:
-        self.ask.return_value = SupportAnswer("Late", True, "Billing")
+        self.ask.return_value = SupportAnswer("Late", True, True)
         self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
         await self.bot._answer(_event())
-        self.ping.assert_not_awaited()
         self.assertIsNone(self._posted())
 
     async def test_an_unexpected_failure_is_captured_without_the_text(self) -> None:
@@ -215,6 +194,20 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.api.should_run_background_tasks.return_value = False
         self._bot()
         self.api.register_third_party_rules_callbacks.assert_not_called()
+
+    async def test_an_event_announced_twice_is_answered_once(self) -> None:
+        def member(membership: str) -> Any:
+            return SimpleNamespace(membership=membership, content={})
+
+        state = {
+            ("m.room.create", ""): SimpleNamespace(content={}),
+            ("m.room.member", USER): member("join"),
+            ("m.room.member", SUPPORT): member("join"),
+        }
+        schedule = self.api._hs.get_clock.return_value.call_later
+        await self.bot.on_new_event(_event(), state)  # type: ignore[arg-type]
+        await self.bot.on_new_event(_event(), state)  # type: ignore[arg-type]
+        schedule.assert_called_once()
 
     async def test_refuses_to_start_behind_a_proxy(self) -> None:
         self.api.register_third_party_rules_callbacks.reset_mock()
@@ -256,10 +249,11 @@ class TestAnswerShape(unittest.TestCase):
 
     def test_good_answers(self) -> None:
         self.assertEqual(_validated(self.GOOD), SupportAnswer("Hi", False))
-        answer = _validated(
-            {**self.GOOD, "escalate": True, "escalation_reason": "two\nlines"}
-        )
-        self.assertEqual(answer.escalation_reason, "two lines")
+        for reached in (True, False):
+            self.assertEqual(
+                _validated({**self.GOOD, "escalate": True, "team_reached": reached}),
+                SupportAnswer("Hi", True, reached),
+            )
 
     def test_anything_else_is_no_answer(self) -> None:
         for bad in (
@@ -268,6 +262,8 @@ class TestAnswerShape(unittest.TestCase):
             {**self.GOOD, "reply": " "},
             {**self.GOOD, "escalate": "yes"},
             {**self.GOOD, "escalate": True},
+            {**self.GOOD, "escalate": True, "team_reached": "yes"},
+            {**self.GOOD, "team_reached": True},
             {**self.GOOD, "screen": "settings"},
             {**self.GOOD, "screen": "s", "destination_path": "https://evil.test"},
             {**self.GOOD, "screen": "s", "destination_path": "//evil.test"},

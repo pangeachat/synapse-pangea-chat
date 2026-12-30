@@ -270,22 +270,24 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertIn("support bot handler_failed", log)
         self.assertNotIn("Is my subscription active?", log)
 
-    async def test_unmade_ping_is_not_announced_and_does_not_quiet(self) -> None:
+    async def test_an_escalation_that_did_not_reach_the_team_does_not_quiet(
+        self,
+    ) -> None:
         await self._ready()
         _, token, room = await self._chat()
         self.choreo.answer = {
             **ANSWER,
-            "reply": "I have told the team.",
+            "reply": "I could not reach the team.",
             "escalate": True,
             "escalation_reason": "Asked for a person",
+            "team_reached": False,
         }
 
         self._send(room, token, body="A person", **{REQUEST_PERSON_KEY: True})
         posts = self._wait_for_posts(room, token, 1)
 
         self.assertTrue(self._requests_for(room)[0]["request_person"])
-        self.assertIn(EMAIL, posts[0]["body"])
-        self.assertNotIn("told the team", posts[0]["body"])
+        self.assertEqual(posts[0]["body"], "I could not reach the team.")
         self.assertNotIn(ESCALATED_KEY, posts[0])
         self.choreo.reset()
         self._send(room, token, body="And another thing")
@@ -296,15 +298,17 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
     async def test_quiet_after_an_escalation_until_a_day_of_silence(self) -> None:
         await self._ready()
         _, token, room = await self._chat()
-        self._send(room, token, body="Hello")
-        self._wait_for_posts(room, token, 1)
-        # As the bot posts it once the team was told.
-        self._send(
-            room,
-            self.support_token,
-            body="A person will answer here.",
-            **{SUPPORT_BOT_KEY: True, ESCALATED_KEY: True},
-        )
+        self.choreo.answer = {
+            **ANSWER,
+            "reply": "The team was told.",
+            "escalate": True,
+            "escalation_reason": "Asked for a person",
+            "team_reached": True,
+        }
+        self._send(room, token, body="A person", **{REQUEST_PERSON_KEY: True})
+        posts = self._wait_for_posts(room, token, 1)
+        self.assertEqual(posts[0]["body"], "The team was told.")
+        self.assertIs(posts[0][ESCALATED_KEY], True)
         asked = len(self._requests_for(room))
 
         self._send(room, token, body="Thanks")
@@ -316,8 +320,8 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
 
         self._age_messages(room, 25)
         self._send(room, token, body="A new question")
-        posts = self._wait_for_posts(room, token, 3)
-        self.assertEqual(len(posts), 3)
+        posts = self._wait_for_posts(room, token, 2)
+        self.assertEqual(len(posts), 2)
         self.assertEqual(self._requests_for(room)[-1]["text"], "A new question")
 
     async def test_a_person_answering_as_support_is_left_to_it(self) -> None:
