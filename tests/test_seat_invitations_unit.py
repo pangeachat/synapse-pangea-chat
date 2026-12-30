@@ -108,8 +108,9 @@ class FakeJoiner:
         self.main = main
         self.joins: List[Tuple[str, str]] = []
         self.refuse: Set[str] = set()
-        # user -> the Protected course control refusing their join.
+        # user -> the Protected course control refusing their join, and whose.
         self.controls: Dict[str, str] = {}
+        self.control_by: Dict[str, str] = {}
 
     async def force_join(self, room_id: str, user_id: str) -> Dict[str, Any]:
         self.joins.append((room_id, user_id))
@@ -119,6 +120,7 @@ class FakeJoiner:
                 "success": False,
                 "action": "failed",
                 "org.pangea.control": self.controls[user_id],
+                "org.pangea.control_by": self.control_by.get(user_id, "you"),
             }
         if user_id in self.refuse:
             return {"user_id": user_id, "success": False, "action": "failed"}
@@ -610,6 +612,67 @@ class TestClaimRules(_Base):
         self.assertEqual(body["org.pangea.control_by"], "you")
         sentry.capture_exception.assert_not_called()
         self.assertEqual((await self.h.row(inv["invitation_id"]))["state"], "invited")
+
+    async def test_sign_in_reports_every_failed_join_but_the_students_own_courses_refusal(
+        self,
+    ):
+        """SYNAPSE-FF. The same student, invited to two courses: a refusal of
+        the first never stops the second."""
+        (first,) = await self.h.add(INVITED)
+        (second,) = await self.h.add(INVITED, room=OTHER_ROOM)
+        await self.h.created_in_order(first, second)
+        self.h.verify(STUDENT, INVITED_KEY)
+        joins = self.h.joiner
+        cases = (
+            # control, whose, reported with
+            ("outside.other_courses", "you", None),
+            (
+                "outside.other_courses",
+                "them",
+                {"control": "outside.other_courses", "control_by": "them"},
+            ),
+            ("unavailable", "you", {"control": "unavailable", "control_by": "you"}),
+            (None, "you", {}),
+        )
+        for control, by, reported in cases:
+            with self.subTest(control=control, by=by):
+                joins.joins.clear()
+                joins.controls.clear()
+                joins.refuse.clear()
+                if control is None:
+                    joins.refuse.add(STUDENT)
+                else:
+                    joins.controls[STUDENT] = control
+                    joins.control_by[STUDENT] = by
+                logs = self.capture_logs()
+                with patch.object(report, "sentry_sdk") as sentry:
+                    await self.h.claims.claim_matching_for(STUDENT)
+                self.assertEqual(joins.joins, [(ROOM, STUDENT), (OTHER_ROOM, STUDENT)])
+                calls = sentry.capture_message.call_args_list
+                if reported is None:
+                    self.assertEqual(calls, [])
+                    self.assertIn(
+                        "refused by the control outside.other_courses", logs.text()
+                    )
+                else:
+                    self.assertEqual(len(calls), 2)
+                    for call, inv in zip(calls, (first, second)):
+                        self.assertEqual(
+                            call.args[0],
+                            "student invitation claim at sign-in failed"
+                            " (ClaimJoinFailed)",
+                        )
+                        self.assertEqual(
+                            call.kwargs["contexts"]["pangea"],
+                            {"invitation": inv["invitation_id"][:8], **reported},
+                        )
+                for inv in (first, second):
+                    row = await self.h.row(inv["invitation_id"])
+                    self.assertEqual(row["state"], "invited")
+        # The control is turned on: the next sign-in claims.
+        joins.refuse.clear()
+        await self.h.claims.claim_matching_for(STUDENT)
+        self.assertEqual((await self.h.row(first["invitation_id"]))["state"], "joined")
 
 
 class TestOpen(_Base):

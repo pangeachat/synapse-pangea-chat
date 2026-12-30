@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from unittest.mock import AsyncMock, Mock, patch
 
-from synapse.api.errors import LimitExceededError
+from synapse.api.errors import Codes, LimitExceededError, SynapseError
 from synapse.types import ISynapseThreadlessReactor
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
@@ -401,6 +401,54 @@ class TestJoinAdminsRaisesEachJoinedAdmin(unittest.TestCase):
         module._join_admin = AsyncMock(side_effect=RuntimeError("refused"))
         self.assertEqual(asyncio.run(module.join_admins(SPACE, ROOM)), [])
         module._raise_to_invite_level.assert_not_awaited()
+
+    def test_only_a_refusal_by_the_admins_own_protected_course_is_not_reported(self):
+        """SYNAPSE-F2: a managed student who is admin of their own course is
+        kept out on purpose. Whatever stops one admin, the next is joined."""
+
+        def refusal(**fields: str) -> SynapseError:
+            return SynapseError(
+                403,
+                "Not allowed to join this room",
+                errcode=Codes.FORBIDDEN,
+                additional_fields={f"org.pangea.{k}": v for k, v in fields.items()},
+            )
+
+        managed = "@managed:example.com"  # before TEACHER in the order joined
+        cases = (
+            (refusal(control="outside.other_courses", control_by="you"), False),
+            (refusal(control="in_course.other_courses", control_by="you"), False),
+            (refusal(control="outside.other_courses", control_by="them"), True),
+            # Judged as a direct message, before the session names its course.
+            (refusal(control="outside.dms", control_by="you"), True),
+            (refusal(control="unavailable", control_by="you"), True),
+            (refusal(), True),
+            (RuntimeError("nope"), True),
+        )
+        for error, reported in cases:
+            with self.subTest(error=repr(error), reported=reported):
+                module = self._module()
+                module._course_admins = AsyncMock(
+                    return_value=frozenset({managed, TEACHER})
+                )
+                module._join_admin = AsyncMock(side_effect=[error, True])
+                with (
+                    patch.object(course_session_admins, "capture_exception") as capture,
+                    self.assertLogs(course_session_admins.logger, "INFO") as logs,
+                ):
+                    joined = asyncio.run(module.join_admins(SPACE, ROOM))
+                self.assertEqual(joined, [TEACHER])
+                module._raise_to_invite_level.assert_awaited_once_with(
+                    SPACE, ROOM, TEACHER
+                )
+                about = "\n".join(line for line in logs.output if managed in line)
+                if reported:
+                    capture.assert_called_once_with(error)
+                    self.assertIn("join failed", about)
+                else:
+                    capture.assert_not_called()
+                    self.assertIn("refused by the control", about)
+                    self.assertNotIn("WARNING", about)
 
 
 class TestAdmitsCourse(unittest.TestCase):

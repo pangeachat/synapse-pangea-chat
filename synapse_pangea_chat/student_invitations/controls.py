@@ -68,6 +68,7 @@ from synapse_pangea_chat.protected_refusal import (
     CONTROL_BY_FIELD,
     CONTROL_FIELD,
     THEM,
+    UNAVAILABLE,
     YOU,
     requester,
 )
@@ -86,8 +87,6 @@ logger = logging.getLogger(
 
 OTHER_COURSES, DMS, CALLS, MEDIA = CONTROLS
 OUTSIDE, IN_COURSE = DEFAULTS
-# The refusal when a managed party's controls cannot be read.
-UNAVAILABLE = "unavailable"
 # Who is managed, per user, kept on each process until a write changes it.
 MANAGED_CACHE_ENTRIES = 100_000
 # Rooms whose analytics owner (or that they have none) is kept.

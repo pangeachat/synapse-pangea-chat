@@ -45,6 +45,11 @@ from synapse_pangea_chat.course_default_chats.course_default_chats import (
 )
 from synapse_pangea_chat.course_member_emails.members import effective_power_levels
 from synapse_pangea_chat.matrix_ids import is_valid_room_id
+from synapse_pangea_chat.protected_refusal import (
+    control_by,
+    control_of,
+    is_own_choice,
+)
 from synapse_pangea_chat.public_courses.select_state_sender import (
     select_state_sender,
 )
@@ -73,6 +78,13 @@ ROOM_IDS_KEY = "room_ids"
 #: Synapse's priority class for ``override`` push rules
 #: (``synapse.push.rulekinds.PRIORITY_CLASS_MAP``).
 OVERRIDE_PRIORITY_CLASS = 5
+
+
+#: The controls that keep a managed student out of a course's rooms on
+#: purpose. Not direct messages: the app links a session under its course
+#: before the session names that course, and a join in between is judged as a
+#: direct message, which can refuse an admin whose controls allow the course.
+KEPT_OUT_CONTROLS = ("outside.other_courses", "in_course.other_courses")
 
 
 def is_activity_session_type(create_type: Any) -> bool:
@@ -263,6 +275,18 @@ class CourseSessionAdmins:
                 if await self._join_admin(space_id, session_id, user_id):
                     joined.append(user_id)
             except Exception as e:
+                control = control_of(e)
+                if control in KEPT_OUT_CONTROLS and is_own_choice(
+                    control, control_by(e)
+                ):
+                    # silent-ok: intended: a Protected course managing her keeps her out of other courses, her own included, or a student could get out of management by making a course and being its admin
+                    logger.info(
+                        "course_session_admins %s not joined to %s: refused by the control %s",
+                        user_id,
+                        session_id,
+                        control,
+                    )
+                    continue
                 logger.warning(
                     "course_session_admins join failed for %s in %s: %s",
                     user_id,

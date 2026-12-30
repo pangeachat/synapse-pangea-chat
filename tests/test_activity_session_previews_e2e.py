@@ -315,8 +315,14 @@ class TestActivitySessionPreviewsE2E(BaseSynapseE2ETest):
         self._add_child(teacher_token, space, session)
         self._join(peer_token, session)
 
-        # The host is in the room and may invite: a coursemate is offered it.
-        self.assertEqual(set(self._get_previews(learner_token, rooms=space)), {session})
+        # The host is in the room and may invite: a coursemate is offered it,
+        # and nothing says it is closed.
+        offered = self._get_previews(learner_token, rooms=space)
+        self.assertEqual(set(offered), {session})
+        self.assertNotIn("closed_to_new_members", offered[session])
+        self.assertNotIn(
+            "closed_to_new_members", self._get_room_preview(learner_token, session)
+        )
 
         response = requests.post(
             f"{self.server_url}/_matrix/client/v3/rooms/{session}/leave",
@@ -339,11 +345,31 @@ class TestActivitySessionPreviewsE2E(BaseSynapseE2ETest):
         body = self._get_body(learner_token, rooms=space, live="true", active_since="0")
         self.assertEqual(body["rooms"], {})
         self.assertEqual(body["followed_rooms"], [session])
-        # The member inside and the course's admin still see it, live.
+        # The member inside and the course's admin still see it, live, marked
+        # as closed to new members.
         for token in (peer_token, teacher_token):
-            self.assertEqual(set(self._get_previews(token, rooms=space)), {session})
+            kept = self._get_previews(token, rooms=space)
+            self.assertEqual(set(kept), {session})
+            self.assertIs(kept[session]["closed_to_new_members"], True)
             body = self._get_body(token, rooms=space, live="true")
             self.assertEqual(set(body["rooms"]), {session})
+            self.assertIs(body["rooms"][session]["closed_to_new_members"], True)
+        # The plain room preview, which a ping or a push is opened from, says
+        # so to anyone.
+        self.assertIs(
+            self._get_room_preview(learner_token, session)["closed_to_new_members"],
+            True,
+        )
+
+    def _get_room_preview(self, token: str, room_id: str) -> Dict[str, Any]:
+        response = requests.get(
+            f"{self.server_url}/_synapse/client/unstable/org.pangea/room_preview",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"rooms": room_id},
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.json()["rooms"][room_id]
 
     def _join(self, token: str, room_id: str) -> None:
         response = requests.post(
