@@ -14,7 +14,6 @@ so a teacher or bot in the room with invite power is invisible to a client.
 """
 
 import json
-import logging
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
 
 from synapse.api.constants import EventTypes, JoinRules
@@ -27,8 +26,6 @@ from synapse_pangea_chat.room_preview.constants import (
     MEMBERSHIP_JOIN,
     PANGEA_ACTIVITY_ROLE_STATE_EVENT_TYPE,
 )
-
-logger = logging.getLogger("synapse.module.synapse_pangea_chat.room_preview.admission")
 
 #: The key a room's preview carries, set to true, when no new member can join.
 CLOSED_TO_NEW_MEMBERS_KEY = "closed_to_new_members"

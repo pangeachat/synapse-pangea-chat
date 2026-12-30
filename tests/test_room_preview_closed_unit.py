@@ -32,15 +32,23 @@ def _event(content: Dict[str, Any], sender: str = HOST) -> Any:
     return event
 
 
-def _api(memberships: Dict[str, str], join_rule: str = "knock_restricted") -> Any:
+def _api(
+    memberships: Dict[str, str],
+    join_rule: str = "knock_restricted",
+    roles: Optional[Dict[str, Any]] = None,
+    room_version: str = "11",
+    power_users: Optional[Dict[str, int]] = None,
+) -> Any:
     """A session room HOST created: inviting takes 50, HOST holds 100."""
     api = MagicMock()
     api.is_mine = lambda user_id: user_id.endswith(f":{SERVER}")
     state = {
         ("m.room.join_rules", ""): _event({"join_rule": join_rule}),
-        ("m.room.power_levels", ""): _event({"invite": 50, "users": {HOST: 100}}),
-        ("m.room.create", ""): _event({"room_version": "11"}),
-        ("pangea.activity_roles", ""): _event(ROLES),
+        ("m.room.power_levels", ""): _event(
+            {"invite": 50, "users": {HOST: 100} if power_users is None else power_users}
+        ),
+        ("m.room.create", ""): _event({"room_version": room_version}),
+        ("pangea.activity_roles", ""): _event(ROLES if roles is None else roles),
     }
     for user, membership in memberships.items():
         state[("m.room.member", user)] = _event({"membership": membership}, user)
@@ -94,6 +102,27 @@ class TestClosedToNewMembers(unittest.IsolatedAsyncioTestCase):
     async def test_a_room_that_is_not_restricted_is_not_marked(self) -> None:
         api = _api({HOST: "leave", PEER: "join"}, join_rule="knock")
         self.assertNotIn(MARK, await self._read(api, _store()))
+
+    async def test_a_finished_session_is_not_marked(self) -> None:
+        finished = {"roles": {"r1": {"user_id": PEER, "finished_at": "2026-12-30"}}}
+        api = _api({HOST: "leave", PEER: "join"}, roles=finished)
+        self.assertNotIn(MARK, await self._read(api, _store()))
+
+    async def test_a_version_12_creator_can_invite_unlisted(self) -> None:
+        """From version 12 the creator outranks every level and is not listed
+        in the power levels: the create event's sender names them."""
+        api = _api({HOST: "join", PEER: "join"}, room_version="12", power_users={})
+        self.assertNotIn(MARK, await self._read(api, _store()))
+        _room_cache.clear()
+        api = _api({HOST: "leave", PEER: "join"}, room_version="12", power_users={})
+        self.assertIs((await self._read(api, _store()))[MARK], True)
+
+    async def test_a_pending_invite_does_not_open_the_room(self) -> None:
+        """The mark does not depend on who asks: an invitee can still accept,
+        and nobody else can join."""
+        invitee = f"@invitee:{SERVER}"
+        api = _api({HOST: "leave", PEER: "join", invitee: "invite"})
+        self.assertIs((await self._read(api, _store()))[MARK], True)
 
     async def test_the_mark_follows_the_host_without_a_state_query(self) -> None:
         store = _store()
