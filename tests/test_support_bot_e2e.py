@@ -1,0 +1,358 @@
+"""E2E: a user's direct chat with Support is answered by the bot on a real
+homeserver, and stays quiet when it must."""
+
+from __future__ import annotations
+
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
+
+import psycopg2
+import requests
+
+from synapse_pangea_chat.support_bot.keys import (
+    DESTINATION_KEY,
+    ESCALATED_KEY,
+    REPORT_KEY,
+    REQUEST_PERSON_KEY,
+    SCREEN_KEY,
+    SUPPORT_BOT_KEY,
+)
+
+from .base_e2e import BaseSynapseE2ETest
+from .mock_support_server import ANSWER, MockSupportServer
+
+SUPPORT = "@support:my.domain.name"
+EMAIL = "help@example.org"
+
+
+class TestSupportBotE2E(BaseSynapseE2ETest):
+    choreo: MockSupportServer
+    support_token: Optional[str] = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.choreo = MockSupportServer().start()
+        cls.addClassCleanup(cls.choreo.stop)
+
+    async def _ready(self) -> None:
+        self.choreo.reset()
+        await self.homeserver(
+            module_config={
+                "app_base_url": "https://app.example.org",
+                "moderation": {
+                    "choreo_base_url": self.choreo.base_url,
+                    "choreo_access_token": "syt_mock_service_token",
+                },
+                "support_bot": {"user_id": SUPPORT, "email": EMAIL},
+            },
+        )
+        cls = type(self)
+        if cls.support_token is None:
+            user_id, cls.support_token = await self._register_localpart(
+                "support", "pw", False
+            )
+            self.assertEqual(user_id, SUPPORT)
+
+    def _call(
+        self, method: str, path: str, token: Optional[str], body: Any = None
+    ) -> Any:
+        response = requests.request(
+            method,
+            f"{self.server_url}/_matrix/client/v3{path}",
+            json=body,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    async def _chat(
+        self, name: str = "learner", invite: Tuple[str, ...] = (SUPPORT,)
+    ) -> Tuple[str, str, str]:
+        """As the app opens it: an invitation, then the user's m.direct."""
+        user_id, token = await self.new_user(name)
+        room = self._call(
+            "POST",
+            "/createRoom",
+            token,
+            {
+                "preset": "trusted_private_chat",
+                "is_direct": True,
+                "invite": list(invite),
+            },
+        )["room_id"]
+        self._call(
+            "PUT",
+            f"/user/{quote(user_id)}/account_data/m.direct",
+            token,
+            {SUPPORT: [room]},
+        )
+        return user_id, token, room
+
+    def _send(self, room: str, token: Optional[str], **content: Any) -> str:
+        content.setdefault("msgtype", "m.text")
+        self._txn = getattr(self, "_txn", 0) + 1
+        return self._call(
+            "PUT",
+            f"/rooms/{quote(room)}/send/m.room.message/{self.tag}-{self._txn}",
+            token,
+            content,
+        )["event_id"]
+
+    def _bot_posts(self, room: str, token: str) -> List[Dict[str, Any]]:
+        chunk = self._call(
+            "GET", f"/rooms/{quote(room)}/messages?dir=b&limit=50", token
+        )
+        return [
+            event["content"]
+            for event in reversed(chunk["chunk"])
+            if event["sender"] == SUPPORT
+            and event["content"].get(SUPPORT_BOT_KEY) is True
+        ]
+
+    def _wait(self, check: Any, what: str, seconds: float = 20.0) -> None:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if check():
+                return
+            time.sleep(0.1)
+        self.fail(
+            f"timed out waiting for {what}\n" + "\n".join(self.server_log()[-30:])
+        )
+
+    def _wait_for_posts(
+        self, room: str, token: str, count: int
+    ) -> List[Dict[str, Any]]:
+        self._wait(
+            lambda: len(self._bot_posts(room, token)) >= count, f"{count} bot posts"
+        )
+        return self._bot_posts(room, token)
+
+    def _age_messages(self, room: str, hours: int) -> None:
+        connection = psycopg2.connect(self.database_url)
+        try:
+            with connection, connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE events SET origin_server_ts = origin_server_ts - %s"
+                    " WHERE room_id = %s AND type = 'm.room.message'",
+                    (hours * 3_600_000, room),
+                )
+        finally:
+            connection.close()
+
+    def _requests_for(self, room: str) -> List[Dict[str, Any]]:
+        return [r for r in self.choreo.requests if r["room_id"] == room]
+
+    async def test_first_message_is_answered_as_support(self) -> None:
+        await self._ready()
+        user_id, token, room = await self._chat()
+        self._call(
+            "PUT",
+            f"/user/{quote(user_id)}/account_data/profile",
+            token,
+            {"user_settings": {"source_language": "es"}},
+        )
+        self.choreo.answer = {
+            **ANSWER,
+            "screen": "settings",
+            "destination_path": "/?left=settings",
+        }
+
+        event_id = self._send(room, token, body="How do I change my language?")
+
+        posts = self._wait_for_posts(room, token, 1)
+        self.assertEqual(
+            posts,
+            [
+                {
+                    "msgtype": "m.text",
+                    "body": ANSWER["reply"],
+                    SUPPORT_BOT_KEY: True,
+                    SCREEN_KEY: "settings",
+                    DESTINATION_KEY: "/?left=settings",
+                }
+            ],
+        )
+        self.assertEqual(
+            self._requests_for(room),
+            [
+                {
+                    "user_id": user_id,
+                    "room_id": room,
+                    "event_id": event_id,
+                    "text": "How do I change my language?",
+                    "request_person": False,
+                    "l1": "es",
+                }
+            ],
+        )
+        # A person can find the chat among Support's direct chats.
+        direct = self._call(
+            "GET",
+            f"/user/{quote(SUPPORT)}/account_data/m.direct",
+            self.support_token,
+        )
+        self.assertIn(room, direct[user_id])
+
+    async def test_report_is_passed_through(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        report = {"screen": "practice", "l1": "fr", "sentry_event_id": "abc"}
+
+        self._send(
+            room,
+            token,
+            msgtype="m.image",
+            body="This button does nothing",
+            filename="screen.png",
+            url="mxc://my.domain.name/x",
+            **{REPORT_KEY: report},
+        )
+
+        self._wait_for_posts(room, token, 1)
+        request = self._requests_for(room)[0]
+        self.assertEqual(request["report"], report)
+        self.assertEqual(request["text"], "This button does nothing")
+        self.assertEqual(request["l1"], "fr")
+
+    async def test_a_slow_handler_does_not_slow_the_message(self) -> None:
+        """Synapse answers the sender before it runs the hook, but the message
+        reaches nobody's /sync until the hook returns, so both are timed."""
+        await self._ready()
+        _, token, room = await self._chat()
+        self._send(room, token, body="hello")
+        self._wait_for_posts(room, token, 1)
+        self.choreo.delay_seconds = 3.0
+        since = self._sync(token)["next_batch"]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # Already waiting when the message is sent, as an open app is: a
+            # request made afterwards would read the stored event at once.
+            waiting = pool.submit(self._sync, token, since)
+            time.sleep(0.5)
+            start = time.monotonic()
+            event_id = self._send(room, token, body="hello again")
+            sent = time.monotonic() - start
+            answer = waiting.result(timeout=15)
+            delivered = time.monotonic() - start
+        self.assertIn(event_id, self._sync_ids(answer, room))
+
+        print(
+            f"\nhandler held 3000 ms: sent in {sent * 1000:.0f} ms, "
+            f"delivered in {delivered * 1000:.0f} ms"
+        )
+        self.assertLess(sent, 1.0)
+        self.assertLess(delivered, 1.0)
+        self._wait_for_posts(room, token, 2)
+
+    def _sync(self, token: str, since: Optional[str] = None) -> Any:
+        query = f"?timeout=10000&since={since}" if since else "?timeout=0"
+        return self._call("GET", f"/sync{query}", token)
+
+    @staticmethod
+    def _sync_ids(answer: Any, room: str) -> List[str]:
+        joined = answer.get("rooms", {}).get("join", {}).get(room, {})
+        return [e["event_id"] for e in joined.get("timeline", {}).get("events", [])]
+
+    async def test_failed_handler_is_reported_and_the_user_is_told(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        self.choreo.status = 503
+
+        self._send(room, token, body="Is my subscription active?")
+
+        posts = self._wait_for_posts(room, token, 1)
+        self.assertIn(EMAIL, posts[0]["body"])
+        self.assertNotIn(ANSWER["reply"], posts[0]["body"])
+        log = "\n".join(self.server_log())
+        self.assertIn("support bot handler_failed", log)
+        self.assertNotIn("Is my subscription active?", log)
+
+    async def test_unmade_ping_is_not_announced_and_does_not_quiet(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        self.choreo.answer = {
+            **ANSWER,
+            "reply": "I have told the team.",
+            "escalate": True,
+            "escalation_reason": "Asked for a person",
+        }
+
+        self._send(room, token, body="A person", **{REQUEST_PERSON_KEY: True})
+        posts = self._wait_for_posts(room, token, 1)
+
+        self.assertTrue(self._requests_for(room)[0]["request_person"])
+        self.assertIn(EMAIL, posts[0]["body"])
+        self.assertNotIn("told the team", posts[0]["body"])
+        self.assertNotIn(ESCALATED_KEY, posts[0])
+        self.choreo.reset()
+        self._send(room, token, body="And another thing")
+        self.assertEqual(
+            self._wait_for_posts(room, token, 2)[1]["body"], ANSWER["reply"]
+        )
+
+    async def test_quiet_after_an_escalation_until_a_day_of_silence(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        self._send(room, token, body="Hello")
+        self._wait_for_posts(room, token, 1)
+        # As the bot posts it once the team was told.
+        self._send(
+            room,
+            self.support_token,
+            body="A person will answer here.",
+            **{SUPPORT_BOT_KEY: True, ESCALATED_KEY: True},
+        )
+        asked = len(self._requests_for(room))
+
+        self._send(room, token, body="Thanks")
+        self._send(room, token, body="Hello?", **{REQUEST_PERSON_KEY: True})
+        # A report is still handed over to be kept, and still not answered.
+        self._send(room, token, body="Look", **{REPORT_KEY: {"screen": "practice"}})
+        self._wait(lambda: len(self._requests_for(room)) > asked, "the report")
+        self.assertEqual(len(self._requests_for(room)), asked + 1)
+
+        self._age_messages(room, 25)
+        self._send(room, token, body="A new question")
+        posts = self._wait_for_posts(room, token, 3)
+        self.assertEqual(len(posts), 3)
+        self.assertEqual(self._requests_for(room)[-1]["text"], "A new question")
+
+    async def test_a_person_answering_as_support_is_left_to_it(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        self._send(room, token, body="Hello")
+        self._wait_for_posts(room, token, 1)
+        asked = len(self._requests_for(room))
+
+        # Keys on a message from Support never trigger the bot.
+        self._send(
+            room,
+            self.support_token,
+            body="Hi, this is Ana",
+            **{REQUEST_PERSON_KEY: True, REPORT_KEY: {"screen": "x"}},
+        )
+        self._send(room, token, body="Hi Ana")
+        # The control still works: the team was never told. Messages are taken
+        # in order, so this one arriving shows the one before was left alone.
+        self._send(room, token, body="A person", **{REQUEST_PERSON_KEY: True})
+        self._wait(lambda: len(self._requests_for(room)) > asked, "the request")
+        self.assertEqual(
+            [r["text"] for r in self._requests_for(room)[asked:]], ["A person"]
+        )
+
+    async def test_other_rooms_are_left_alone(self) -> None:
+        await self._ready()
+        friend, friend_token = await self.new_user("friend")
+        _, token, group = await self._chat("host", invite=(SUPPORT, friend))
+        _, other_token, chat = await self._chat("asker")
+
+        self._send(group, token, body="Hello all")
+        self._send(chat, other_token, msgtype="m.notice", body="automated")
+        self._send(chat, other_token, body="A question")
+
+        self._wait_for_posts(chat, other_token, 1)
+        self.assertEqual(self._requests_for(group), [])
+        self.assertEqual([r["text"] for r in self._requests_for(chat)], ["A question"])

@@ -267,6 +267,14 @@ class PangeaChatConfig:
         NAME_CHECKS_DEFAULT_NAMES_CHECK_TIMEOUT_SECONDS
     )
 
+    # --- support_bot config (pangeachat/.github#1197) ---
+    # The Support account. The bot answers its direct chats, as it. Unset, the
+    # bot is off: turning it on is a rollout decision (deploy-note). Uses
+    # moderation's choreo_base_url and choreo_access_token.
+    support_bot_user_id: Optional[str] = None
+    # Given to a user when the bot has no answer or the team was not reached.
+    support_bot_email: str = "support@pangea.chat"
+
     # --- blocked_join_gate config ---
     # Refuse knocks/joins from users every room admin has blocked. Off switch
     # only; the rule itself is fixed by design.

@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 
 from synapse.events import EventBase
 from synapse.module_api import ModuleApi
+from synapse.types import UserID
 
 from synapse_pangea_chat.activity_session_previews import ActivitySessionPreviews
 from synapse_pangea_chat.activity_usage import register_activity_usage
@@ -158,6 +159,7 @@ from synapse_pangea_chat.student_invitations.rooms import (
     ModuleCourseAdmins,
     ModuleCourseRooms,
 )
+from synapse_pangea_chat.support_bot import SupportBot
 from synapse_pangea_chat.unread_counts import UnreadCounts
 from synapse_pangea_chat.user_activity import (
     CourseActivities,
@@ -169,6 +171,8 @@ from synapse_pangea_chat.user_activity import (
 from synapse_pangea_chat.user_directory_search import UserDirectorySearch
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat")
+
+_SUPPORT_BOT_CONFIG_KEYS = frozenset({"user_id", "email"})
 
 # Every key the `moderation` config block accepts. The retired regex key is in
 # the set on purpose: it has its own migration error, which says what to write
@@ -876,6 +880,16 @@ class PangeaChat:
             path="/_synapse/client/pangea/v1/ensure_direct_message",
             resource=self.ensure_direct_message_resource,
         )
+
+        # --- Support bot ---
+        # Answers a user's direct chat with the Support account.
+        self.support_bot: Optional[SupportBot] = None
+        if config.support_bot_user_id is not None:
+            self.support_bot = SupportBot(
+                api,
+                config,
+                self.ensure_direct_message_resource._ensure_direct_entry,
+            )
 
         # --- Blocked Join Gate ---
         if config.blocked_join_gate_enabled:
@@ -1985,6 +1999,45 @@ class PangeaChat:
                 moderation_choreo_base_url
             )
 
+        # --- support_bot config ---
+        support_bot = config.get("support_bot") or {}
+        if not isinstance(support_bot, dict):
+            raise ValueError('Config "support_bot" must be an object')
+        unknown_support_keys = sorted(
+            str(key) for key in support_bot if key not in _SUPPORT_BOT_CONFIG_KEYS
+        )
+        if unknown_support_keys:
+            raise ValueError(
+                f'Config "support_bot" has unknown keys {unknown_support_keys}; '
+                f"known keys are {sorted(_SUPPORT_BOT_CONFIG_KEYS)}"
+            )
+        support_bot_user_id = support_bot.get("user_id")
+        support_bot_email = support_bot.get("email", "support@pangea.chat")
+        if not isinstance(support_bot_email, str) or "@" not in support_bot_email:
+            raise ValueError('Config "support_bot.email" must be an email address')
+        if support_bot and support_bot_user_id is None:
+            raise ValueError('Config "support_bot.user_id" is required')
+        if support_bot_user_id is not None:
+            if not isinstance(support_bot_user_id, str) or not UserID.is_valid(
+                support_bot_user_id
+            ):
+                raise ValueError('Config "support_bot.user_id" must be a Matrix ID')
+            # The bot calls the choreographer as chat moderation does; refuse a
+            # half-configured one at startup rather than failing every user.
+            if (
+                not isinstance(moderation_choreo_base_url, str)
+                or not moderation_choreo_base_url.strip()
+                or not isinstance(moderation_choreo_access_token, str)
+                or not moderation_choreo_access_token.strip()
+            ):
+                raise ValueError(
+                    'Config "support_bot" needs moderation.choreo_base_url and '
+                    "moderation.choreo_access_token"
+                )
+            moderation_choreo_base_url = _validate_choreo_base_url(
+                moderation_choreo_base_url
+            )
+
         student_invitation_rate_limits = parse_rate_limits(config)
 
         # --- lti config ---
@@ -2001,6 +2054,8 @@ class PangeaChat:
 
         return PangeaChatConfig(
             student_invitation_rate_limits=student_invitation_rate_limits,
+            support_bot_user_id=support_bot_user_id,
+            support_bot_email=support_bot_email,
             lti=lti_settings,
             lti_config_error=lti_config_error,
             public_courses_burst_duration_seconds=public_courses_burst_duration_seconds,

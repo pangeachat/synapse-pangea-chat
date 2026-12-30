@@ -1,0 +1,101 @@
+"""The support handler's answer to one message, from the choreographer.
+
+Same exchange as chat moderation (deadline over the whole call, bounded body,
+nothing of the response in an exception), on another route.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Mapping, Optional
+
+import attr
+
+from synapse_pangea_chat.moderation.choreo_client import (
+    KIND_SHAPE,
+    ModerationCheckError,
+    _exchange,
+)
+from synapse_pangea_chat.moderation.log_safety import _severed
+
+SUPPORT_PATH = "/choreo/support"
+
+#: The handler reads the docs and writes an answer with a model, so it needs
+#: longer than a moderation verdict. Nobody's send waits on it.
+REQUEST_TIMEOUT_SECONDS = 60.0
+
+
+@attr.s(auto_attribs=True, frozen=True, slots=True)
+class SupportAnswer:
+    reply: str
+    escalate: bool
+    #: One line for the team, without message text. Set when ``escalate`` is.
+    escalation_reason: Optional[str] = None
+    screen: Optional[str] = None
+    destination_path: Optional[str] = None
+
+
+async def ask_support(
+    payload: Mapping[str, Any],
+    base_url: str,
+    access_token: str,
+    *,
+    agent: Any,
+    clock: Any,
+    timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
+) -> SupportAnswer:
+    """Raises ModerationCheckError on any transport, HTTP, decode or shape
+    failure: there is no answer then, and the caller must not invent one."""
+    try:
+        return _validated(
+            await _exchange(
+                dict(payload),
+                base_url,
+                access_token,
+                agent,
+                clock,
+                timeout_seconds,
+                batched=False,
+                path=SUPPORT_PATH,
+            )
+        )
+    except ModerationCheckError as error:
+        _severed(error)
+        raise
+
+
+def _validated(result: Any) -> SupportAnswer:
+    if not isinstance(result, dict):
+        raise ModerationCheckError("support returned a non-object", KIND_SHAPE)
+    reply = result.get("reply")
+    if not isinstance(reply, str) or not reply.strip():
+        raise ModerationCheckError("support returned no reply", KIND_SHAPE)
+    escalate = result.get("escalate")
+    if not isinstance(escalate, bool):
+        raise ModerationCheckError("support did not say if it escalates", KIND_SHAPE)
+    reason = _text(result, "escalation_reason")
+    if escalate and reason is None:
+        raise ModerationCheckError("support escalated without a reason", KIND_SHAPE)
+    screen = _text(result, "screen")
+    path = _text(result, "destination_path")
+    # An app path only: "//host" is another site to a browser.
+    if path is not None and (not path.startswith("/") or path.startswith("//")):
+        raise ModerationCheckError("support returned no app path", KIND_SHAPE)
+    if (screen is None) != (path is None):
+        raise ModerationCheckError("support returned half a button", KIND_SHAPE)
+    return SupportAnswer(
+        reply=reply,
+        escalate=escalate,
+        escalation_reason=" ".join(reason.split()) if reason else None,
+        screen=screen,
+        destination_path=path,
+    )
+
+
+def _text(result: Dict[str, Any], key: str) -> Optional[str]:
+    """An optional string; empty is the same as absent."""
+    value = result.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ModerationCheckError(f"support returned a bad {key}", KIND_SHAPE)
+    return value.strip() or None
