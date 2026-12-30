@@ -49,7 +49,7 @@ async def quiet_state(
     later_ms = now_ms
     before = 2**62
     while True:
-        rows = await _page(store, room_id, before)
+        rows = await message_page(store, room_id, before)
         unbroken: List[_Row] = []
         silence_found = False
         for row in rows:
@@ -72,7 +72,7 @@ async def quiet_state(
         before = rows[-1][3]
 
 
-async def _page(store: Any, room_id: str, before: int) -> List[_Row]:
+async def message_page(store: Any, room_id: str, before: int) -> List[_Row]:
     def _read(txn: Any) -> List[_Row]:
         txn.execute(_MESSAGES_SQL, (room_id, before, _PAGE))
         return [(r[0], r[1], int(r[2]), int(r[3])) for r in txn.fetchall()]

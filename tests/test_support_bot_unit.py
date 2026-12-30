@@ -12,6 +12,7 @@ from synapse_pangea_chat.moderation.choreo_client import (
 )
 from synapse_pangea_chat.support_bot import support_bot as module
 from synapse_pangea_chat.support_bot.choreo import SupportAnswer, _validated
+from synapse_pangea_chat.support_bot.history import message_text, recent_messages
 from synapse_pangea_chat.support_bot.keys import (
     ESCALATED_KEY,
     REPORT_KEY,
@@ -23,7 +24,7 @@ from synapse_pangea_chat.support_bot.quiet import (
     Quiet,
     quiet_state,
 )
-from synapse_pangea_chat.support_bot.support_bot import SupportBot, message_text
+from synapse_pangea_chat.support_bot.support_bot import SupportBot
 
 SUPPORT = "@support:test"
 USER = "@ana:test"
@@ -110,6 +111,49 @@ class TestQuietState(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class TestHistory(unittest.IsolatedAsyncioTestCase):
+    async def _history(self, *messages: Any, asked: int) -> List[Tuple[str, str]]:
+        found = await recent_messages(
+            FakeStore(list(messages)), ROOM, SUPPORT, USER, f"${asked}", NOW
+        )
+        self.assertTrue(all(set(m) == {"role", "text"} for m in found))
+        return [(m["role"], m["text"]) for m in found]
+
+    async def test_what_led_to_the_message_oldest_first(self) -> None:
+        said = {"msgtype": "m.text", "body": "How?"}
+        self.assertEqual(
+            await self._history(
+                (USER, 25, {"body": "yesterday"}),
+                (USER, 3, {"body": "My report", REPORT_KEY: {"screen": "x"}}),
+                (SUPPORT, 2, {**BOT, "body": "Open Settings."}),
+                (USER, 0, said),
+                (SUPPORT, 0, {"body": "afterwards"}),
+                asked=3,
+            ),
+            [("user", "My report"), ("support", "Open Settings.")],
+        )
+        self.assertEqual(await self._history((USER, 0, said), asked=0), [])
+
+    async def test_only_words_and_only_theirs(self) -> None:
+        edit = {"body": "* x", "m.relates_to": {"rel_type": "m.replace"}}
+        self.assertEqual(
+            await self._history(
+                (USER, 1, {"msgtype": "m.image", "body": "a.png"}),
+                (USER, 1, {}),
+                (USER, 1, edit),
+                ("@other:test", 1, {"body": "someone else"}),
+                (USER, 0, {"body": "now"}),
+                asked=4,
+            ),
+            [],
+        )
+
+    async def test_at_most_six_and_the_latest(self) -> None:
+        chatter: List[Any] = [(USER, 1, {"body": str(n)}) for n in range(9)]
+        found = await self._history(*chatter, asked=8)
+        self.assertEqual([text for _, text in found], ["2", "3", "4", "5", "6", "7"])
+
+
 def _event(**content: Any) -> Any:
     return SimpleNamespace(
         type="m.room.message",
@@ -130,6 +174,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.api.update_room_membership = AsyncMock()
         self.api.account_data_manager.get_global = AsyncMock(return_value=None)
         self.quiet = self._patch("quiet_state", AsyncMock(return_value=Quiet.NO))
+        self.history = self._patch("recent_messages", AsyncMock(return_value=[]))
         self.ask = self._patch("ask_support", AsyncMock())
         self.sentry = self._patch("capture_message", MagicMock())
         self.proxy_guard = self._patch("assert_no_proxy_in_front_of", MagicMock())
@@ -185,6 +230,16 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
             await self.bot._answer(_event())
             self.assertIsNone(self._posted())
+
+    async def test_history_is_sent_only_when_there_is_some(self) -> None:
+        self.ask.return_value = SupportAnswer("Hi", False)
+        await self.bot._answer(_event())
+        self.assertNotIn("history", self.ask.await_args.args[0])
+        self.history.return_value = [{"role": "user", "text": "Hello"}]
+        await self.bot._answer(_event())
+        self.assertEqual(
+            self.ask.await_args.args[0]["history"], self.history.return_value
+        )
 
     async def test_a_report_during_quiet_is_only_saved(self) -> None:
         self.ask.return_value = None
@@ -287,7 +342,7 @@ class TestAnswerShape(unittest.TestCase):
             )
 
     def test_anything_else_is_no_answer(self) -> None:
-        for bad in (
+        answers: List[Any] = [
             [],
             {},
             {**self.GOOD, "reply": " "},
@@ -298,7 +353,8 @@ class TestAnswerShape(unittest.TestCase):
             {**self.GOOD, "screen": "settings"},
             {**self.GOOD, "screen": "s", "destination_path": "https://evil.test"},
             {**self.GOOD, "screen": "s", "destination_path": "//evil.test"},
-        ):
+        ]
+        for bad in answers:
             with self.assertRaises(ModerationCheckError, msg=str(bad)):
                 _validated(bad)
 

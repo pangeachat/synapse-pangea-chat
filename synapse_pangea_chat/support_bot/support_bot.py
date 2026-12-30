@@ -37,6 +37,12 @@ from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
 from synapse_pangea_chat.moderation.log_safety import error_site
 from synapse_pangea_chat.sentry_capture import capture_message
 from synapse_pangea_chat.support_bot.choreo import SupportAnswer, ask_support
+from synapse_pangea_chat.support_bot.history import (
+    MEDIA_TYPES,
+    is_edit,
+    message_text,
+    recent_messages,
+)
 from synapse_pangea_chat.support_bot.keys import (
     DESTINATION_KEY,
     ESCALATED_KEY,
@@ -49,12 +55,9 @@ from synapse_pangea_chat.support_bot.quiet import Quiet, quiet_state
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat.support_bot")
 
-#: Message types whose body is a caption only when it differs from the file's
-#: name (Matrix media captions).
-_MEDIA_TYPES = frozenset({"m.image", "m.video", "m.audio", "m.file"})
 #: What a person sends. Leaves out ``m.notice``, which is for automated
 #: messages, so two bots never answer each other.
-_ANSWERED_TYPES = _MEDIA_TYPES | {"m.text", "m.emote"}
+_ANSWERED_TYPES = MEDIA_TYPES | {"m.text", "m.emote"}
 
 #: How many handled event ids are remembered.
 _HANDLED_MAX = 1000
@@ -142,11 +145,8 @@ class SupportBot:
             return False
         if event.content.get("msgtype") not in _ANSWERED_TYPES:
             return False
-        relation = event.content.get("m.relates_to")
         # An edit is not a new question.
-        return not (
-            isinstance(relation, Mapping) and relation.get("rel_type") == "m.replace"
-        )
+        return not is_edit(event.content)
 
     def _is_two_person_chat(self, sender: str, state: StateMap[EventBase]) -> bool:
         """Only the sender and Support are in the room or invited to it."""
@@ -193,6 +193,16 @@ class SupportBot:
             if "report" in request:
                 await self._ask(event, {**request, "quiet": True})
             return
+        history = await recent_messages(
+            self._store,
+            event.room_id,
+            self._support,
+            event.sender,
+            event.event_id,
+            event.origin_server_ts,
+        )
+        if history:
+            request["history"] = history
         answer = await self._ask(event, request)
         reached = answer is not None and answer.team_reached is True
         # A person may have written while the handler was working. A reply that
@@ -341,15 +351,3 @@ def _button(answer: SupportAnswer) -> Dict[str, Any]:
     if answer.destination_path is None:
         return {}
     return {SCREEN_KEY: answer.screen, DESTINATION_KEY: answer.destination_path}
-
-
-def message_text(content: Mapping[str, Any]) -> str:
-    """The user's words: "" for a file, picture or voice message without any."""
-    body = content.get("body")
-    if not isinstance(body, str):
-        return ""
-    if content.get("msgtype") in _MEDIA_TYPES:
-        filename = content.get("filename")
-        if not isinstance(filename, str) or filename == body:
-            return ""
-    return body.strip()

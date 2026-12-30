@@ -294,6 +294,13 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertEqual(
             self._wait_for_posts(room, token, 2)[1]["body"], ANSWER["reply"]
         )
+        self.assertEqual(
+            self._requests_for(room)[-1]["history"],
+            [
+                {"role": "user", "text": "A person"},
+                {"role": "support", "text": "I could not reach the team."},
+            ],
+        )
 
     async def test_quiet_after_an_escalation_until_a_day_of_silence(self) -> None:
         await self._ready()
