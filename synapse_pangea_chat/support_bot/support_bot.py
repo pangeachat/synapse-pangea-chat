@@ -188,9 +188,10 @@ class SupportBot:
     async def _answer(self, event: EventBase) -> None:
         request = await self._request(event)
         if await self._leaves_it_to_a_person(event, request):
-            # A report is kept whatever the bot does, and the handler keeps it.
+            # The handler keeps every report. ``quiet``: only save it, with no
+            # ping and no reply, because a person is already in this chat.
             if "report" in request:
-                await self._ask(event, request)
+                await self._ask(event, {**request, "quiet": True})
             return
         answer = await self._ask(event, request)
         reached = answer is not None and answer.team_reached is True
@@ -258,7 +259,8 @@ class SupportBot:
     async def _ask(
         self, event: EventBase, request: Mapping[str, Any]
     ) -> Optional[SupportAnswer]:
-        """The handler's answer; None, reported, when it gave none."""
+        """The handler's answer. None when it failed, which is reported, or
+        when the request is ``quiet``."""
         try:
             return await ask_support(
                 request,

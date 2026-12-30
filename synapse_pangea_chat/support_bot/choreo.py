@@ -43,22 +43,22 @@ async def ask_support(
     agent: Any,
     clock: Any,
     timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
-) -> SupportAnswer:
-    """Raises ModerationCheckError on any transport, HTTP, decode or shape
+) -> Optional[SupportAnswer]:
+    """None when the request is ``quiet``. Raises ModerationCheckError on any transport, HTTP, decode or shape
     failure: there is no answer then, and the caller must not invent one."""
     try:
-        return _validated(
-            await _exchange(
-                dict(payload),
-                base_url,
-                access_token,
-                agent,
-                clock,
-                timeout_seconds,
-                batched=False,
-                path=SUPPORT_PATH,
-            )
+        result = await _exchange(
+            dict(payload),
+            base_url,
+            access_token,
+            agent,
+            clock,
+            timeout_seconds,
+            batched=False,
+            path=SUPPORT_PATH,
         )
+        # Asked only to save a report: there is no reply to check.
+        return None if payload.get("quiet") is True else _validated(result)
     except ModerationCheckError as error:
         _severed(error)
         raise

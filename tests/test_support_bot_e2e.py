@@ -314,15 +314,21 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self._send(room, token, body="Thanks")
         self._send(room, token, body="Hello?", **{REQUEST_PERSON_KEY: True})
         # A report is still handed over to be kept, and still not answered.
+        # The handler has no reply to give for it.
+        self.choreo.answer = {"reply": None, "escalate": False}
         self._send(room, token, body="Look", **{REPORT_KEY: {"screen": "practice"}})
         self._wait(lambda: len(self._requests_for(room)) > asked, "the report")
         self.assertEqual(len(self._requests_for(room)), asked + 1)
+        self.assertIs(self._requests_for(room)[-1]["quiet"], True)
+        self.choreo.answer = dict(ANSWER)
 
         self._age_messages(room, 25)
         self._send(room, token, body="A new question")
         posts = self._wait_for_posts(room, token, 2)
         self.assertEqual(len(posts), 2)
         self.assertEqual(self._requests_for(room)[-1]["text"], "A new question")
+        self.assertNotIn("quiet", self._requests_for(room)[-1])
+        self.assertNotIn("handler_failed", "\n".join(self.server_log()))
 
     async def test_a_person_answering_as_support_is_left_to_it(self) -> None:
         await self._ready()

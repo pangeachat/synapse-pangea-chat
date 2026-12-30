@@ -12,7 +12,11 @@ from synapse_pangea_chat.moderation.choreo_client import (
 )
 from synapse_pangea_chat.support_bot import support_bot as module
 from synapse_pangea_chat.support_bot.choreo import SupportAnswer, _validated
-from synapse_pangea_chat.support_bot.keys import ESCALATED_KEY, SUPPORT_BOT_KEY
+from synapse_pangea_chat.support_bot.keys import (
+    ESCALATED_KEY,
+    REPORT_KEY,
+    SUPPORT_BOT_KEY,
+)
 from synapse_pangea_chat.support_bot.quiet import (
     _PAGE,
     QUIET_MS,
@@ -180,6 +184,17 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             self.ask.side_effect = None if answer else ModerationCheckError("down")
             self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
             await self.bot._answer(_event())
+            self.assertIsNone(self._posted())
+
+    async def test_a_report_during_quiet_is_only_saved(self) -> None:
+        self.ask.return_value = None
+        for quiet in (Quiet.ESCALATED, Quiet.PERSON):
+            self.ask.reset_mock()
+            self.quiet.return_value = quiet
+            await self.bot._answer(_event(**{REPORT_KEY: {"screen": "practice"}}))
+            self.assertIs(self.ask.await_args.args[0]["quiet"], True)
+            await self.bot._answer(_event())
+            self.ask.assert_awaited_once()
             self.assertIsNone(self._posted())
 
     async def test_a_ping_that_was_made_is_recorded_whoever_wrote_meanwhile(
