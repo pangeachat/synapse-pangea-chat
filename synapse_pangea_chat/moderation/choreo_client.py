@@ -90,9 +90,15 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
 import attr
 from synapse.logging.context import PreserveLoggingContext, make_deferred_yieldable
 from twisted.internet import defer
+from twisted.internet.error import ConnectError, DNSLookupError
 from twisted.internet.protocol import Protocol, connectionDone
 from twisted.python.failure import Failure
-from twisted.web.client import PotentialDataLoss, ResponseDone
+from twisted.web.client import (
+    PotentialDataLoss,
+    RequestTransmissionFailed,
+    ResponseDone,
+    ResponseNeverReceived,
+)
 from twisted.web.http_headers import Headers
 
 from synapse_pangea_chat.moderation.compat import (
@@ -364,6 +370,19 @@ class BatchVerdicts:
     confirmed: List[bool]
 
 
+#: The gateway could not get an answer from the service, or the service is not
+#: ready. A plain 500 is the service failing on this request.
+_BRIEFLY_UNAVAILABLE_STATUSES = frozenset({502, 503, 504})
+
+#: No connection was made, or it was lost before any response.
+_NO_RESPONSE_ERRORS = (
+    ConnectError,
+    DNSLookupError,
+    RequestTransmissionFailed,
+    ResponseNeverReceived,
+)
+
+
 class ModerationCheckError(Exception):
     """The moderation service could not produce a verdict.
 
@@ -380,13 +399,20 @@ class ModerationCheckError(Exception):
     it. It is a fixed vocabulary rather than anything derived from the
     response, so it can be used as a metric label and read by the breaker
     without carrying a single byte the service chose.
+
+    `retryable` says the service could not be reached or was briefly
+    unavailable, so the same request may work in a moment. Never set for a
+    timeout of ours, when the service may still be working on the request.
     """
 
-    def __init__(self, message: str, kind: str = KIND_TRANSPORT) -> None:
+    def __init__(
+        self, message: str, kind: str = KIND_TRANSPORT, *, retryable: bool = False
+    ) -> None:
         super().__init__(message)
         if kind not in FAILURE_KINDS:
             raise ValueError(f"unknown moderation failure kind {kind!r}")
         self.kind = kind
+        self.retryable = retryable
 
 
 class _BoundedBody(Protocol):
@@ -927,6 +953,7 @@ async def _exchange(
             raise ModerationCheckError(
                 f"moderation endpoint returned {response.code}",
                 kind,
+                retryable=response.code in _BRIEFLY_UNAVAILABLE_STATUSES,
             )
         # The body read needs its own deadline, and this is not a
         # belt-and-braces second one. The request deferred fires as soon as the
@@ -961,6 +988,7 @@ async def _exchange(
         raise ModerationCheckError(
             f"moderation request failed: {type(e).__name__}",
             KIND_TIMEOUT if timed_out[0] else _transport_kind(e),
+            retryable=not timed_out[0] and isinstance(e, _NO_RESPONSE_ERRORS),
         ) from None
 
     if response.code >= 400:

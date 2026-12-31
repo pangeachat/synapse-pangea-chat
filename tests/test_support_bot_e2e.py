@@ -367,8 +367,23 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertIn(EMAIL, posts[0]["body"])
         self.assertNotIn(ANSWER["reply"], posts[0]["body"])
         log = "\n".join(self.server_log())
+        self.assertEqual(len(self._requests_for(room)), 2)
+        self.assertIn("support bot asks again", log)
         self.assertIn("support bot handler_failed", log)
         self.assertNotIn("Is my subscription active?", log)
+
+    async def test_a_handler_that_was_briefly_away_is_asked_again(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        self.choreo.next_statuses = [503]
+
+        self._send(room, token, body="how does this app work?")
+
+        posts = self._wait_for_posts(room, token, 1)
+        self.assertEqual([p["body"] for p in posts], [ANSWER["reply"]])
+        first, second = self._requests_for(room)
+        self.assertEqual(first, second)
+        self.assertNotIn("support bot handler_failed", "\n".join(self.server_log()))
 
     async def test_an_escalation_that_did_not_reach_the_team_does_not_quiet(
         self,

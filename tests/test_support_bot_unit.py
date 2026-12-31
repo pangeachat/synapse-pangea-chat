@@ -5,18 +5,27 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from twisted.internet import defer
+from twisted.internet.error import ConnectionRefusedError
+from twisted.web.client import ResponseNeverReceived
+
 from synapse_pangea_chat import PangeaChat
 from synapse_pangea_chat.moderation.choreo_client import (
     ModerationCheckError,
     ModerationProxyUnsupportedError,
 )
 from synapse_pangea_chat.support_bot import support_bot as module
-from synapse_pangea_chat.support_bot.choreo import SupportAnswer, _validated
+from synapse_pangea_chat.support_bot.choreo import (
+    SupportAnswer,
+    _validated,
+    ask_support,
+)
 from synapse_pangea_chat.support_bot.history import message_text, recent_messages
 from synapse_pangea_chat.support_bot.keys import (
     ANSWERS_KEY,
     ESCALATED_KEY,
     REPORT_KEY,
+    REQUEST_PERSON_KEY,
     SUPPORT_BOT_KEY,
 )
 from synapse_pangea_chat.support_bot.pictures import (
@@ -323,6 +332,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.redoable = self._patch("redoable_reply", AsyncMock(return_value=None))
         self.sentry = self._patch("capture_message", MagicMock())
         self.proxy_guard = self._patch("assert_no_proxy_in_front_of", MagicMock())
+        self.sleep = self.api._hs.get_clock.return_value.sleep = AsyncMock()
         self.bot = self._bot()
 
     def _patch(self, name: str, double: Any) -> Any:
@@ -375,6 +385,67 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
             await self.bot._answer(_event())
             self.assertIsNone(self._posted())
+
+    async def test_an_unreachable_handler_is_asked_once_more(self) -> None:
+        away = ModerationCheckError("refused", retryable=True)
+        self.ask.side_effect = [away, SupportAnswer("Hi", False)]
+        await self.bot._answer(_event())
+        posted = self._posted()
+        assert posted is not None
+        self.assertEqual(posted["content"]["body"], "Hi")
+        self.assertEqual(self._reasons(), [])
+        self.sleep.assert_awaited_once()
+
+        for errors, asked in (
+            ([away, away], 2),
+            ([away, ModerationCheckError("shape")], 2),
+            ([ModerationCheckError("timeout")], 1),
+        ):
+            self.api.create_and_send_event_into_room.reset_mock()
+            self.sentry.reset_mock()
+            self.ask.reset_mock()
+            self.ask.side_effect = errors
+            await self.bot._answer(_event())
+            posted = self._posted()
+            assert posted is not None
+            self.assertIn("help@example.org", posted["content"]["body"])
+            self.assertEqual(self._reasons(), ["handler_failed"])
+            self.assertEqual(self.ask.await_count, asked)
+
+    async def test_a_person_who_took_over_during_the_wait_stops_the_retry(
+        self,
+    ) -> None:
+        away = ModerationCheckError("refused", retryable=True)
+        self.ask.side_effect = [away]
+        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON, Quiet.PERSON]
+        await self.bot._answer(_event())
+        self.ask.assert_awaited_once()
+
+        # Their report is still saved.
+        self.ask.reset_mock()
+        self.ask.side_effect = [away, SupportAnswer("", False)]
+        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON, Quiet.PERSON]
+        await self.bot._answer(_event(**{REPORT_KEY: {"screen": "practice"}}))
+        self.assertIs(self.ask.await_args.args[0]["quiet"], True)
+
+        self.ask.reset_mock()
+        self.ask.side_effect = [away]
+        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+        await self.bot._redo(self._redo_request())
+        self.ask.assert_awaited_once()
+
+        self.assertIsNone(self._posted())
+        self.assertEqual(self._reasons(), [])
+
+    async def test_a_user_who_asks_for_a_person_is_retried_past_a_person(self) -> None:
+        self.quiet.return_value = Quiet.PERSON
+        self.ask.side_effect = [
+            ModerationCheckError("refused", retryable=True),
+            SupportAnswer("The team was told.", True, True),
+        ]
+        await self.bot._answer(_event(**{REQUEST_PERSON_KEY: True}))
+        self.assertNotIn("quiet", self.ask.await_args.args[0])
+        self.assertIsNotNone(self._posted())
 
     async def test_history_is_sent_only_when_there_is_some(self) -> None:
         self.ask.return_value = SupportAnswer("Hi", False)
@@ -583,6 +654,40 @@ class TestMessageText(unittest.TestCase):
         ]
         for content, text in cases:
             self.assertEqual(message_text(content), text, content)
+
+
+class TestRetryable(unittest.IsolatedAsyncioTestCase):
+    """Which failures of a real exchange may be tried again."""
+
+    async def _retryable(self, outcome: Any) -> bool:
+        agent, clock = MagicMock(), MagicMock()
+        clock.time.return_value = 0.0
+        agent.request.return_value = (
+            defer.fail(outcome)
+            if isinstance(outcome, Exception)
+            else defer.succeed(MagicMock(code=outcome))
+        )
+        with self.assertRaises(ModerationCheckError) as caught:
+            await ask_support(
+                {"text": "hi"}, "https://choreo.test", "t", agent=agent, clock=clock
+            )
+        return caught.exception.retryable
+
+    async def test_only_when_unreachable_or_briefly_unavailable(self) -> None:
+        for outcome, expected in (
+            (ConnectionRefusedError(), True),
+            (ResponseNeverReceived([]), True),
+            (502, True),
+            (503, True),
+            (504, True),
+            (500, False),
+            (401, False),
+            (422, False),
+            (429, False),
+            (RuntimeError(), False),
+        ):
+            with self.subTest(outcome=outcome):
+                self.assertIs(await self._retryable(outcome), expected)
 
 
 class TestAnswerShape(unittest.TestCase):

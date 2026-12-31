@@ -77,6 +77,10 @@ _ANSWERED_TYPES = MEDIA_TYPES | {"m.text", "m.emote"}
 #: How many handled event ids are remembered.
 _HANDLED_MAX = 1000
 
+#: Before asking again when the choreographer could not be reached: long enough
+#: for a restart, short for a user who is waiting.
+_RETRY_AFTER = Duration(seconds=5)
+
 _PROFILE_ACCOUNT_DATA_TYPE = "profile"
 
 #: ``ensure_direct_message``'s additive m.direct write: (user, other, room).
@@ -216,7 +220,9 @@ class SupportBot:
                 await self._ask(event, {**request, "quiet": True})
             return
         await self._add_context(event, request)
-        answer = await self._ask(event, request)
+        answer = await self._ask(
+            event, request, lambda: self._leaves_it_to_a_person(event, request)
+        )
         reached = answer is not None and answer.team_reached is True
         # A person may have written while the handler was working. A reply that
         # says the team was told is still posted: it is the only record of it.
@@ -253,7 +259,7 @@ class SupportBot:
             "rejected_reply": message_text(rejected.content),
             "reason": redo_reason(event.content),
         }
-        answer = await self._ask(question, request)
+        answer = await self._ask(question, request, lambda: self._is_quiet(event))
         if answer is None:
             return
         # As for a first reply: a person may have written meanwhile, but a ping
@@ -349,18 +355,32 @@ class SupportBot:
         return language if isinstance(language, str) else None
 
     async def _ask(
-        self, event: EventBase, request: Mapping[str, Any]
+        self,
+        event: EventBase,
+        request: Mapping[str, Any],
+        stay_out: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> Optional[SupportAnswer]:
         """The handler's answer, with its description of the picture stored in
-        the chat. None when it failed, which is reported."""
+        the chat. None when it failed, which is reported.
+
+        A handler that could not be reached is asked once more. ``stay_out``
+        says whether a person took over the chat during the wait: then there is
+        no second try, except to save a report."""
         try:
-            answer = await ask_support(
-                request,
-                self._choreo_base_url,
-                self._choreo_token,
-                agent=self._api.http_client.agent,
-                clock=self._clock,
-            )
+            try:
+                answer = await self._call(request)
+            except ModerationCheckError as e:
+                if not e.retryable:
+                    raise
+                logger.warning(
+                    "support bot asks again for %s: %s (%s)", event.event_id, e, e.kind
+                )
+                await self._clock.sleep(_RETRY_AFTER)
+                if stay_out is not None and await stay_out():
+                    if "report" not in request or "redo" in request:
+                        return None
+                    request = {**request, "quiet": True}
+                answer = await self._call(request)
         except ModerationCheckError as e:
             self._report("handler_failed", event, e, kind=e.kind)
             return None
@@ -376,6 +396,15 @@ class SupportBot:
                 # The user still gets the reply.
                 self._report("description_not_stored", event, e)
         return answer
+
+    async def _call(self, request: Mapping[str, Any]) -> SupportAnswer:
+        return await ask_support(
+            request,
+            self._choreo_base_url,
+            self._choreo_token,
+            agent=self._api.http_client.agent,
+            clock=self._clock,
+        )
 
     async def _join(self, event: EventBase) -> None:
         """Take the invitation the app sends when a user opens the chat;

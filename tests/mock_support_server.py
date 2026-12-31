@@ -22,6 +22,8 @@ class MockSupportServer:
         self.requests: List[Dict[str, Any]] = []
         self.answer: Dict[str, Any] = dict(ANSWER)
         self.status = 200
+        #: Statuses for the next requests, used up before ``status``.
+        self.next_statuses: List[int] = []
         self.delay_seconds = 0.0
         mock = self
 
@@ -42,6 +44,8 @@ class MockSupportServer:
                     status, answer = 401, {}
                 else:
                     mock.requests.append(body)
+                    if mock.next_statuses:
+                        status = mock.next_statuses.pop(0)
                     time.sleep(mock.delay_seconds)
                 raw = json.dumps(answer).encode("utf-8")
                 self.send_response(status)
@@ -68,6 +72,7 @@ class MockSupportServer:
         self.requests.clear()
         self.answer = dict(ANSWER)
         self.status = 200
+        self.next_statuses = []
         self.delay_seconds = 0.0
 
     def start(self) -> "MockSupportServer":
