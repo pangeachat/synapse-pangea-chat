@@ -19,7 +19,7 @@ The homeserver notices when a user writes in their support chat, asks the choreo
 
 - **What a person writes in a support chat**, meaning a direct chat between one user and Support: text, or a picture, voice message or file, with or without words.
 - **Edits get no new answer**, and neither do messages from other bots, automated notices, or anything the Support account sends.
-- **The bot sees the recent chat.** The last 6 messages with words from the past 24 hours go with each question.
+- **The bot sees the recent chat.** The last 20 messages with words from the past 24 hours go with each question.
 
 ## When the bot stays out
 
