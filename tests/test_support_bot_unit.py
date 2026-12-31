@@ -1,0 +1,663 @@
+from __future__ import annotations
+
+import unittest
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from synapse_pangea_chat import PangeaChat
+from synapse_pangea_chat.moderation.choreo_client import (
+    ModerationCheckError,
+    ModerationProxyUnsupportedError,
+)
+from synapse_pangea_chat.support_bot import support_bot as module
+from synapse_pangea_chat.support_bot.choreo import SupportAnswer, _validated
+from synapse_pangea_chat.support_bot.history import message_text, recent_messages
+from synapse_pangea_chat.support_bot.keys import (
+    ANSWERS_KEY,
+    ESCALATED_KEY,
+    REPORT_KEY,
+    SUPPORT_BOT_KEY,
+)
+from synapse_pangea_chat.support_bot.pictures import (
+    MAX_ENCODED_BYTES,
+    REPRESENTATION_TYPE,
+    PictureUnavailableError,
+    encoded_picture,
+    representation_content,
+)
+from synapse_pangea_chat.support_bot.quiet import (
+    _PAGE,
+    QUIET_MS,
+    Quiet,
+    quiet_state,
+)
+from synapse_pangea_chat.support_bot.redo import REDO_TYPE, redoable_reply
+from synapse_pangea_chat.support_bot.support_bot import SupportBot
+
+SUPPORT = "@support:test"
+USER = "@ana:test"
+ROOM = "!chat:test"
+HOUR = 3_600_000
+NOW = 1_800_000_000_000
+
+BOT = {"body": "x", SUPPORT_BOT_KEY: True}
+ESCALATED = {**BOT, ESCALATED_KEY: True}
+PERSON = {"body": "Hi, this is Ana"}
+
+
+class FakeStore:
+    """Messages as (sender, hours before NOW, content), oldest first, and
+    descriptions as (picture, content of the event that describes it)."""
+
+    def __init__(self, messages: List[Any], described: Tuple[Any, ...] = ()) -> None:
+        self._rows = [
+            (f"${i}", sender, NOW - int(ago * HOUR), i)
+            for i, (sender, ago, _) in enumerate(messages)
+        ]
+        self._contents = {f"${i}": m[2] for i, m in enumerate(messages)}
+        self._described = [
+            (picture, f"$d{i}") for i, (picture, _) in enumerate(described)
+        ]
+        self._contents.update({f"$d{i}": d[1] for i, d in enumerate(described)})
+        self.db_pool = SimpleNamespace(runInteraction=self._run)
+
+    async def _run(self, desc: str, func: Any) -> Any:
+        txn = MagicMock()
+        if desc == "pangea_support_bot_pictures":
+            txn.fetchall.return_value = self._described
+            return func(txn)
+
+        def execute(_sql: str, args: Any) -> None:
+            _room, before, limit = args
+            rows = [r for r in reversed(self._rows) if r[3] < before]
+            txn.fetchall.return_value = rows[:limit]
+
+        txn.execute.side_effect = execute
+        return func(txn)
+
+    async def get_events(self, ids: List[str]) -> Dict[str, Any]:
+        return {i: SimpleNamespace(content=self._contents[i]) for i in ids}
+
+
+class TestQuietState(unittest.IsolatedAsyncioTestCase):
+    async def _state(self, *messages: Any) -> Quiet:
+        """The state for a message the user sends at NOW."""
+        store = FakeStore([*messages, (USER, 0, {"body": "now"})])
+        return await quiet_state(store, ROOM, SUPPORT, f"${len(messages)}", NOW)
+
+    async def test_bot_answers_keep_it_talking(self) -> None:
+        self.assertIs(await self._state(), Quiet.NO)
+        self.assertIs(await self._state((USER, 1, {}), (SUPPORT, 1, BOT)), Quiet.NO)
+
+    async def test_escalation_quiets_for_a_day_of_silence(self) -> None:
+        self.assertIs(await self._state((SUPPORT, 23.9, ESCALATED)), Quiet.ESCALATED)
+        self.assertEqual(QUIET_MS, 24 * HOUR)
+        self.assertIs(await self._state((SUPPORT, 24, ESCALATED)), Quiet.NO)
+
+    async def test_a_message_from_either_side_restarts_the_day(self) -> None:
+        self.assertIs(
+            await self._state(
+                (SUPPORT, 60, ESCALATED), (USER, 40, {}), (SUPPORT, 20, PERSON)
+            ),
+            Quiet.ESCALATED,
+        )
+
+    async def test_silence_in_the_past_ended_it(self) -> None:
+        self.assertIs(
+            await self._state(
+                (SUPPORT, 60, ESCALATED), (USER, 10, {}), (SUPPORT, 10, BOT)
+            ),
+            Quiet.NO,
+        )
+
+    async def test_a_person_without_an_escalation(self) -> None:
+        self.assertIs(await self._state((SUPPORT, 5, PERSON)), Quiet.PERSON)
+        self.assertIs(await self._state((SUPPORT, 25, PERSON)), Quiet.NO)
+        # Deleted: nothing left to tell whose it was.
+        self.assertIs(await self._state((SUPPORT, 5, {})), Quiet.NO)
+
+    async def test_an_answer_that_arrived_meanwhile_counts(self) -> None:
+        store = FakeStore([(USER, 0, {"body": "now"}), (SUPPORT, -0.01, PERSON)])
+        self.assertIs(await quiet_state(store, ROOM, SUPPORT, "$0", NOW), Quiet.PERSON)
+
+    async def test_reads_past_one_page(self) -> None:
+        chatter: List[Any] = [(USER, 2, {})] * (_PAGE * 2)
+        self.assertIs(
+            await self._state((SUPPORT, 3, ESCALATED), *chatter), Quiet.ESCALATED
+        )
+
+
+def _edit(target: str, body: str, **keys: Any) -> Dict[str, Any]:
+    return {
+        **BOT,
+        **keys,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": target},
+        "m.new_content": {**BOT, **keys, "body": body},
+    }
+
+
+class TestQuietAfterRedo(unittest.IsolatedAsyncioTestCase):
+    async def test_an_escalated_mark_in_an_edit_counts(self) -> None:
+        for keys, state in (({ESCALATED_KEY: True}, Quiet.ESCALATED), ({}, Quiet.NO)):
+            store = FakeStore(
+                [(SUPPORT, 2, BOT), (SUPPORT, 1, _edit("$0", "y", **keys))]
+            )
+            self.assertIs(await quiet_state(store, ROOM, SUPPORT, "$n", NOW), state)
+
+
+class TestRedoableReply(unittest.IsolatedAsyncioTestCase):
+    async def _allowed(self, *messages: Any, target: str = "$0") -> bool:
+        reply = await redoable_reply(FakeStore(list(messages)), ROOM, SUPPORT, target)
+        self.assertTrue(reply is None or reply.content.get("body") == "x")
+        return reply is not None
+
+    async def test_the_latest_reply_once(self) -> None:
+        reply = (SUPPORT, 1, BOT)
+        self.assertTrue(await self._allowed(reply))
+        self.assertTrue(await self._allowed(reply, (USER, 1, {"body": "Hm"})))
+        self.assertFalse(await self._allowed(reply, (SUPPORT, 0, BOT)))
+        self.assertFalse(await self._allowed(reply, (SUPPORT, 0, _edit("$0", "y"))))
+
+    async def test_never_an_escalation_a_person_or_the_user(self) -> None:
+        self.assertFalse(await self._allowed((SUPPORT, 1, ESCALATED)))
+        self.assertFalse(await self._allowed((SUPPORT, 1, PERSON)))
+        # The user cannot pass their own message off as the bot's.
+        self.assertFalse(await self._allowed((USER, 1, BOT)))
+        self.assertFalse(await self._allowed((SUPPORT, 1, {})))
+
+    async def test_a_reply_further_back_than_a_page_is_found(self) -> None:
+        chatter = [(USER, 1, {"body": "x"})] * (_PAGE + 5)
+        self.assertTrue(await self._allowed((SUPPORT, 1, BOT), *chatter))
+
+
+class TestPicture(unittest.IsolatedAsyncioTestCase):
+    async def _reason(self, url: Any, media: Any = None) -> str:
+        api = MagicMock(server_name="test")
+        store = SimpleNamespace(get_local_media=AsyncMock(return_value=media))
+        with self.assertRaises(PictureUnavailableError) as caught:
+            await encoded_picture(api, store, url)
+        return caught.exception.reason
+
+    async def test_why_a_picture_is_left_out(self) -> None:
+        def media(length: Optional[int], by: Optional[str] = None) -> Any:
+            return SimpleNamespace(media_length=length, quarantined_by=by)
+
+        self.assertEqual(await self._reason(None), "picture_bad_address")
+        self.assertEqual(await self._reason("mxc://other/a"), "picture_not_local")
+        self.assertEqual(await self._reason("mxc://test/a"), "picture_missing")
+        for gone in (media(None), media(5, "@admin:test")):
+            self.assertEqual(
+                await self._reason("mxc://test/a", gone), "picture_missing"
+            )
+        # Base64 is a third longer than the file.
+        largest = MAX_ENCODED_BYTES // 4 * 3
+        self.assertEqual(
+            await self._reason("mxc://test/a", media(largest + 1)), "picture_too_large"
+        )
+
+
+class TestHistory(unittest.IsolatedAsyncioTestCase):
+    async def _history(self, *messages: Any, asked: int) -> List[Tuple[str, str]]:
+        found = await recent_messages(
+            FakeStore(list(messages)), ROOM, SUPPORT, USER, f"${asked}", NOW
+        )
+        self.assertTrue(all(set(m) == {"role", "text"} for m in found))
+        return [(m["role"], m["text"]) for m in found]
+
+    async def test_what_led_to_the_message_oldest_first(self) -> None:
+        said = {"msgtype": "m.text", "body": "How?"}
+        self.assertEqual(
+            await self._history(
+                (USER, 25, {"body": "yesterday"}),
+                (USER, 3, {"body": "My report", REPORT_KEY: {"screen": "x"}}),
+                (SUPPORT, 2, {**BOT, "body": "Open Settings."}),
+                (USER, 0, said),
+                (SUPPORT, 0, {"body": "afterwards"}),
+                asked=3,
+            ),
+            [("user", "My report"), ("support", "Open Settings.")],
+        )
+        self.assertEqual(await self._history((USER, 0, said), asked=0), [])
+
+    async def test_only_words_and_only_theirs(self) -> None:
+        edit = {"body": "* x", "m.relates_to": {"rel_type": "m.replace"}}
+        self.assertEqual(
+            await self._history(
+                (USER, 1, {"msgtype": "m.image", "body": "a.png"}),
+                (USER, 1, {}),
+                (USER, 1, edit),
+                ("@other:test", 1, {"body": "someone else"}),
+                (USER, 0, {"body": "now"}),
+                asked=4,
+            ),
+            [],
+        )
+
+    async def test_a_picture_with_a_description_needs_no_words(self) -> None:
+        picture = {"msgtype": "m.image", "body": "a.png"}
+        captioned = {**picture, "body": "Look", "filename": "a.png"}
+        described = ("$0", representation_content("$0", "A settings page."))
+        # The latest of two is the one that counts.
+        for_captioned = [
+            ("$2", representation_content("$2", text)) for text in ("Old", "A map.")
+        ]
+        found = await recent_messages(
+            FakeStore(
+                [
+                    (USER, 1, picture),
+                    (USER, 1, picture),
+                    (USER, 1, captioned),
+                    (USER, 0, {"body": "now"}),
+                ],
+                (described, *for_captioned),
+            ),
+            ROOM,
+            SUPPORT,
+            USER,
+            "$3",
+            NOW,
+        )
+        self.assertEqual(
+            found,
+            [
+                {"role": "user", "text": "", "image_description": "A settings page."},
+                {"role": "user", "text": "Look", "image_description": "A map."},
+            ],
+        )
+
+    async def test_a_replaced_reply_reads_as_it_does_now(self) -> None:
+        self.assertEqual(
+            await self._history(
+                (SUPPORT, 2, {**BOT, "body": "old"}),
+                (USER, 1, {"body": "typo"}),
+                (USER, 1, _edit("$1", "fixed")),
+                (USER, 0, {"body": "now"}),
+                (SUPPORT, 0, _edit("$0", "new")),
+                # The user cannot change what the bot said.
+                (USER, 0, _edit("$0", "forged")),
+                asked=3,
+            ),
+            [("support", "new"), ("user", "typo")],
+        )
+
+    async def test_wordless_messages_do_not_hide_the_words_before_them(self) -> None:
+        said = (USER, 1, {"body": "words"})
+        wordless = [(USER, 1, {"msgtype": "m.image", "body": "a.png"})] * (_PAGE + 5)
+        after = [(USER, 0, {"body": "later"})] * (_PAGE + 5)
+        found = await self._history(
+            said, *wordless, (USER, 0, {"body": "now"}), *after, asked=len(wordless) + 1
+        )
+        self.assertEqual(found, [("user", "words")])
+
+    async def test_at_most_twenty_and_the_latest(self) -> None:
+        chatter: List[Any] = [(USER, 1, {"body": str(n)}) for n in range(23)]
+        found = await self._history(*chatter, asked=22)
+        self.assertEqual([text for _, text in found], [str(n) for n in range(2, 22)])
+
+
+def _event(**content: Any) -> Any:
+    return SimpleNamespace(
+        type="m.room.message",
+        sender=USER,
+        room_id=ROOM,
+        event_id="$ask",
+        origin_server_ts=NOW,
+        content={"msgtype": "m.text", "body": "help me please", **content},
+        is_state=lambda: False,
+    )
+
+
+class TestSupportBot(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.api = MagicMock()
+        self.api.is_mine.return_value = True
+        self.api.create_and_send_event_into_room = AsyncMock()
+        self.api.update_room_membership = AsyncMock()
+        self.api.account_data_manager.get_global = AsyncMock(return_value=None)
+        self.quiet = self._patch("quiet_state", AsyncMock(return_value=Quiet.NO))
+        self.history = self._patch("recent_messages", AsyncMock(return_value=[]))
+        self.ask = self._patch("ask_support", AsyncMock())
+        self.described = self._patch("stored_descriptions", AsyncMock(return_value={}))
+        self.picture = self._patch("encoded_picture", AsyncMock(return_value="cGlj"))
+        self.redoable = self._patch("redoable_reply", AsyncMock(return_value=None))
+        self.sentry = self._patch("capture_message", MagicMock())
+        self.proxy_guard = self._patch("assert_no_proxy_in_front_of", MagicMock())
+        self.bot = self._bot()
+
+    def _patch(self, name: str, double: Any) -> Any:
+        patcher = patch.object(module, name, double)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+        return double
+
+    def _bot(self) -> SupportBot:
+        config = SimpleNamespace(
+            support_bot_user_id=SUPPORT,
+            support_bot_email="help@example.org",
+            moderation_choreo_base_url="https://choreo.test",
+            moderation_choreo_access_token="token",
+        )
+        return SupportBot(self.api, config, AsyncMock())  # type: ignore[arg-type]
+
+    def _posted(self) -> Optional[Dict[str, Any]]:
+        calls = self.api.create_and_send_event_into_room.await_args_list
+        self.assertLessEqual(len(calls), 1)
+        return calls[0].args[0] if calls else None
+
+    def _reasons(self) -> List[str]:
+        return [c.kwargs["tags"]["reason"] for c in self.sentry.call_args_list]
+
+    async def test_only_an_escalation_that_reached_the_team_is_marked(self) -> None:
+        for answer, marked in (
+            (SupportAnswer("The team was told.", True, True), True),
+            (SupportAnswer("The team was not reached.", True, False), False),
+            (SupportAnswer("Open Settings.", False), False),
+        ):
+            self.api.create_and_send_event_into_room.reset_mock()
+            self.ask.return_value = answer
+            await self.bot._answer(_event())
+            posted = self._posted()
+            assert posted is not None
+            self.assertEqual(posted["sender"], SUPPORT)
+            self.assertEqual(posted["content"]["body"], answer.reply)
+            self.assertEqual(ESCALATED_KEY in posted["content"], marked)
+        self.assertEqual(self._reasons(), [])
+
+    async def test_a_person_who_wrote_meanwhile_is_not_talked_over(self) -> None:
+        for answer in (
+            SupportAnswer("Late", False),
+            SupportAnswer("Late", True, False),
+            None,
+        ):
+            self.ask.return_value = answer
+            self.ask.side_effect = None if answer else ModerationCheckError("down")
+            self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+            await self.bot._answer(_event())
+            self.assertIsNone(self._posted())
+
+    async def test_history_is_sent_only_when_there_is_some(self) -> None:
+        self.ask.return_value = SupportAnswer("Hi", False)
+        await self.bot._answer(_event())
+        self.assertNotIn("history", self.ask.await_args.args[0])
+        self.history.return_value = [{"role": "user", "text": "Hello"}]
+        await self.bot._answer(_event())
+        self.assertEqual(
+            self.ask.await_args.args[0]["history"], self.history.return_value
+        )
+
+    async def test_a_report_during_quiet_is_only_saved(self) -> None:
+        self.ask.return_value = SupportAnswer("", False)
+        for quiet in (Quiet.ESCALATED, Quiet.PERSON):
+            self.ask.reset_mock()
+            self.quiet.return_value = quiet
+            await self.bot._answer(_event(**{REPORT_KEY: {"screen": "practice"}}))
+            self.assertIs(self.ask.await_args.args[0]["quiet"], True)
+            await self.bot._answer(_event())
+            self.ask.assert_awaited_once()
+            self.assertIsNone(self._posted())
+
+    def _sent(self) -> List[Tuple[str, Dict[str, Any]]]:
+        calls = self.api.create_and_send_event_into_room.await_args_list
+        return [(c.args[0]["type"], c.args[0]["content"]) for c in calls]
+
+    async def test_a_picture_is_sent_once_and_its_description_kept(self) -> None:
+        picture = _event(msgtype="m.image", body="a.png", url="mxc://test/a")
+        self.ask.return_value = SupportAnswer("Hi", False, image_description="A map.")
+        await self.bot._answer(picture)
+        self.assertEqual(self.ask.await_args.args[0]["image"], "cGlj")
+        self.assertEqual(
+            self._sent()[0],
+            (REPRESENTATION_TYPE, representation_content("$ask", "A map.")),
+        )
+        self.assertEqual(self._sent()[1][1]["body"], "Hi")
+
+        self.described.return_value = {"$ask": "A map."}
+        await self.bot._answer(picture)
+        asked = self.ask.await_args.args[0]
+        self.assertEqual(asked["image_description"], "A map.")
+        self.assertNotIn("image", asked)
+        self.assertEqual(len(self._sent()), 3)
+
+    async def test_a_picture_in_a_quiet_report_is_described_too(self) -> None:
+        self.quiet.return_value = Quiet.ESCALATED
+        self.ask.return_value = SupportAnswer("", False, image_description="A map.")
+        report = {REPORT_KEY: {"screen": "practice"}}
+        await self.bot._answer(_event(msgtype="m.image", url="mxc://test/a", **report))
+        self.assertEqual(self.ask.await_args.args[0]["image"], "cGlj")
+        self.assertEqual([kind for kind, _ in self._sent()], [REPRESENTATION_TYPE])
+
+    async def test_the_reply_survives_a_picture_that_cannot_be_used(self) -> None:
+        picture = _event(msgtype="m.image", body="a.png", url="mxc://test/a")
+        self.ask.return_value = SupportAnswer("Hi", False, image_description="A map.")
+        self.api.create_and_send_event_into_room.side_effect = [RuntimeError(), None]
+        await self.bot._answer(picture)
+        self.assertEqual(self._sent()[1][1]["body"], "Hi")
+
+        self.api.create_and_send_event_into_room.side_effect = None
+        self.picture.side_effect = PictureUnavailableError("picture_too_large")
+        self.ask.return_value = SupportAnswer("Hi again", False)
+        await self.bot._answer(picture)
+        self.assertNotIn("image", self.ask.await_args.args[0])
+        self.assertEqual(self._sent()[2][1]["body"], "Hi again")
+        self.assertEqual(
+            self._reasons(), ["description_not_stored", "picture_too_large"]
+        )
+
+    def _redo_request(self) -> Any:
+        rejected = SimpleNamespace(
+            event_id="$reply", content={**BOT, "body": "Wrong", ANSWERS_KEY: "$ask"}
+        )
+        self.redoable.return_value = rejected
+        self.store = self.api._hs.get_datastores.return_value.main
+        self.store.get_event = AsyncMock(return_value=_event())
+        request = _event()
+        request.type = REDO_TYPE
+        request.event_id = "$redo"
+        request.content = {
+            "m.relates_to": {"rel_type": REDO_TYPE, "event_id": "$reply"},
+            REDO_TYPE: {"reason": "Not what I asked"},
+        }
+        self.assertTrue(self.bot._is_users_message(request))
+        return request
+
+    async def test_a_redo_replaces_the_reply(self) -> None:
+        request = self._redo_request()
+        self.ask.return_value = SupportAnswer("The team was told.", True, True)
+        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+        await self.bot._redo(request)
+        asked = self.ask.await_args.args[0]
+        self.assertEqual((asked["event_id"], asked["text"]), ("$ask", "help me please"))
+        self.assertEqual(
+            asked["redo"], {"rejected_reply": "Wrong", "reason": "Not what I asked"}
+        )
+        posted = self._posted()
+        assert posted is not None
+        content = posted["content"]
+        self.assertEqual(
+            content["m.relates_to"], {"rel_type": "m.replace", "event_id": "$reply"}
+        )
+        for level in (content, content["m.new_content"]):
+            self.assertEqual(level["body"], "The team was told.")
+            self.assertIs(level[SUPPORT_BOT_KEY], True)
+            self.assertIs(level[ESCALATED_KEY], True)
+
+    async def test_a_redo_that_fails_or_comes_late_changes_nothing(self) -> None:
+        request = self._redo_request()
+        self.ask.side_effect = ModerationCheckError("down")
+        await self.bot._redo(request)
+        self.assertEqual(self._reasons(), ["handler_failed"])
+        self.ask.side_effect = None
+        self.ask.return_value = SupportAnswer("Late", False)
+        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+        await self.bot._redo(request)
+        self.assertIsNone(self._posted())
+
+    async def test_a_redo_that_is_not_allowed_asks_nothing(self) -> None:
+        request = self._redo_request()
+        self.quiet.return_value = Quiet.PERSON
+        await self.bot._redo(request)
+        self.quiet.return_value = Quiet.NO
+        # The user removed their question.
+        self.store.get_event.return_value = SimpleNamespace(content={})
+        await self.bot._redo(request)
+        self.redoable.return_value = None
+        await self.bot._redo(request)
+        request.content = {}
+        await self.bot._redo(request)
+        self.ask.assert_not_awaited()
+
+    async def test_a_ping_that_was_made_is_recorded_whoever_wrote_meanwhile(
+        self,
+    ) -> None:
+        self.ask.return_value = SupportAnswer("The team was told.", True, True)
+        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+        await self.bot._answer(_event())
+        posted = self._posted()
+        assert posted is not None
+        self.assertIs(posted["content"][ESCALATED_KEY], True)
+
+    async def test_an_unexpected_failure_is_captured_without_the_text(self) -> None:
+        self.quiet.side_effect = RuntimeError("help me please")
+        await self.bot._answer_safely(_event(), True, True)
+        self.assertEqual(self._reasons(), ["answer_failed"])
+        tags = self.sentry.call_args.kwargs["tags"]
+        self.assertEqual(tags["error_type"], "RuntimeError")
+        self.assertNotIn("help me please", str(self.sentry.call_args_list))
+        self.assertIsNone(self._posted())
+
+    async def test_a_chat_that_is_not_direct_is_left_alone(self) -> None:
+        await self.bot._answer_safely(_event(), False, False)
+        self.ask.assert_not_awaited()
+
+    async def test_only_the_background_process_listens(self) -> None:
+        self.api.register_third_party_rules_callbacks.reset_mock()
+        self.api.should_run_background_tasks.return_value = False
+        self._bot()
+        self.api.register_third_party_rules_callbacks.assert_not_called()
+
+    async def test_an_event_announced_twice_is_answered_once(self) -> None:
+        def member(membership: str) -> Any:
+            return SimpleNamespace(membership=membership, content={})
+
+        state = {
+            ("m.room.create", ""): SimpleNamespace(content={}),
+            ("m.room.member", USER): member("join"),
+            ("m.room.member", SUPPORT): member("join"),
+        }
+        schedule = self.api._hs.get_clock.return_value.call_later
+        await self.bot.on_new_event(_event(), state)  # type: ignore[arg-type]
+        await self.bot.on_new_event(_event(), state)  # type: ignore[arg-type]
+        schedule.assert_called_once()
+
+    async def test_refuses_to_start_behind_a_proxy(self) -> None:
+        self.api.register_third_party_rules_callbacks.reset_mock()
+        self.proxy_guard.side_effect = ModerationProxyUnsupportedError("proxied")
+        with self.assertRaises(ModerationProxyUnsupportedError):
+            self._bot()
+        self.assertEqual(
+            self.proxy_guard.call_args.args,
+            (self.api.http_client.agent, "https://choreo.test"),
+        )
+        self.api.register_third_party_rules_callbacks.assert_not_called()
+
+    def test_whose_messages_are_answered(self) -> None:
+        self.assertTrue(self.bot._is_users_message(_event()))
+        edit = _event(**{"m.relates_to": {"rel_type": "m.replace", "event_id": "$a"}})
+        self.assertFalse(self.bot._is_users_message(edit))
+        self.assertFalse(self.bot._is_users_message(_event(msgtype="m.notice")))
+        for sender in (SUPPORT, "@bot:test"):
+            event = _event()
+            event.sender = sender
+            self.assertFalse(self.bot._is_users_message(event), sender)
+
+
+class TestMessageText(unittest.TestCase):
+    def test_captions(self) -> None:
+        cases: List[Tuple[Dict[str, Any], str]] = [
+            ({"msgtype": "m.text", "body": " hi "}, "hi"),
+            ({"msgtype": "m.image", "body": "a.png"}, ""),
+            ({"msgtype": "m.image", "body": "a.png", "filename": "a.png"}, ""),
+            ({"msgtype": "m.image", "body": "words", "filename": "a.png"}, "words"),
+            ({"msgtype": "m.text", "body": 3}, ""),
+        ]
+        for content, text in cases:
+            self.assertEqual(message_text(content), text, content)
+
+
+class TestAnswerShape(unittest.TestCase):
+    GOOD: Dict[str, Any] = {"reply": "Hi", "explained": True, "escalate": False}
+
+    def test_good_answers(self) -> None:
+        self.assertEqual(_validated(self.GOOD), SupportAnswer("Hi", False))
+        for reached in (True, False):
+            self.assertEqual(
+                _validated({**self.GOOD, "escalate": True, "team_reached": reached}),
+                SupportAnswer("Hi", True, reached),
+            )
+
+    def test_anything_else_is_no_answer(self) -> None:
+        answers: List[Any] = [
+            [],
+            {},
+            {**self.GOOD, "reply": " "},
+            {**self.GOOD, "escalate": "yes"},
+            {**self.GOOD, "escalate": True},
+            {**self.GOOD, "escalate": True, "team_reached": "yes"},
+            {**self.GOOD, "team_reached": True},
+            {**self.GOOD, "screen": "settings"},
+            {**self.GOOD, "screen": "s", "destination_path": "https://evil.test"},
+            {**self.GOOD, "screen": "s", "destination_path": "//evil.test"},
+        ]
+        for bad in answers:
+            with self.assertRaises(ModerationCheckError, msg=str(bad)):
+                _validated(bad)
+
+
+class TestConfig(unittest.TestCase):
+    BASE = {"cms_base_url": "https://cms.test", "cms_service_api_key": "k"}
+    CHOREO = {"choreo_base_url": "https://choreo.test", "choreo_access_token": "t"}
+
+    def test_off_unless_named(self) -> None:
+        self.assertIsNone(PangeaChat.parse_config(self.BASE).support_bot_user_id)
+
+    def test_on(self) -> None:
+        config = PangeaChat.parse_config(
+            {
+                **self.BASE,
+                "moderation": self.CHOREO,
+                "support_bot": {"user_id": SUPPORT},
+            }
+        )
+        self.assertEqual(config.support_bot_user_id, SUPPORT)
+        self.assertEqual(config.support_bot_email, "support@pangea.chat")
+
+    def test_support_must_be_exempt_while_moderation_is_on(self) -> None:
+        def parse(**moderation: Any) -> Any:
+            return PangeaChat.parse_config(
+                {
+                    **self.BASE,
+                    "moderation": {**self.CHOREO, **moderation},
+                    "support_bot": {"user_id": SUPPORT},
+                }
+            )
+
+        for tier in ({"tier1_enabled": True}, {"tier2_enabled": True}):
+            with self.assertRaisesRegex(ValueError, "exempt_user_id_globs"):
+                parse(**tier, exempt_user_id_globs=["@bot:test"])
+            config = parse(**tier, exempt_user_id_globs=["@bot:test", SUPPORT])
+            self.assertEqual(config.support_bot_user_id, SUPPORT)
+
+    def test_half_configured_is_refused_at_startup(self) -> None:
+        for block, moderation in (
+            ({"user_id": SUPPORT}, {}),
+            ({"user_id": "support"}, self.CHOREO),
+            ({"email": "a@b.c"}, self.CHOREO),
+            ({"user_id": SUPPORT, "email": "nobody"}, self.CHOREO),
+            ({"user_id": SUPPORT, "emial": "a@b.c"}, self.CHOREO),
+            ("support", self.CHOREO),
+        ):
+            with self.assertRaisesRegex(ValueError, "support_bot", msg=str(block)):
+                PangeaChat.parse_config(
+                    {**self.BASE, "moderation": moderation, "support_bot": block}
+                )
