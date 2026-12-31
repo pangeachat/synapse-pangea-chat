@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import random
 from typing import TYPE_CHECKING, Optional
@@ -15,6 +14,7 @@ from synapse.http.site import SynapseRequest
 from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
 from synapse.push.mailer import Mailer
+from synapse.util.duration import Duration
 from synapse.util.stringutils import assert_valid_client_secret, random_string
 from synapse.util.threepids import check_3pid_allowed, validate_email
 from twisted.web.resource import Resource
@@ -244,7 +244,9 @@ class RegisterEmailRequestToken(Resource):
                 if self._hs.config.server.request_token_inhibit_3pid_errors:
                     # Don't reveal that the email is already in use.
                     # Sleep a random amount to avoid timing side-channels.
-                    await asyncio.sleep(random.randint(100, 1000) / 1000)
+                    await self._hs.get_clock().sleep(
+                        Duration(milliseconds=random.randint(100, 1000))
+                    )
                     respond_with_json(
                         request,
                         200,

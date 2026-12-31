@@ -718,6 +718,40 @@ class TestRegisterEmailRateLimit(BaseSynapseE2ETest):
         self.assertEqual(body["errcode"], "M_LIMIT_EXCEEDED")
 
 
+class TestRegisterEmailInUseHidden(EmailConfiguredSynapseMixin, BaseSynapseE2ETest):
+    """A homeserver that hides whether an address is registered, Synapse's
+    default since 1.163."""
+
+    def _make_email_synapse_config(self, smtp_port: int) -> dict:
+        config = super()._make_email_synapse_config(smtp_port)
+        config["request_token_inhibit_3pid_errors"] = True
+        return config
+
+    async def test_email_in_use_answers_like_a_free_one(self) -> None:
+        await self._homeserver_with_email()
+        taken = f"hidden+{self.tag}@example.com"
+        user_id, access_token = await self.new_user("hiddenowner", admin=True)
+        resp = requests.put(
+            f"{self.server_url}/_synapse/admin/v2/users/{user_id}",
+            json={"threepids": [{"medium": "email", "address": taken}]},
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+        response = requests.post(
+            self.server_url + ENDPOINT,
+            json={
+                "username": "hiddennewuser",
+                "client_secret": "hiddensecret",
+                "email": taken,
+                "send_attempt": 1,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["sid"])
+        self.assertEqual(self.smtp_server.emails_to(taken), [])
+
+
 class TestRegisterEmailAddressPolicy(EmailConfiguredSynapseMixin, BaseSynapseE2ETest):
     """The address policy, on both endpoints that can send a verification email.
 

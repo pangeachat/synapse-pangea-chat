@@ -697,15 +697,15 @@ class TestNameCheckConfig(unittest.TestCase):
 
     def test_refuses_unaudited_synapse(self) -> None:
         config = PangeaChat.parse_config(_base_config(enabled=True))
-        with patch("synapse.__version__", "1.160.0"):
-            with self.assertRaisesRegex(ValueError, "audited for Synapse 1.159.0"):
+        with patch("synapse.__version__", "1.165.0"):
+            with self.assertRaisesRegex(ValueError, "audited for Synapse 1.164.2"):
                 configure_name_checks(config, api=None)
 
     def test_refuses_config_contradicting_code_audit(self) -> None:
         config = PangeaChat.parse_config(
             _base_config(enabled=True, require_synapse_version="1.158.0")
         )
-        with self.assertRaisesRegex(ValueError, "audited for Synapse 1.159.0"):
+        with self.assertRaisesRegex(ValueError, "audited for Synapse 1.164.2"):
             configure_name_checks(config, api=None)
 
     @staticmethod
@@ -863,7 +863,7 @@ class TestPinnedSignInMapping(unittest.TestCase):
 
 class TestPinnedRegistrationPaths(unittest.TestCase):
     """Names written at registration skip the wrapped save. These are every
-    route that passes one in Synapse 1.159; a new one fails here, so its
+    route that passes one in Synapse 1.164; a new one fails here, so its
     name gets checked or the gap gets recorded."""
 
     @staticmethod

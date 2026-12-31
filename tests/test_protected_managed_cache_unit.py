@@ -166,7 +166,7 @@ class ManagedCacheTest(IsolatedAsyncioTestCase):
             message = str(raised.exception)
             self.assertIn("_send_invalidation_to_replication", message)
             self.assertIn(problem, message)
-            self.assertIn("1.159.0", message)
+            self.assertIn("1.164.2", message)
         self.controls._main = Renamed()
         with self.assertRaises(RuntimeError):
             self.controls.register()

@@ -179,9 +179,9 @@ class TestMemberAnalyticsProfilesEndpoint(
         alice_id, alice = await self.new_user("alice")
         hank_id, hank = await self.new_user("hank")
         ivy_id, ivy = await self.new_user("ivy")
-        # The profile API accepts any JSON value for a custom field, so a
-        # member can store one the app never writes.
-        self._publish(hank_id, hank, None)
+        # The profile API accepts any JSON value but null for a custom field, so
+        # a member can store one the app never writes.
+        self._publish(hank_id, hank, 7)
         self._publish(ivy_id, ivy, "just-a-string")
         room = self._create_room(alice)
         for token in (hank, ivy):
@@ -191,7 +191,7 @@ class TestMemberAnalyticsProfilesEndpoint(
             self._profiles(room, alice),
             {
                 alice_id: {},
-                hank_id: {FIELD: None},
+                hank_id: {FIELD: 7},
                 ivy_id: {FIELD: "just-a-string"},
             },
         )
