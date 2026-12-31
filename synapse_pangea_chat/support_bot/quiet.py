@@ -11,7 +11,7 @@ after any message the module missed.
 from __future__ import annotations
 
 import enum
-from typing import Any, List, Tuple
+from typing import Any, AsyncIterator, List, Tuple
 
 from synapse_pangea_chat.support_bot.keys import ESCALATED_KEY, SUPPORT_BOT_KEY
 
@@ -46,9 +46,7 @@ async def quiet_state(
     that arrived after it count too: a person may have answered meanwhile."""
     state = Quiet.NO
     later_ms = now_ms
-    before = 2**62
-    while True:
-        rows = await message_page(store, room_id, before)
+    async for rows in message_pages(store, room_id):
         unbroken: List[_Row] = []
         silence_found = False
         for row in rows:
@@ -66,14 +64,22 @@ async def quiet_state(
             # A redacted message has no content left to tell whose it was.
             if event.content and event.content.get(SUPPORT_BOT_KEY) is not True:
                 state = Quiet.PERSON
-        if silence_found or len(rows) < _PAGE:
-            return state
-        before = rows[-1][3]
+        if silence_found:
+            break
+    return state
 
 
-async def message_page(store: Any, room_id: str, before: int) -> List[_Row]:
+async def message_pages(store: Any, room_id: str) -> AsyncIterator[List[_Row]]:
+    """The chat's messages, newest first, a page at a time."""
+    before = 2**62
+
     def _read(txn: Any) -> List[_Row]:
         txn.execute(_MESSAGES_SQL, (room_id, before, _PAGE))
         return [(r[0], r[1], int(r[2]), int(r[3])) for r in txn.fetchall()]
 
-    return await store.db_pool.runInteraction("pangea_support_bot_messages", _read)
+    while True:
+        rows = await store.db_pool.runInteraction("pangea_support_bot_messages", _read)
+        yield rows
+        if len(rows) < _PAGE:
+            return
+        before = rows[-1][3]

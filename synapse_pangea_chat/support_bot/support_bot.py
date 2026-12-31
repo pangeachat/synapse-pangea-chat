@@ -39,11 +39,12 @@ from synapse_pangea_chat.sentry_capture import capture_message
 from synapse_pangea_chat.support_bot.choreo import SupportAnswer, ask_support
 from synapse_pangea_chat.support_bot.history import (
     MEDIA_TYPES,
-    is_edit,
+    edited_id,
     message_text,
     recent_messages,
 )
 from synapse_pangea_chat.support_bot.keys import (
+    ANSWERS_KEY,
     DESTINATION_KEY,
     ESCALATED_KEY,
     REPORT_KEY,
@@ -51,7 +52,21 @@ from synapse_pangea_chat.support_bot.keys import (
     SCREEN_KEY,
     SUPPORT_BOT_KEY,
 )
+from synapse_pangea_chat.support_bot.pictures import (
+    PICTURE_TYPE,
+    REPRESENTATION_TYPE,
+    PictureUnavailableError,
+    encoded_picture,
+    representation_content,
+    stored_descriptions,
+)
 from synapse_pangea_chat.support_bot.quiet import Quiet, quiet_state
+from synapse_pangea_chat.support_bot.redo import (
+    REDO_TYPE,
+    redo_reason,
+    redo_target,
+    redoable_reply,
+)
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat.support_bot")
 
@@ -132,9 +147,10 @@ class SupportBot:
             self._report("hook_failed", event, e)
 
     def _is_users_message(self, event: EventBase) -> bool:
-        """A new message a person on this server wrote. Nothing the Support
-        account sends gets further, whatever keys it carries."""
-        if event.type != EventTypes.Message or event.is_state():
+        """A new message a person on this server wrote, or their request for
+        another reply. Nothing the Support account sends gets further, whatever
+        keys it carries."""
+        if event.type not in (EventTypes.Message, REDO_TYPE) or event.is_state():
             return False
         sender = event.sender
         if (
@@ -143,10 +159,12 @@ class SupportBot:
             or is_probable_bot_user_id(sender)
         ):
             return False
+        if event.type == REDO_TYPE:
+            return True
         if event.content.get("msgtype") not in _ANSWERED_TYPES:
             return False
         # An edit is not a new question.
-        return not is_edit(event.content)
+        return edited_id(event.content) is None
 
     def _is_two_person_chat(self, sender: str, state: StateMap[EventBase]) -> bool:
         """Only the sender and Support are in the room or invited to it."""
@@ -180,7 +198,10 @@ class SupportBot:
             async with self._chats.queue(event.room_id):
                 if invited:
                     await self._join(event)
-                await self._answer(event)
+                if event.type == REDO_TYPE:
+                    await self._redo(event)
+                else:
+                    await self._answer(event)
         except Exception as e:
             reraise_if_cancelled(e)
             self._report("answer_failed", event, e)
@@ -191,8 +212,60 @@ class SupportBot:
             # The handler keeps every report. ``quiet``: only save it, with no
             # ping and no reply, because a person is already in this chat.
             if "report" in request:
+                await self._add_picture(event, request)
                 await self._ask(event, {**request, "quiet": True})
             return
+        await self._add_context(event, request)
+        answer = await self._ask(event, request)
+        reached = answer is not None and answer.team_reached is True
+        # A person may have written while the handler was working. A reply that
+        # says the team was told is still posted: it is the only record of it.
+        if not reached and await self._leaves_it_to_a_person(event, request):
+            return
+        if answer is None:
+            await self._post(event, no_answer_text(self._email))
+            return
+        await self._post(event, answer.reply, _marks(answer))
+
+    async def _redo(self, event: EventBase) -> None:
+        """Answer the same message again and put the new reply in place of the
+        one the user rejected, which stays when there is no new one."""
+        target = redo_target(event.content)
+        rejected = target and await redoable_reply(
+            self._store, event.room_id, self._support, target
+        )
+        if not rejected or await self._is_quiet(event):
+            logger.info("support bot: no redo for %s", event.event_id)
+            return
+        asked_id = rejected.content.get(ANSWERS_KEY)
+        question = (
+            await self._store.get_event(asked_id, allow_none=True)
+            if isinstance(asked_id, str)
+            else None
+        )
+        # The user may have removed it since: there is nothing left to answer.
+        if question is None or not question.content:
+            logger.info("support bot: no question to redo for %s", event.event_id)
+            return
+        request = await self._request(question)
+        await self._add_context(question, request)
+        request["redo"] = {
+            "rejected_reply": message_text(rejected.content),
+            "reason": redo_reason(event.content),
+        }
+        answer = await self._ask(question, request)
+        if answer is None:
+            return
+        # As for a first reply: a person may have written meanwhile, but a ping
+        # that was made is always recorded.
+        if answer.team_reached is not True and await self._is_quiet(event):
+            return
+        await self._post(
+            question, answer.reply, _marks(answer), instead_of=rejected.event_id
+        )
+
+    async def _add_context(self, event: EventBase, request: Dict[str, Any]) -> None:
+        await self._add_picture(event, request)
         history = await recent_messages(
             self._store,
             event.room_id,
@@ -203,32 +276,41 @@ class SupportBot:
         )
         if history:
             request["history"] = history
-        answer = await self._ask(event, request)
-        reached = answer is not None and answer.team_reached is True
-        # A person may have written while the handler was working. A reply that
-        # says the team was told is still posted: it is the only record of it.
-        if not reached and await self._leaves_it_to_a_person(event, request):
-            return
-        if answer is None:
-            await self._post(event, no_answer_text(self._email))
-            return
-        extra = _button(answer)
-        if reached:
-            extra[ESCALATED_KEY] = True
-        # The reply says whether the team was told. When it was not, nobody is
-        # coming, so the bot keeps answering.
-        await self._post(event, answer.reply, extra)
 
-    async def _leaves_it_to_a_person(
-        self, event: EventBase, request: Mapping[str, Any]
-    ) -> bool:
-        quiet = await quiet_state(
+    async def _add_picture(self, event: EventBase, request: Dict[str, Any]) -> None:
+        """What the picture shows when the chat already says, else the picture.
+        Without either the user still gets an answer to their words."""
+        if event.content.get("msgtype") != PICTURE_TYPE:
+            return
+        stored = await stored_descriptions(
+            self._store, event.room_id, self._support, [event.event_id]
+        )
+        if event.event_id in stored:
+            request["image_description"] = stored[event.event_id]
+            return
+        try:
+            request["image"] = await encoded_picture(
+                self._api, self._store, event.content.get("url")
+            )
+        except PictureUnavailableError as e:
+            self._report(e.reason, event)
+
+    async def _is_quiet(self, event: EventBase) -> bool:
+        return await self._quiet_state(event) is not Quiet.NO
+
+    async def _quiet_state(self, event: EventBase) -> Quiet:
+        return await quiet_state(
             self._store,
             event.room_id,
             self._support,
             event.event_id,
             event.origin_server_ts,
         )
+
+    async def _leaves_it_to_a_person(
+        self, event: EventBase, request: Mapping[str, Any]
+    ) -> bool:
+        quiet = await self._quiet_state(event)
         if quiet is Quiet.PERSON:
             return not request["request_person"]
         return quiet is Quiet.ESCALATED
@@ -269,10 +351,10 @@ class SupportBot:
     async def _ask(
         self, event: EventBase, request: Mapping[str, Any]
     ) -> Optional[SupportAnswer]:
-        """The handler's answer. None when it failed, which is reported, or
-        when the request is ``quiet``."""
+        """The handler's answer, with its description of the picture stored in
+        the chat. None when it failed, which is reported."""
         try:
-            return await ask_support(
+            answer = await ask_support(
                 request,
                 self._choreo_base_url,
                 self._choreo_token,
@@ -282,6 +364,18 @@ class SupportBot:
         except ModerationCheckError as e:
             self._report("handler_failed", event, e, kind=e.kind)
             return None
+        if "image" in request and answer.image_description:
+            try:
+                await self._send(
+                    event.room_id,
+                    REPRESENTATION_TYPE,
+                    representation_content(event.event_id, answer.image_description),
+                )
+            except Exception as e:
+                reraise_if_cancelled(e)
+                # The user still gets the reply.
+                self._report("description_not_stored", event, e)
+        return answer
 
     async def _join(self, event: EventBase) -> None:
         """Take the invitation the app sends when a user opens the chat;
@@ -306,19 +400,40 @@ class SupportBot:
         return isinstance(rooms, (list, tuple)) and room_id in rooms
 
     async def _post(
-        self, event: EventBase, body: str, extra: Optional[Mapping[str, Any]] = None
+        self,
+        event: EventBase,
+        body: str,
+        extra: Optional[Mapping[str, Any]] = None,
+        *,
+        instead_of: Optional[str] = None,
+    ) -> None:
+        """Post the reply to ``event``, in place of an earlier one if given."""
+        content: Dict[str, Any] = {
+            "msgtype": "m.text",
+            "body": body,
+            **(extra or {}),
+            SUPPORT_BOT_KEY: True,
+            ANSWERS_KEY: event.event_id,
+        }
+        if instead_of is not None:
+            # The marks are at both levels: the quiet rule reads the event's
+            # own content, and the app the new content.
+            content = {
+                **content,
+                "m.new_content": content,
+                "m.relates_to": {"rel_type": "m.replace", "event_id": instead_of},
+            }
+        await self._send(event.room_id, EventTypes.Message, content)
+
+    async def _send(
+        self, room_id: str, event_type: str, content: Mapping[str, Any]
     ) -> None:
         await self._api.create_and_send_event_into_room(
             {
-                "type": EventTypes.Message,
-                "room_id": event.room_id,
+                "type": event_type,
+                "room_id": room_id,
                 "sender": self._support,
-                "content": {
-                    "msgtype": "m.text",
-                    "body": body,
-                    **(extra or {}),
-                    SUPPORT_BOT_KEY: True,
-                },
+                "content": content,
             }
         )
 
@@ -347,7 +462,13 @@ class SupportBot:
         )
 
 
-def _button(answer: SupportAnswer) -> Dict[str, Any]:
-    if answer.destination_path is None:
-        return {}
-    return {SCREEN_KEY: answer.screen, DESTINATION_KEY: answer.destination_path}
+def _marks(answer: SupportAnswer) -> Dict[str, Any]:
+    marks: Dict[str, Any] = {}
+    if answer.destination_path is not None:
+        marks[SCREEN_KEY] = answer.screen
+        marks[DESTINATION_KEY] = answer.destination_path
+    # The reply says whether the team was told. When it was not, nobody is
+    # coming, so the bot keeps answering.
+    if answer.team_reached is True:
+        marks[ESCALATED_KEY] = True
+    return marks

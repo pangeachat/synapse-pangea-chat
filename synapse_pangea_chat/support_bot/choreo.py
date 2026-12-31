@@ -33,6 +33,8 @@ class SupportAnswer:
     team_reached: Optional[bool] = None
     screen: Optional[str] = None
     destination_path: Optional[str] = None
+    #: What the picture sent with the request shows, to be stored in the chat.
+    image_description: Optional[str] = None
 
 
 async def ask_support(
@@ -43,9 +45,10 @@ async def ask_support(
     agent: Any,
     clock: Any,
     timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
-) -> Optional[SupportAnswer]:
-    """None when the request is ``quiet``. Raises ModerationCheckError on any transport, HTTP, decode or shape
-    failure: there is no answer then, and the caller must not invent one."""
+) -> SupportAnswer:
+    """An empty ``reply`` when the request is ``quiet``. Raises
+    ModerationCheckError on any transport, HTTP, decode or shape failure: there
+    is no answer then, and the caller must not invent one."""
     try:
         result = await _exchange(
             dict(payload),
@@ -57,16 +60,19 @@ async def ask_support(
             batched=False,
             path=SUPPORT_PATH,
         )
-        # Asked only to save a report: there is no reply to check.
-        return None if payload.get("quiet") is True else _validated(result)
+        return _validated(result, quiet=payload.get("quiet") is True)
     except ModerationCheckError as error:
         _severed(error)
         raise
 
 
-def _validated(result: Any) -> SupportAnswer:
+def _validated(result: Any, *, quiet: bool = False) -> SupportAnswer:
     if not isinstance(result, dict):
         raise ModerationCheckError("support returned a non-object", KIND_SHAPE)
+    description = _text(result, "image_description")
+    if quiet:
+        # Asked only to save a report: there is no reply to check.
+        return SupportAnswer("", False, image_description=description)
     reply = result.get("reply")
     if not isinstance(reply, str) or not reply.strip():
         raise ModerationCheckError("support returned no reply", KIND_SHAPE)
@@ -89,6 +95,7 @@ def _validated(result: Any) -> SupportAnswer:
         team_reached=reached,
         screen=screen,
         destination_path=path,
+        image_description=description,
     )
 
 

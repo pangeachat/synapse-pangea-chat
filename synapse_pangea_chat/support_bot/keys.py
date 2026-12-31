@@ -9,6 +9,10 @@ REQUEST_PERSON_KEY = "chat.pangea.support_request_person"
 #: On every message the bot posts. A message from the Support account without
 #: it was written by a person.
 SUPPORT_BOT_KEY = "chat.pangea.support_bot"
+#: On the bot's reply: the id of the user's message it answers. Read only here,
+#: to answer that message again. The last one before the reply may be another:
+#: the user can write while an answer is being made.
+ANSWERS_KEY = "chat.pangea.support_answers"
 #: On the bot's reply once the team was told. This is the record the quiet
 #: rule reads (``quiet.py``).
 ESCALATED_KEY = "chat.pangea.support_escalated"

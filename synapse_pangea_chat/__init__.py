@@ -2037,6 +2037,16 @@ class PangeaChat:
             moderation_choreo_base_url = _validate_choreo_base_url(
                 moderation_choreo_base_url
             )
+            # A removed reply takes the quiet rule's record with it, and the
+            # user is left without the answer.
+            if (moderation_tier1_enabled or moderation_tier2_enabled) and not any(
+                moderation_exempt.glob_match(glob, support_bot_user_id)
+                for glob in moderation_exempt_user_id_globs
+            ):
+                raise ValueError(
+                    'Config "support_bot.user_id" must be listed in '
+                    f"moderation.{moderation_exempt.CONFIG_KEY} while moderation is on"
+                )
 
         student_invitation_rate_limits = parse_rate_limits(config)
 

@@ -14,9 +14,17 @@ from synapse_pangea_chat.support_bot import support_bot as module
 from synapse_pangea_chat.support_bot.choreo import SupportAnswer, _validated
 from synapse_pangea_chat.support_bot.history import message_text, recent_messages
 from synapse_pangea_chat.support_bot.keys import (
+    ANSWERS_KEY,
     ESCALATED_KEY,
     REPORT_KEY,
     SUPPORT_BOT_KEY,
+)
+from synapse_pangea_chat.support_bot.pictures import (
+    MAX_ENCODED_BYTES,
+    REPRESENTATION_TYPE,
+    PictureUnavailableError,
+    encoded_picture,
+    representation_content,
 )
 from synapse_pangea_chat.support_bot.quiet import (
     _PAGE,
@@ -24,6 +32,7 @@ from synapse_pangea_chat.support_bot.quiet import (
     Quiet,
     quiet_state,
 )
+from synapse_pangea_chat.support_bot.redo import REDO_TYPE, redoable_reply
 from synapse_pangea_chat.support_bot.support_bot import SupportBot
 
 SUPPORT = "@support:test"
@@ -38,18 +47,26 @@ PERSON = {"body": "Hi, this is Ana"}
 
 
 class FakeStore:
-    """Messages as (sender, hours before NOW, content), oldest first."""
+    """Messages as (sender, hours before NOW, content), oldest first, and
+    descriptions as (picture, content of the event that describes it)."""
 
-    def __init__(self, messages: List[Any]) -> None:
+    def __init__(self, messages: List[Any], described: Tuple[Any, ...] = ()) -> None:
         self._rows = [
             (f"${i}", sender, NOW - int(ago * HOUR), i)
             for i, (sender, ago, _) in enumerate(messages)
         ]
         self._contents = {f"${i}": m[2] for i, m in enumerate(messages)}
+        self._described = [
+            (picture, f"$d{i}") for i, (picture, _) in enumerate(described)
+        ]
+        self._contents.update({f"$d{i}": d[1] for i, d in enumerate(described)})
         self.db_pool = SimpleNamespace(runInteraction=self._run)
 
-    async def _run(self, _desc: str, func: Any) -> Any:
+    async def _run(self, desc: str, func: Any) -> Any:
         txn = MagicMock()
+        if desc == "pangea_support_bot_pictures":
+            txn.fetchall.return_value = self._described
+            return func(txn)
 
         def execute(_sql: str, args: Any) -> None:
             _room, before, limit = args
@@ -111,6 +128,75 @@ class TestQuietState(unittest.IsolatedAsyncioTestCase):
         )
 
 
+def _edit(target: str, body: str, **keys: Any) -> Dict[str, Any]:
+    return {
+        **BOT,
+        **keys,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": target},
+        "m.new_content": {**BOT, **keys, "body": body},
+    }
+
+
+class TestQuietAfterRedo(unittest.IsolatedAsyncioTestCase):
+    async def test_an_escalated_mark_in_an_edit_counts(self) -> None:
+        for keys, state in (({ESCALATED_KEY: True}, Quiet.ESCALATED), ({}, Quiet.NO)):
+            store = FakeStore(
+                [(SUPPORT, 2, BOT), (SUPPORT, 1, _edit("$0", "y", **keys))]
+            )
+            self.assertIs(await quiet_state(store, ROOM, SUPPORT, "$n", NOW), state)
+
+
+class TestRedoableReply(unittest.IsolatedAsyncioTestCase):
+    async def _allowed(self, *messages: Any, target: str = "$0") -> bool:
+        reply = await redoable_reply(FakeStore(list(messages)), ROOM, SUPPORT, target)
+        self.assertTrue(reply is None or reply.content.get("body") == "x")
+        return reply is not None
+
+    async def test_the_latest_reply_once(self) -> None:
+        reply = (SUPPORT, 1, BOT)
+        self.assertTrue(await self._allowed(reply))
+        self.assertTrue(await self._allowed(reply, (USER, 1, {"body": "Hm"})))
+        self.assertFalse(await self._allowed(reply, (SUPPORT, 0, BOT)))
+        self.assertFalse(await self._allowed(reply, (SUPPORT, 0, _edit("$0", "y"))))
+
+    async def test_never_an_escalation_a_person_or_the_user(self) -> None:
+        self.assertFalse(await self._allowed((SUPPORT, 1, ESCALATED)))
+        self.assertFalse(await self._allowed((SUPPORT, 1, PERSON)))
+        # The user cannot pass their own message off as the bot's.
+        self.assertFalse(await self._allowed((USER, 1, BOT)))
+        self.assertFalse(await self._allowed((SUPPORT, 1, {})))
+
+    async def test_a_reply_further_back_than_a_page_is_found(self) -> None:
+        chatter = [(USER, 1, {"body": "x"})] * (_PAGE + 5)
+        self.assertTrue(await self._allowed((SUPPORT, 1, BOT), *chatter))
+
+
+class TestPicture(unittest.IsolatedAsyncioTestCase):
+    async def _reason(self, url: Any, media: Any = None) -> str:
+        api = MagicMock(server_name="test")
+        store = SimpleNamespace(get_local_media=AsyncMock(return_value=media))
+        with self.assertRaises(PictureUnavailableError) as caught:
+            await encoded_picture(api, store, url)
+        return caught.exception.reason
+
+    async def test_why_a_picture_is_left_out(self) -> None:
+        def media(length: Optional[int], by: Optional[str] = None) -> Any:
+            return SimpleNamespace(media_length=length, quarantined_by=by)
+
+        self.assertEqual(await self._reason(None), "picture_bad_address")
+        self.assertEqual(await self._reason("mxc://other/a"), "picture_not_local")
+        self.assertEqual(await self._reason("mxc://test/a"), "picture_missing")
+        for gone in (media(None), media(5, "@admin:test")):
+            self.assertEqual(
+                await self._reason("mxc://test/a", gone), "picture_missing"
+            )
+        # Base64 is a third longer than the file.
+        largest = MAX_ENCODED_BYTES // 4 * 3
+        self.assertEqual(
+            await self._reason("mxc://test/a", media(largest + 1)), "picture_too_large"
+        )
+
+
 class TestHistory(unittest.IsolatedAsyncioTestCase):
     async def _history(self, *messages: Any, asked: int) -> List[Tuple[str, str]]:
         found = await recent_messages(
@@ -148,6 +234,62 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
             [],
         )
 
+    async def test_a_picture_with_a_description_needs_no_words(self) -> None:
+        picture = {"msgtype": "m.image", "body": "a.png"}
+        captioned = {**picture, "body": "Look", "filename": "a.png"}
+        described = ("$0", representation_content("$0", "A settings page."))
+        # The latest of two is the one that counts.
+        for_captioned = [
+            ("$2", representation_content("$2", text)) for text in ("Old", "A map.")
+        ]
+        found = await recent_messages(
+            FakeStore(
+                [
+                    (USER, 1, picture),
+                    (USER, 1, picture),
+                    (USER, 1, captioned),
+                    (USER, 0, {"body": "now"}),
+                ],
+                (described, *for_captioned),
+            ),
+            ROOM,
+            SUPPORT,
+            USER,
+            "$3",
+            NOW,
+        )
+        self.assertEqual(
+            found,
+            [
+                {"role": "user", "text": "", "image_description": "A settings page."},
+                {"role": "user", "text": "Look", "image_description": "A map."},
+            ],
+        )
+
+    async def test_a_replaced_reply_reads_as_it_does_now(self) -> None:
+        self.assertEqual(
+            await self._history(
+                (SUPPORT, 2, {**BOT, "body": "old"}),
+                (USER, 1, {"body": "typo"}),
+                (USER, 1, _edit("$1", "fixed")),
+                (USER, 0, {"body": "now"}),
+                (SUPPORT, 0, _edit("$0", "new")),
+                # The user cannot change what the bot said.
+                (USER, 0, _edit("$0", "forged")),
+                asked=3,
+            ),
+            [("support", "new"), ("user", "typo")],
+        )
+
+    async def test_wordless_messages_do_not_hide_the_words_before_them(self) -> None:
+        said = (USER, 1, {"body": "words"})
+        wordless = [(USER, 1, {"msgtype": "m.image", "body": "a.png"})] * (_PAGE + 5)
+        after = [(USER, 0, {"body": "later"})] * (_PAGE + 5)
+        found = await self._history(
+            said, *wordless, (USER, 0, {"body": "now"}), *after, asked=len(wordless) + 1
+        )
+        self.assertEqual(found, [("user", "words")])
+
     async def test_at_most_twenty_and_the_latest(self) -> None:
         chatter: List[Any] = [(USER, 1, {"body": str(n)}) for n in range(23)]
         found = await self._history(*chatter, asked=22)
@@ -176,6 +318,9 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.quiet = self._patch("quiet_state", AsyncMock(return_value=Quiet.NO))
         self.history = self._patch("recent_messages", AsyncMock(return_value=[]))
         self.ask = self._patch("ask_support", AsyncMock())
+        self.described = self._patch("stored_descriptions", AsyncMock(return_value={}))
+        self.picture = self._patch("encoded_picture", AsyncMock(return_value="cGlj"))
+        self.redoable = self._patch("redoable_reply", AsyncMock(return_value=None))
         self.sentry = self._patch("capture_message", MagicMock())
         self.proxy_guard = self._patch("assert_no_proxy_in_front_of", MagicMock())
         self.bot = self._bot()
@@ -242,7 +387,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_a_report_during_quiet_is_only_saved(self) -> None:
-        self.ask.return_value = None
+        self.ask.return_value = SupportAnswer("", False)
         for quiet in (Quiet.ESCALATED, Quiet.PERSON):
             self.ask.reset_mock()
             self.quiet.return_value = quiet
@@ -251,6 +396,116 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             await self.bot._answer(_event())
             self.ask.assert_awaited_once()
             self.assertIsNone(self._posted())
+
+    def _sent(self) -> List[Tuple[str, Dict[str, Any]]]:
+        calls = self.api.create_and_send_event_into_room.await_args_list
+        return [(c.args[0]["type"], c.args[0]["content"]) for c in calls]
+
+    async def test_a_picture_is_sent_once_and_its_description_kept(self) -> None:
+        picture = _event(msgtype="m.image", body="a.png", url="mxc://test/a")
+        self.ask.return_value = SupportAnswer("Hi", False, image_description="A map.")
+        await self.bot._answer(picture)
+        self.assertEqual(self.ask.await_args.args[0]["image"], "cGlj")
+        self.assertEqual(
+            self._sent()[0],
+            (REPRESENTATION_TYPE, representation_content("$ask", "A map.")),
+        )
+        self.assertEqual(self._sent()[1][1]["body"], "Hi")
+
+        self.described.return_value = {"$ask": "A map."}
+        await self.bot._answer(picture)
+        asked = self.ask.await_args.args[0]
+        self.assertEqual(asked["image_description"], "A map.")
+        self.assertNotIn("image", asked)
+        self.assertEqual(len(self._sent()), 3)
+
+    async def test_a_picture_in_a_quiet_report_is_described_too(self) -> None:
+        self.quiet.return_value = Quiet.ESCALATED
+        self.ask.return_value = SupportAnswer("", False, image_description="A map.")
+        report = {REPORT_KEY: {"screen": "practice"}}
+        await self.bot._answer(_event(msgtype="m.image", url="mxc://test/a", **report))
+        self.assertEqual(self.ask.await_args.args[0]["image"], "cGlj")
+        self.assertEqual([kind for kind, _ in self._sent()], [REPRESENTATION_TYPE])
+
+    async def test_the_reply_survives_a_picture_that_cannot_be_used(self) -> None:
+        picture = _event(msgtype="m.image", body="a.png", url="mxc://test/a")
+        self.ask.return_value = SupportAnswer("Hi", False, image_description="A map.")
+        self.api.create_and_send_event_into_room.side_effect = [RuntimeError(), None]
+        await self.bot._answer(picture)
+        self.assertEqual(self._sent()[1][1]["body"], "Hi")
+
+        self.api.create_and_send_event_into_room.side_effect = None
+        self.picture.side_effect = PictureUnavailableError("picture_too_large")
+        self.ask.return_value = SupportAnswer("Hi again", False)
+        await self.bot._answer(picture)
+        self.assertNotIn("image", self.ask.await_args.args[0])
+        self.assertEqual(self._sent()[2][1]["body"], "Hi again")
+        self.assertEqual(
+            self._reasons(), ["description_not_stored", "picture_too_large"]
+        )
+
+    def _redo_request(self) -> Any:
+        rejected = SimpleNamespace(
+            event_id="$reply", content={**BOT, "body": "Wrong", ANSWERS_KEY: "$ask"}
+        )
+        self.redoable.return_value = rejected
+        self.store = self.api._hs.get_datastores.return_value.main
+        self.store.get_event = AsyncMock(return_value=_event())
+        request = _event()
+        request.type = REDO_TYPE
+        request.event_id = "$redo"
+        request.content = {
+            "m.relates_to": {"rel_type": REDO_TYPE, "event_id": "$reply"},
+            REDO_TYPE: {"reason": "Not what I asked"},
+        }
+        self.assertTrue(self.bot._is_users_message(request))
+        return request
+
+    async def test_a_redo_replaces_the_reply(self) -> None:
+        request = self._redo_request()
+        self.ask.return_value = SupportAnswer("The team was told.", True, True)
+        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+        await self.bot._redo(request)
+        asked = self.ask.await_args.args[0]
+        self.assertEqual((asked["event_id"], asked["text"]), ("$ask", "help me please"))
+        self.assertEqual(
+            asked["redo"], {"rejected_reply": "Wrong", "reason": "Not what I asked"}
+        )
+        posted = self._posted()
+        assert posted is not None
+        content = posted["content"]
+        self.assertEqual(
+            content["m.relates_to"], {"rel_type": "m.replace", "event_id": "$reply"}
+        )
+        for level in (content, content["m.new_content"]):
+            self.assertEqual(level["body"], "The team was told.")
+            self.assertIs(level[SUPPORT_BOT_KEY], True)
+            self.assertIs(level[ESCALATED_KEY], True)
+
+    async def test_a_redo_that_fails_or_comes_late_changes_nothing(self) -> None:
+        request = self._redo_request()
+        self.ask.side_effect = ModerationCheckError("down")
+        await self.bot._redo(request)
+        self.assertEqual(self._reasons(), ["handler_failed"])
+        self.ask.side_effect = None
+        self.ask.return_value = SupportAnswer("Late", False)
+        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+        await self.bot._redo(request)
+        self.assertIsNone(self._posted())
+
+    async def test_a_redo_that_is_not_allowed_asks_nothing(self) -> None:
+        request = self._redo_request()
+        self.quiet.return_value = Quiet.PERSON
+        await self.bot._redo(request)
+        self.quiet.return_value = Quiet.NO
+        # The user removed their question.
+        self.store.get_event.return_value = SimpleNamespace(content={})
+        await self.bot._redo(request)
+        self.redoable.return_value = None
+        await self.bot._redo(request)
+        request.content = {}
+        await self.bot._redo(request)
+        self.ask.assert_not_awaited()
 
     async def test_a_ping_that_was_made_is_recorded_whoever_wrote_meanwhile(
         self,
@@ -376,6 +631,22 @@ class TestConfig(unittest.TestCase):
         )
         self.assertEqual(config.support_bot_user_id, SUPPORT)
         self.assertEqual(config.support_bot_email, "support@pangea.chat")
+
+    def test_support_must_be_exempt_while_moderation_is_on(self) -> None:
+        def parse(**moderation: Any) -> Any:
+            return PangeaChat.parse_config(
+                {
+                    **self.BASE,
+                    "moderation": {**self.CHOREO, **moderation},
+                    "support_bot": {"user_id": SUPPORT},
+                }
+            )
+
+        for tier in ({"tier1_enabled": True}, {"tier2_enabled": True}):
+            with self.assertRaisesRegex(ValueError, "exempt_user_id_globs"):
+                parse(**tier, exempt_user_id_globs=["@bot:test"])
+            config = parse(**tier, exempt_user_id_globs=["@bot:test", SUPPORT])
+            self.assertEqual(config.support_bot_user_id, SUPPORT)
 
     def test_half_configured_is_refused_at_startup(self) -> None:
         for block, moderation in (

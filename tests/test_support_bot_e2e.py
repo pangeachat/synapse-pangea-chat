@@ -3,6 +3,7 @@ homeserver, and stays quiet when it must."""
 
 from __future__ import annotations
 
+import base64
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
@@ -12,6 +13,7 @@ import psycopg2
 import requests
 
 from synapse_pangea_chat.support_bot.keys import (
+    ANSWERS_KEY,
     DESTINATION_KEY,
     ESCALATED_KEY,
     REPORT_KEY,
@@ -19,6 +21,11 @@ from synapse_pangea_chat.support_bot.keys import (
     SCREEN_KEY,
     SUPPORT_BOT_KEY,
 )
+from synapse_pangea_chat.support_bot.pictures import (
+    REPRESENTATION_TYPE,
+    representation_content,
+)
+from synapse_pangea_chat.support_bot.redo import REDO_TYPE
 
 from .base_e2e import BaseSynapseE2ETest
 from .mock_support_server import ANSWER, MockSupportServer
@@ -93,13 +100,34 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
 
     def _send(self, room: str, token: Optional[str], **content: Any) -> str:
         content.setdefault("msgtype", "m.text")
+        return self._send_event(room, token, "m.room.message", content)
+
+    def _send_event(
+        self, room: str, token: Optional[str], event_type: str, content: Any
+    ) -> str:
         self._txn = getattr(self, "_txn", 0) + 1
         return self._call(
             "PUT",
-            f"/rooms/{quote(room)}/send/m.room.message/{self.tag}-{self._txn}",
+            f"/rooms/{quote(room)}/send/{event_type}/{self.tag}-{self._txn}",
             token,
             content,
         )["event_id"]
+
+    def _events(self, room: str, token: str, event_type: str) -> List[Dict[str, Any]]:
+        chunk = self._call(
+            "GET", f"/rooms/{quote(room)}/messages?dir=b&limit=50", token
+        )
+        return [e for e in reversed(chunk["chunk"]) if e["type"] == event_type]
+
+    def _send_picture(self, room: str, token: str, data: bytes) -> str:
+        response = requests.post(
+            f"{self.server_url}/_matrix/media/v3/upload?filename=a.png",
+            data=data,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "image/png"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        url = response.json()["content_uri"]
+        return self._send(room, token, msgtype="m.image", body="a.png", url=url)
 
     def _bot_posts(self, room: str, token: str) -> List[Dict[str, Any]]:
         chunk = self._call(
@@ -170,6 +198,7 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
                     "msgtype": "m.text",
                     "body": ANSWER["reply"],
                     SUPPORT_BOT_KEY: True,
+                    ANSWERS_KEY: event_id,
                     SCREEN_KEY: "settings",
                     DESTINATION_KEY: "/?left=settings",
                 }
@@ -216,6 +245,77 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertEqual(request["report"], report)
         self.assertEqual(request["text"], "This button does nothing")
         self.assertEqual(request["l1"], "fr")
+
+    async def test_a_picture_is_described_once_and_kept_in_the_chat(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        self.choreo.answer = {**ANSWER, "image_description": "A settings page."}
+
+        picture = self._send_picture(room, token, b"not really a png")
+
+        self._wait_for_posts(room, token, 1)
+        request = self._requests_for(room)[0]
+        self.assertEqual(base64.b64decode(request["image"]), b"not really a png")
+        stored = self._events(room, token, REPRESENTATION_TYPE)
+        self.assertEqual(
+            [(e["sender"], e["content"]) for e in stored],
+            [(SUPPORT, representation_content(picture, "A settings page."))],
+        )
+
+        # The user can write this type of event too, and it is not believed.
+        self._send_event(
+            room, token, REPRESENTATION_TYPE, representation_content(picture, "Lies")
+        )
+        self._send(room, token, body="What is that?")
+        self._wait_for_posts(room, token, 2)
+        self.assertEqual(
+            self._requests_for(room)[1]["history"][0],
+            {"role": "user", "text": "", "image_description": "A settings page."},
+        )
+
+    async def test_a_reply_is_written_again_once(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        asked = self._send(room, token, body="How do I change it?")
+        self._wait_for_posts(room, token, 1)
+        reply = self._events(room, token, "m.room.message")[-1]["event_id"]
+        self.choreo.answer = {
+            **ANSWER,
+            "reply": "The team was told.",
+            "escalate": True,
+            "escalation_reason": "Asked for a person",
+            "team_reached": True,
+        }
+        redo = {
+            "m.relates_to": {"rel_type": REDO_TYPE, "event_id": reply},
+            REDO_TYPE: {"reason": "Get me a person"},
+        }
+
+        self._send_event(room, token, REDO_TYPE, redo)
+
+        edit = self._wait_for_posts(room, token, 2)[1]
+        self.assertEqual(
+            edit["m.relates_to"], {"rel_type": "m.replace", "event_id": reply}
+        )
+        self.assertIs(edit["m.new_content"][ESCALATED_KEY], True)
+        request = self._requests_for(room)[1]
+        self.assertEqual(
+            (request["event_id"], request["text"]), (asked, "How do I change it?")
+        )
+        self.assertNotIn("history", request)
+        self.assertEqual(
+            request["redo"],
+            {"rejected_reply": ANSWER["reply"], "reason": "Get me a person"},
+        )
+
+        # Replaced once already, and the new reply said a person is coming.
+        self._send_event(room, token, REDO_TYPE, redo)
+        self._send(room, token, body="Thanks")
+        # A report is handed over even now: messages are taken in order, so its
+        # arrival shows the two before it were left alone.
+        self._send(room, token, body="Look", **{REPORT_KEY: {"screen": "practice"}})
+        self._wait(lambda: len(self._requests_for(room)) > 2, "the report")
+        self.assertEqual(self._requests_for(room)[2]["text"], "Look")
 
     async def test_a_slow_handler_does_not_slow_the_message(self) -> None:
         """Synapse answers the sender before it runs the hook, but the message
