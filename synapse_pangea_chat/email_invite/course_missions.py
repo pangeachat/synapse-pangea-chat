@@ -38,9 +38,11 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     Any,
+    Awaitable,
+    Callable,
     Collection,
     Dict,
     List,
@@ -51,7 +53,7 @@ from typing import (
     Tuple,
     TypeGuard,
 )
-from urllib.parse import quote, urlencode
+from urllib.parse import parse_qsl, quote, urlencode
 
 from synapse.logging.context import make_deferred_yieldable, run_in_background
 from synapse.module_api import ModuleApi
@@ -66,6 +68,10 @@ from synapse_pangea_chat.cms_http import cms_request, service_headers
 from synapse_pangea_chat.sentry_capture import capture_message
 
 COURSE_MISSIONS_STATE_EVENT_TYPE = "pangea.course_missions"
+# The ship's position on an undated trip, written by the course_trip pass.
+# Defined here beside the copy, not in course_trip, so the public catalog can
+# read both without importing course_trip, which imports the catalog.
+COURSE_POSITION_STATE_EVENT_TYPE = "pangea.course_position"
 # A course admin's power level: what a course asks for to send the list.
 COURSE_ADMIN_POWER = 100
 
@@ -75,6 +81,13 @@ COURSE_ADMIN_POWER = 100
 FETCH_TIMEOUT_SECONDS = 3
 # The course listing's own page size (choreo list_activity_plans_for_los).
 ACTIVITY_LIMIT = 200
+# The one-time slice of an existing course (an operator call, not a creation)
+# reads the whole library and every listed activity's position, so it gets
+# its own, longer bound and a page cap it refuses to exceed.
+SLICE_READ_TIMEOUT_SECONDS = 60
+SLICE_MAX_PAGES = 50
+# Activities whose positions one by-id read asks for.
+POINTS_BATCH = 100
 # Selected activities the page missed are read by id this many at a time, as
 # choreo does (_ID_LOOKUP_CHUNK), keeping each query string short.
 SELECTED_CHUNK = 40
@@ -562,6 +575,37 @@ def build_course_missions_content(
     return build_course_missions(quest, activities).content
 
 
+def activity_places(
+    docs: Sequence[Mapping[str, Any]],
+) -> Dict[str, Optional[str]]:
+    """Each placed activity's city key, as the CMS stores it (``city_key``,
+    cms cities.instructions.md), or None for one placed under no listed city.
+    An activity with no usable position in ``res.plan.coordinates`` (stored
+    ``[lng, lat]``; ``[0, 0]`` is the unplaced sentinel) is left out: its
+    place is unknown, which a slice treats differently from no city."""
+    places: Dict[str, Optional[str]] = {}
+    for doc in docs:
+        if not isinstance(doc, Mapping):
+            continue
+        plan = _plan(doc)
+        activity_id = plan.get("activity_id")
+        coordinates = plan.get("coordinates")
+        if not isinstance(activity_id, str) or not activity_id:
+            continue
+        if not isinstance(coordinates, list) or len(coordinates) != 2:
+            continue
+        lng, lat = coordinates
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) for v in (lat, lng)
+        ):
+            continue
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180) or (lat == 0 and lng == 0):
+            continue
+        key = doc.get("city_key")
+        places.setdefault(activity_id, key if isinstance(key, str) and key else None)
+    return places
+
+
 def _listing_clauses(l2: str) -> List[Tuple[str, str]]:
     return [
         ("where[and][0][req.source_request_hash][exists]", "false"),
@@ -653,11 +697,22 @@ def ranked_query(lo_id: str, l2: str, tier: str) -> str:
 
 
 class CourseMissionsReader:
-    def __init__(self, api: ModuleApi, cms_base_url: str, cms_api_key: str):
+    def __init__(
+        self,
+        api: ModuleApi,
+        cms_base_url: str,
+        cms_api_key: str,
+        slicer: Optional[Callable[[], Awaitable[Any]]] = None,
+    ):
         self._http = api.http_client
         self._clock = api._hs.get_clock()
         self._base = cms_base_url.rstrip("/") + "/api/"
         self._headers = service_headers(cms_api_key)
+        #: When set (course_missions_v2_enabled), a new course's copy is the
+        #: trip: ``slicer()`` answers a ``TripSlicer`` over the current city
+        #: list (None when the list cannot be read), and the copy is sliced
+        #: before it is written.
+        self._slicer = slicer
 
     async def _get(self, path: str, *, not_found: Optional[str] = None) -> Any:
         try:
@@ -772,11 +827,101 @@ class CourseMissionsReader:
         existing = await make_deferred_yieldable(existing_read)
         ranked = await make_deferred_yieldable(ranked_read)
         unfinished = [lo_id for lo_id in nothing if lo_id not in ranked]
-        return build_course_missions(
+        rows = [*rows, *(row for found in ranked.values() for row in found)]
+        built = build_course_missions(
             quest,
-            [*rows, *(row for found in ranked.values() for row in found)],
+            rows,
             existing=existing if unshown else (),
             unfinished=unfinished,
+        )
+        return await self._sliced(built, rows)
+
+    async def _sliced(
+        self, built: BuiltCourseMissions, rows: Sequence[Mapping[str, Any]]
+    ) -> BuiltCourseMissions:
+        """The trip (course-trip.instructions.md): each Can-Do sliced to its
+        city, from the rows the list was built from. Without a slicer, or the
+        city list (``None``, logged by the slicer), the list stays as built,
+        and the slice pass gives it cities later."""
+        if self._slicer is None:
+            return built
+        trip = await self._slicer()
+        if trip is None:
+            return built
+        copy, _ = trip.slice_copy(built.content, activity_places(rows), None)
+        return replace(built, content=copy)
+
+    async def _all_docs(self, collection: str, params: List[Any]) -> List[Any]:
+        """Every row a query matches, a page at a time; refuses rather than
+        answer with part of the result."""
+        docs: List[Any] = []
+        for page in range(1, SLICE_MAX_PAGES + 1):
+            found = await self._get(
+                f"{collection}?" + urlencode([*params, ("page", str(page))])
+            )
+            rows = found.get("docs") if isinstance(found, Mapping) else None
+            if not isinstance(rows, list):
+                raise CourseMissionsError(
+                    CMS_MALFORMED, f"{collection} read returned no docs list"
+                )
+            docs.extend(rows)
+            if found.get("hasNextPage") is not True:
+                return docs
+        raise CourseMissionsError(
+            CMS_MALFORMED,
+            f"{collection} read did not finish within {SLICE_MAX_PAGES} pages",
+        )
+
+    async def _complete_with_docs(
+        self, quest_id: str, listed: Sequence[str]
+    ) -> "tuple[Dict[str, Any], Dict[str, Optional[str]]]":
+        quest = await self._quest(quest_id)
+        l2 = quest_target_language(quest)
+        lo_ids = quest_lo_ids(quest)
+        if l2 is None:
+            raise CourseMissionsError(QUEST_MALFORMED, "quest has no target language")
+        docs: List[Any] = []
+        if lo_ids:
+            docs = await self._all_docs(
+                "activities-v2", parse_qsl(activities_query(lo_ids, l2))
+            )
+        places = activity_places(docs)
+        # A course's own list can name activities the library listing does
+        # not return (a teacher's copies, rows past the listing's page): their
+        # cities are read by id, so each is placed at its real city.
+        missing = [a for a in dict.fromkeys(listed) if a not in places]
+        for start in range(0, len(missing), POINTS_BATCH):
+            batch = missing[start : start + POINTS_BATCH]
+            rows = await self._all_docs(
+                "activities-v2",
+                [
+                    ("where[res.plan.activity_id][in]", ",".join(batch)),
+                    ("limit", str(POINTS_BATCH)),
+                    ("depth", "0"),
+                    ("select[res][plan][activity_id]", "true"),
+                    ("select[res][plan][coordinates]", "true"),
+                    ("select[city_key]", "true"),
+                ],
+            )
+            for activity_id, key in activity_places(rows).items():
+                places.setdefault(activity_id, key)
+        return build_course_missions_content(quest, docs), places
+
+    async def read_for_slice(
+        self, quest_id: str, listed: Sequence[str] = ()
+    ) -> "tuple[Dict[str, Any], Dict[str, Optional[str]]]":
+        """For the one-time slice: the quest's whole library as a version 1
+        copy, and the city of every placed activity it lists or the course
+        lists (``listed``). Raises :class:`CourseMissionsError` when either cannot be
+        read in full (unlike :meth:`read`, which answers None)."""
+        return await make_deferred_yieldable(
+            timeout_deferred(
+                deferred=run_in_background(
+                    self._complete_with_docs, quest_id, list(listed)
+                ),
+                timeout=SLICE_READ_TIMEOUT_SECONDS,
+                clock=self._clock,
+            )
         )
 
     async def _selected_rows(
