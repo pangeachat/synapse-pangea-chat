@@ -19,7 +19,13 @@ The homeserver notices when a user writes in their support chat, asks the choreo
 
 - **What a person writes in a support chat**, meaning a direct chat between one user and Support: text, or a picture, voice message or file, with or without words.
 - **Edits get no new answer**, and neither do messages from other bots, automated notices, or anything the Support account sends.
-- **The bot sees the recent chat.** The last 20 messages with words from the past 24 hours go with each question.
+- **The bot sees the recent chat.** The last 20 messages with words from the past 24 hours go with each question. A picture counts when the chat holds a description of it.
+- **The bot is told what a picture shows.** The choreographer describes each picture once, and the description is kept in the chat, as Pangea Bot does. A picture that is too large is left out, and the user still gets an answer to their words.
+
+## When a user asks for another reply
+
+- **A user can ask for a redo of a reply, as with other bot messages** (Will, 2026-12-31), and say what was wrong with it. The new reply takes the old one's place. When no new reply comes, the old one stays.
+- **Only the bot's latest reply can be redone, and only once.** A reply saying that the team was told cannot be redone, and nothing is redone during a quiet period.
 
 ## When the bot stays out
 
@@ -37,7 +43,7 @@ The homeserver notices when a user writes in their support chat, asks the choreo
 
 ## Moderation
 
-**The Support account is exempt from [message moderation](moderation.instructions.md)** (Will, 2026-12-30). The exemption covers the bot's replies and anything a person writes as Support. What the user writes in the support chat is moderated like any other message.
+**The Support account is exempt from [message moderation](moderation.instructions.md)** (Will, 2026-12-30). The exemption covers the bot's replies and anything a person writes as Support. What the user writes in the support chat is moderated like any other message. The exemption is a server setting, and Synapse refuses to start when the bot is on without it.
 
 ## Turning it on
 
