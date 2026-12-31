@@ -33,10 +33,9 @@ class Quiet(enum.Enum):
     NO = "no"
     #: The team was told and a person will answer here.
     ESCALATED = "escalated"
-    #: A person wrote as Support with no escalation before it. The design does
-    #: not cover this (open question on pangeachat/.github#1197); until it is
-    #: decided the bot leaves the conversation to them, but a user who presses
-    #: the ask-for-a-person control still reaches the team, who were never told.
+    #: A person wrote as Support with no escalation before it. The bot leaves
+    #: the conversation to them, but a user who presses the ask-for-a-person
+    #: control still reaches the team, who were never told.
     PERSON = "person"
 
 

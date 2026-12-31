@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Mapping
 from synapse_pangea_chat.support_bot.quiet import message_page
 
 HISTORY_MS = 24 * 60 * 60 * 1000
-HISTORY_MAX = 6
+HISTORY_MAX = 20
 
 #: Message types whose body is a caption only when it differs from the file's
 #: name (Matrix media captions).

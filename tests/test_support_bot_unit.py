@@ -148,10 +148,10 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
             [],
         )
 
-    async def test_at_most_six_and_the_latest(self) -> None:
-        chatter: List[Any] = [(USER, 1, {"body": str(n)}) for n in range(9)]
-        found = await self._history(*chatter, asked=8)
-        self.assertEqual([text for _, text in found], ["2", "3", "4", "5", "6", "7"])
+    async def test_at_most_twenty_and_the_latest(self) -> None:
+        chatter: List[Any] = [(USER, 1, {"body": str(n)}) for n in range(23)]
+        found = await self._history(*chatter, asked=22)
+        self.assertEqual([text for _, text in found], [str(n) for n in range(2, 22)])
 
 
 def _event(**content: Any) -> Any:
