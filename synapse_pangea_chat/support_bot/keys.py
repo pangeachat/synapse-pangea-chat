@@ -18,8 +18,8 @@ ESCALATED_KEY = "chat.pangea.support_escalated"
 #: On the bot's message that it reached its daily limit. Read only here, so that
 #: it is posted once a day.
 LIMIT_KEY = "chat.pangea.support_limit"
-#: On the reply after which the bot reads nothing more that day: the team was
-#: told. Read only here.
+#: On the message that says the bot reads nothing more that day: the team was told.
+#: Read only here.
 STOPPED_KEY = "chat.pangea.support_stopped"
 #: On a reply that suggests a next step, so that none is suggested for a day, and
 #: on one that states facts from the user's account, so that the handler can

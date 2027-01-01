@@ -729,14 +729,16 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertEqual([r["request_person"] for r in over], [False, False])
         self.assertNotIn("over_limit", self._requests_for(room)[LIMIT - 1])
 
-        # The last message read: the team is told and invited.
-        told = {"reply": "I asked the team.", "escalate": True, "team_reached": True}
-        self.choreo.answer = told
+        # The last message read: the team is told and invited, and the user told
+        # that it was the last, after the advice when they are in danger.
+        told = {"reply": "Call 911.", "escalate": True, "team_reached": True}
+        self.choreo.answer = {**told, "stop_note": "Hết rồi."}
         self._send(room, token, body="The last one")
-        stop = self._wait_for_posts(room, token, LIMIT + 2)[-1]
-        self.assertEqual(stop["body"], "I asked the team.")
+        advice, stop = self._wait_for_posts(room, token, LIMIT + 3)[-2:]
+        self.assertEqual((advice["body"], stop["body"]), ("Call 911.", "Hết rồi."))
+        self.assertNotIn(STOPPED_KEY, advice)
         self.assertEqual((stop[STOPPED_KEY], stop[ESCALATED_KEY]), (True, True))
-        self.assertIs(self._requests_for(room)[-1]["request_person"], True)
+        self.assertIs(self._requests_for(room)[-1]["last_read"], True)
         members = self._events(room, token, "m.room.member")
         self.assertIn(TEAM, [m["state_key"] for m in members])
 
@@ -744,13 +746,13 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         time.sleep(10)  # Synapse's own limit on how fast one person writes.
         self._send(room, token, body="A person", **{REQUEST_PERSON_KEY: True})
         time.sleep(3)
-        self.assertEqual(len(self._bot_posts(room, token)), LIMIT + 2)
+        self.assertEqual(len(self._bot_posts(room, token)), LIMIT + 3)
         self.assertEqual(len(self._requests_for(room)), LIMIT + 3)
 
         self.choreo.answer = dict(ANSWER)
         self._age_messages(room, 25)
         self._send(room, token, body="The next day")
-        posts = self._wait_for_posts(room, token, LIMIT + 3)
+        posts = self._wait_for_posts(room, token, LIMIT + 4)
         self.assertEqual(posts[-1]["body"], ANSWER["reply"])
 
     async def test_a_person_answering_as_support_is_left_to_it(self) -> None:

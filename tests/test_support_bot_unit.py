@@ -175,6 +175,11 @@ class TestDailyLimit(unittest.IsolatedAsyncioTestCase):
         today = await self._today((SUPPORT, 25, stop), *replies, *hms, max_messages=3)
         self.assertIs(today.limit, DailyLimit.LAST_READ)
 
+    async def test_the_bots_fixed_messages_are_no_replies(self) -> None:
+        for mark in (LIMIT_KEY, STOPPED_KEY):
+            fixed = [(SUPPORT, 1, {**BOT, mark: True})] * 5
+            self.assertIs((await self._today(*fixed)).limit, DailyLimit.OPEN)
+
     async def test_a_step_is_suggested_once_a_day(self) -> None:
         step = {**BOT, SUGGESTED_KEY: True}
         for message, expected in (
@@ -829,21 +834,55 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(LIMIT_KEY, posted["content"])
             self.assertNotIn(STOPPED_KEY, posted["content"])
 
-    async def test_the_last_message_read_tells_the_team(self) -> None:
-        self.limit.return_value = Today(DailyLimit.LAST_READ, True)
-        for reached in (True, False):
-            with self.subTest(reached=reached):
+    def _all_posted(self) -> List[Dict[str, Any]]:
+        calls = self.api.create_and_send_event_into_room.await_args_list
+        return [call.args[0]["content"] for call in calls]
+
+    async def test_the_last_message_read_tells_the_user_it_is_the_last(self) -> None:
+        self.limit.return_value = Today(DailyLimit.LAST_READ)
+        for reply, note, expected in (
+            (None, "Hết rồi.", ["Hết rồi."]),
+            (None, None, [module.stop_text("help@example.org")]),
+            # In danger: the advice comes first.
+            ("Call 911.", "Hết rồi.", ["Call 911.", "Hết rồi."]),
+        ):
+            with self.subTest(reply=reply, note=note):
                 self.api.create_and_send_event_into_room.reset_mock()
-                self.ask.return_value = SupportAnswer("A person.", True, reached)
+                self.ask.return_value = SupportAnswer(reply, True, True, stop_note=note)
                 await self.bot._answer(_event())
                 asked = self.ask.await_args.args[0]
-                self.assertIs(asked["request_person"], True)
+                self.assertIs(asked["last_read"], True)
                 self.assertIs(asked["over_limit"], True)
-                posted = self._posted()
-                assert posted is not None
-                self.assertEqual(posted["content"]["body"], "A person.")
-                # Not told: the next message is read and tries again.
-                self.assertEqual(STOPPED_KEY in posted["content"], reached)
+                self.assertIs(asked["request_person"], False)
+                posted = self._all_posted()
+                self.assertEqual([p["body"] for p in posted], expected)
+                self.assertIs(posted[-1][STOPPED_KEY], True)
+                self.assertIs(posted[-1][ESCALATED_KEY], True)
+                for earlier in posted[:-1]:
+                    self.assertNotIn(STOPPED_KEY, earlier)
+
+    async def test_the_bot_reads_on_until_the_team_was_told(self) -> None:
+        for reply, noted, expected in (
+            ("Call 911.", False, ["Call 911."]),
+            (None, False, [module.limit_text("help@example.org")]),
+            (None, True, []),
+        ):
+            with self.subTest(reply=reply, noted=noted):
+                self.api.create_and_send_event_into_room.reset_mock()
+                self.limit.return_value = Today(DailyLimit.LAST_READ, noted)
+                self.ask.return_value = SupportAnswer(reply, True, False)
+                await self.bot._answer(_event())
+                posted = self._all_posted()
+                self.assertEqual([p["body"] for p in posted], expected)
+                for content in posted:
+                    self.assertNotIn(STOPPED_KEY, content)
+
+    async def test_only_the_last_message_is_sent_as_the_last(self) -> None:
+        self.ask.return_value = SupportAnswer(None, False)
+        for limit in (DailyLimit.OPEN, DailyLimit.READ_ONLY):
+            self.limit.return_value = Today(limit, True)
+            await self.bot._answer(_event())
+            self.assertNotIn("last_read", self.ask.await_args.args[0])
 
     async def test_after_that_nothing_is_sent(self) -> None:
         self.limit.return_value = Today(DailyLimit.STOPPED, True)
@@ -1516,6 +1555,19 @@ class TestAnswerShape(unittest.TestCase):
         told = {**nothing, "escalate": True, "team_reached": True}
         with self.assertRaises(ModerationCheckError):
             _validated(told, over_limit=True)
+
+    def test_the_last_message_may_have_only_the_stop_note(self) -> None:
+        told = {"reply": None, "escalate": True, "team_reached": True}
+        self.assertEqual(
+            _validated({**told, "stop_note": "Bye"}, over_limit=True, last_read=True),
+            SupportAnswer(None, True, True, stop_note="Bye"),
+        )
+        self.assertEqual(
+            _validated(told, over_limit=True, last_read=True),
+            SupportAnswer(None, True, True),
+        )
+        # Never on any other message.
+        self.assertIsNone(_validated({**self.GOOD, "stop_note": "Bye"}).stop_note)
 
     def test_anything_else_is_no_answer(self) -> None:
         answers: List[Any] = [

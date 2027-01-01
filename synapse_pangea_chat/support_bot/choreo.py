@@ -43,6 +43,9 @@ class SupportAnswer:
     #: Over the daily limit: that the bot has stopped answering, in the user's
     #: language.
     limit_note: Optional[str] = None
+    #: On the last message read that day: that the team was asked and the bot has
+    #: stopped reading, in the user's language.
+    stop_note: Optional[str] = None
     #: ``reply`` suggests what the user could do next.
     suggested_step: bool = False
     #: ``reply`` states facts from the user's account.
@@ -76,6 +79,7 @@ async def ask_support(
             result,
             quiet=payload.get("quiet") is True,
             over_limit=payload.get("over_limit") is True,
+            last_read=payload.get("last_read") is True,
         )
     except ModerationCheckError as error:
         _severed(error)
@@ -83,7 +87,11 @@ async def ask_support(
 
 
 def _validated(
-    result: Any, *, quiet: bool = False, over_limit: bool = False
+    result: Any,
+    *,
+    quiet: bool = False,
+    over_limit: bool = False,
+    last_read: bool = False,
 ) -> SupportAnswer:
     if not isinstance(result, dict):
         raise ModerationCheckError("support returned a non-object", KIND_SHAPE)
@@ -95,8 +103,9 @@ def _validated(
     if not isinstance(escalate, bool):
         raise ModerationCheckError("support did not say if it escalates", KIND_SHAPE)
     reply = _text(result, "reply")
-    # A user whose message went to the team is always told.
-    if reply is None and (escalate or not over_limit):
+    # A user whose message went to the team is always told: here, or for the last
+    # message read by the note that the bot has stopped.
+    if reply is None and (not over_limit or (escalate and not last_read)):
         raise ModerationCheckError("support returned no reply", KIND_SHAPE)
     reached = result.get("team_reached")
     if not isinstance(reached, bool) if escalate else reached is not None:
@@ -118,6 +127,7 @@ def _validated(
         image_description=description,
         reply_html=safe_html(html) if html is not None else None,
         limit_note=_text(result, "limit_note") if over_limit else None,
+        stop_note=_text(result, "stop_note") if last_read else None,
         suggested_step=result.get("suggested_step") is True,
         account_answer=result.get("account_answer") is True,
     )

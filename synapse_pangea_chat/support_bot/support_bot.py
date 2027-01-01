@@ -103,11 +103,22 @@ def no_answer_text(support_email: str) -> str:
     )
 
 
+# These two are the handler's own English texts, word for word.
 def limit_text(support_email: str) -> str:
     """For when the handler gives no note in the user's language."""
     return (
-        "This is an automated message. I have reached my limit for today in this "
-        f"chat. Please try again tomorrow, or email us at {support_email}."
+        "I have reached my limit for today in this chat and will answer again "
+        "tomorrow. If you need a person before then, email "
+        f"{support_email}."
+    )
+
+
+def stop_text(support_email: str) -> str:
+    """As ``limit_text``, for when the bot stops reading. The team was told."""
+    return (
+        "I have invited someone from the team to this chat. I won't read any more "
+        "messages here until tomorrow. If it is urgent, email "
+        f"{support_email}."
     )
 
 
@@ -278,9 +289,9 @@ class SupportBot:
         if limit is not DailyLimit.OPEN:
             request["over_limit"] = True
         if limit is DailyLimit.LAST_READ:
-            # Only the handler can tell the team, and it does when asked for a
-            # person. Until it has, the next message is read and tries again.
-            request["request_person"] = True
+            # Only the handler can tell the team, and for this message it always
+            # does. Until it has, the next message is read and tries again.
+            request["last_read"] = True
         await self._add_context(event, request)
         if limit is DailyLimit.OPEN:
             await self._add_about_user(event, request, today)
@@ -296,15 +307,15 @@ class SupportBot:
         # Before the reply, which says so.
         if reached:
             await self._invite_team(event)
-        if answer.reply is None:
-            if not today.noted:
-                note = answer.limit_note or limit_text(self._email)
-                await self._post(event, note, {LIMIT_KEY: True})
-            return
-        marks = _marks(answer)
-        if reached and limit is DailyLimit.LAST_READ:
-            marks[STOPPED_KEY] = True
-        await self._post(event, answer.reply, marks)
+        stopping = reached and limit is DailyLimit.LAST_READ
+        if answer.reply is not None:
+            await self._post(event, answer.reply, _marks(answer))
+        elif not stopping and not today.noted:
+            note = answer.limit_note or limit_text(self._email)
+            await self._post(event, note, {LIMIT_KEY: True})
+        if stopping:
+            note = answer.stop_note or stop_text(self._email)
+            await self._post(event, note, {STOPPED_KEY: True, ESCALATED_KEY: True})
 
     async def _redo(self, event: EventBase) -> None:
         """Answer the same message again and put the new reply in place of the
@@ -531,7 +542,12 @@ class SupportBot:
                     if "report" not in request or "redo" in request:
                         return None
                     request = {**request, "quiet": True}
-                    for key in ("over_limit", "about_user", "next_step_allowed"):
+                    for key in (
+                        "over_limit",
+                        "last_read",
+                        "about_user",
+                        "next_step_allowed",
+                    ):
                         request.pop(key, None)
                 answer = await self._call(request)
         except ModerationCheckError as e:

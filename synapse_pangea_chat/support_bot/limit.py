@@ -80,8 +80,12 @@ async def daily_limit(
             if content.get(LIMIT_KEY) is True:
                 noted = True
             # A removed reply was paid for too, and the user may remove any.
-            # A reply written again is a message of its own.
-            elif not content or content.get(SUPPORT_BOT_KEY) is True:
+            # A reply written again is a message of its own. The bot's fixed
+            # messages are no replies.
+            elif not content or (
+                content.get(SUPPORT_BOT_KEY) is True
+                and content.get(STOPPED_KEY) is not True
+            ):
                 replies += 1
         if len(recent) < len(rows):
             break
