@@ -37,6 +37,8 @@ class SupportAnswer:
     team_reached: Optional[bool] = None
     screen: Optional[str] = None
     destination_path: Optional[str] = None
+    #: In place of ``destination_path``: a page of the teacher dashboard.
+    dashboard_path: Optional[str] = None
     #: What the picture sent with the request shows, to be stored in the chat.
     image_description: Optional[str] = None
     #: ``reply`` with formatting, already cut down to what may be posted.
@@ -112,11 +114,10 @@ def _validated(
     if not isinstance(reached, bool) if escalate else reached is not None:
         raise ModerationCheckError("support returned a bad team_reached", KIND_SHAPE)
     screen = _text(result, "screen")
-    path = _text(result, "destination_path")
-    # An app path only: "//host" is another site to a browser.
-    if path is not None and (not path.startswith("/") or path.startswith("//")):
-        raise ModerationCheckError("support returned no app path", KIND_SHAPE)
-    if (screen is None) != (path is None):
+    path = _path(result, "destination_path")
+    dashboard = _path(result, "dashboard_path")
+    places = [place for place in (path, dashboard) if place is not None]
+    if len(places) != (screen is not None):
         raise ModerationCheckError("support returned half a button", KIND_SHAPE)
     html = _text(result, "reply_html")
     return SupportAnswer(
@@ -125,6 +126,7 @@ def _validated(
         team_reached=reached,
         screen=screen,
         destination_path=path,
+        dashboard_path=dashboard,
         image_description=description,
         reply_html=safe_html(html) if html is not None else None,
         limit_note=_text(result, "limit_note") if over_limit else None,
@@ -132,6 +134,14 @@ def _validated(
         suggested_step=_step(result.get("suggested_step")),
         account_answer=result.get("account_answer") is True,
     )
+
+
+def _path(result: Dict[str, Any], key: str) -> Optional[str]:
+    """A path without a host: "//host" is another site to a browser."""
+    path = _text(result, key)
+    if path is not None and not re.fullmatch(r"/([^/\\\s]\S*)?", path):
+        raise ModerationCheckError(f"support returned a bad {key}", KIND_SHAPE)
+    return path
 
 
 def _step(name: Any) -> Optional[str]:

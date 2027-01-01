@@ -49,6 +49,7 @@ from synapse_pangea_chat.support_bot.history import (
 from synapse_pangea_chat.support_bot.keys import (
     ACCOUNT_KEY,
     ANSWERS_KEY,
+    DASHBOARD_KEY,
     DESTINATION_KEY,
     ESCALATED_KEY,
     LIMIT_KEY,
@@ -699,9 +700,12 @@ def _asks_for_a_person(event: EventBase) -> bool:
 
 def _marks(answer: SupportAnswer) -> Dict[str, Any]:
     marks: Dict[str, Any] = formatted_content(answer.reply_html)
-    if answer.destination_path is not None:
+    if answer.screen is not None:
         marks[SCREEN_KEY] = answer.screen
+    if answer.destination_path is not None:
         marks[DESTINATION_KEY] = answer.destination_path
+    if answer.dashboard_path is not None:
+        marks[DASHBOARD_KEY] = answer.dashboard_path
     # The reply says whether the team was told.
     if answer.team_reached is True:
         marks[ESCALATED_KEY] = True

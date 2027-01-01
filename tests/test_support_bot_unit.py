@@ -30,10 +30,13 @@ from synapse_pangea_chat.support_bot.history import message_text, recent_message
 from synapse_pangea_chat.support_bot.keys import (
     ACCOUNT_KEY,
     ANSWERS_KEY,
+    DASHBOARD_KEY,
+    DESTINATION_KEY,
     ESCALATED_KEY,
     LIMIT_KEY,
     REPORT_KEY,
     REQUEST_PERSON_KEY,
+    SCREEN_KEY,
     STOPPED_KEY,
     SUGGESTED_KEY,
     SUPPORT_BOT_KEY,
@@ -813,6 +816,17 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._reasons(), ["about_user_unread"])
         self.assertEqual(self.sentry.call_args.kwargs["tags"]["kind"], "courses")
         self.assertNotIn("Ana", str(self.sentry.call_args_list))
+
+    async def test_a_dashboard_button_is_never_the_apps_route(self) -> None:
+        self.ask.return_value = SupportAnswer(
+            "Hi", False, screen="dashboard:seats", dashboard_path="/seats"
+        )
+        await self.bot._answer(_event())
+        posted = self._posted()
+        assert posted is not None
+        self.assertEqual(posted["content"][SCREEN_KEY], "dashboard:seats")
+        self.assertEqual(posted["content"][DASHBOARD_KEY], "/seats")
+        self.assertNotIn(DESTINATION_KEY, posted["content"])
 
     async def test_what_the_handler_marks_is_kept_on_the_reply(self) -> None:
         self.ask.return_value = SupportAnswer(
@@ -1672,6 +1686,12 @@ class TestAnswerShape(unittest.TestCase):
         with self.assertRaises(ModerationCheckError):
             _validated(told, over_limit=True)
 
+    def test_a_button_opens_one_place(self) -> None:
+        for key in ("destination_path", "dashboard_path"):
+            for path in ("/", "/seats?course=x"):
+                answer = _validated({**self.GOOD, "screen": "s", key: path})
+                self.assertEqual((answer.screen, getattr(answer, key)), ("s", path))
+
     def test_only_a_steps_name_is_kept(self) -> None:
         for step, expected in (
             ("get_the_app", "get_the_app"),
@@ -1709,6 +1729,17 @@ class TestAnswerShape(unittest.TestCase):
             {**self.GOOD, "screen": "settings"},
             {**self.GOOD, "screen": "s", "destination_path": "https://evil.test"},
             {**self.GOOD, "screen": "s", "destination_path": "//evil.test"},
+            {**self.GOOD, "screen": "s", "dashboard_path": "https://evil.test"},
+            {**self.GOOD, "screen": "s", "dashboard_path": "//evil.test"},
+            {**self.GOOD, "screen": "s", "dashboard_path": "/\\\\evil.test"},
+            {**self.GOOD, "screen": "s", "dashboard_path": "/a b"},
+            {**self.GOOD, "dashboard_path": "/seats"},
+            {
+                **self.GOOD,
+                "screen": "s",
+                "destination_path": "/",
+                "dashboard_path": "/seats",
+            },
         ]
         for bad in answers:
             with self.assertRaises(ModerationCheckError, msg=str(bad)):

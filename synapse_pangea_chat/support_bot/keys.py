@@ -30,3 +30,6 @@ ACCOUNT_KEY = "chat.pangea.support_account_answer"
 #: On an answer with a button: the screen's name and the app path it opens.
 SCREEN_KEY = "chat.pangea.support_screen"
 DESTINATION_KEY = "pangea.destination.path"
+#: For a button to a page of the teacher dashboard. A key of its own, because an
+#: installed app follows the one above as its own route.
+DASHBOARD_KEY = "pangea.destination.dashboard_path"
