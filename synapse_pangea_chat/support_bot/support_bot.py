@@ -38,6 +38,7 @@ from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
 from synapse_pangea_chat.moderation.log_safety import error_site
 from synapse_pangea_chat.sentry_capture import capture_message
 from synapse_pangea_chat.support_bot.choreo import SupportAnswer, ask_support
+from synapse_pangea_chat.support_bot.formatting import formatted_content
 from synapse_pangea_chat.support_bot.history import (
     MEDIA_TYPES,
     edited_id,
@@ -528,7 +529,7 @@ class SupportBot:
 
 
 def _marks(answer: SupportAnswer) -> Dict[str, Any]:
-    marks: Dict[str, Any] = {}
+    marks: Dict[str, Any] = formatted_content(answer.reply_html)
     if answer.destination_path is not None:
         marks[SCREEN_KEY] = answer.screen
         marks[DESTINATION_KEY] = answer.destination_path

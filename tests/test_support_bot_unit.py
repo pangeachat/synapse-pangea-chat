@@ -828,6 +828,45 @@ class TestAnswerShape(unittest.TestCase):
                 SupportAnswer("Hi", True, reached),
             )
 
+    #: Everything the handler's formatter can write.
+    FROM_HANDLER = (
+        "Open <strong>Settings</strong> &amp; tap:<ol><li>One<ul><li>a</li></ul>"
+        '</li></ol>Then<br>this:<ol start="2"><li>Two</li></ol>Or write to '
+        '<a href="mailto:support@pangea.chat">support@pangea.chat</a>.'
+    )
+
+    def test_formatting_is_optional_and_cut_down(self) -> None:
+        for html, expected in (
+            (None, None),
+            ("", None),
+            ("  ", None),
+            ("<p><br></p>", None),
+            ("<script></script>", None),
+            (
+                "<p><b>Open</b><br>this:</p><ul><li><strong>Chats</strong></li></ul>",
+                "<p><b>Open</b><br>this:</p><ul><li><strong>Chats</strong></li></ul>",
+            ),
+            (self.FROM_HANDLER, self.FROM_HANDLER),
+            ('<ol start="x" type="a"><li>a</li></ol>', "<ol><li>a</li></ol>"),
+            ("1 < 2 & 3", "1 &lt; 2 &amp; 3"),
+            ('<b onclick="x()" style="a">Hi</b><img src="x">', "<b>Hi</b>"),
+            ("<h1>Hi</h1><mx-reply> you</mx-reply><!-- no -->", "Hi you"),
+            (
+                '<a href="https://a.test/?x=1&amp;y=2" target="_blank">a</a>',
+                '<a href="https://a.test/?x=1&amp;y=2">a</a>',
+            ),
+            ('<a href="javascript:x()">a</a>', "<a>a</a>"),
+            ('<a href="jav&#x09;ascript:x()">a</a>', "<a>a</a>"),
+            ('<a href="http://a.test">a</a>', "<a>a</a>"),
+            ('<a href="//a.test">a</a>', "<a>a</a>"),
+            ('<a href="otherapp://open">a</a>', "<a>a</a>"),
+            ("<b>open", "<b>open</b>"),
+        ):
+            with self.subTest(html=html):
+                answer = _validated({**self.GOOD, "reply_html": html})
+                self.assertEqual(answer.reply, "Hi")
+                self.assertEqual(answer.reply_html, expected)
+
     def test_anything_else_is_no_answer(self) -> None:
         answers: List[Any] = [
             [],
@@ -837,6 +876,7 @@ class TestAnswerShape(unittest.TestCase):
             {**self.GOOD, "escalate": True},
             {**self.GOOD, "escalate": True, "team_reached": "yes"},
             {**self.GOOD, "team_reached": True},
+            {**self.GOOD, "reply_html": ["Hi"]},
             {**self.GOOD, "screen": "settings"},
             {**self.GOOD, "screen": "s", "destination_path": "https://evil.test"},
             {**self.GOOD, "screen": "s", "destination_path": "//evil.test"},

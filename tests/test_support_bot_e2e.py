@@ -276,12 +276,27 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
     async def test_a_reply_is_written_again_once(self) -> None:
         await self._ready()
         _, token, room = await self._chat()
+        # Formatting is for the reader: the handler is given the plain words.
+        self.choreo.answer = {**ANSWER, "reply_html": "<h1><b>Open</b> Settings</h1>"}
         asked = self._send(room, token, body="How do I change it?")
         self._wait_for_posts(room, token, 1)
-        reply = self._events(room, token, "m.room.message")[-1]["event_id"]
+        posted = self._events(room, token, "m.room.message")[-1]
+        reply = posted["event_id"]
+        self.assertEqual(
+            posted["content"],
+            {
+                "msgtype": "m.text",
+                "body": ANSWER["reply"],
+                "format": "org.matrix.custom.html",
+                "formatted_body": "<b>Open</b> Settings",
+                SUPPORT_BOT_KEY: True,
+                ANSWERS_KEY: asked,
+            },
+        )
         self.choreo.answer = {
             **ANSWER,
             "reply": "The team was told.",
+            "reply_html": "The <b>team</b> was told.",
             "escalate": True,
             "escalation_reason": "Asked for a person",
             "team_reached": True,
@@ -297,7 +312,12 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertEqual(
             edit["m.relates_to"], {"rel_type": "m.replace", "event_id": reply}
         )
-        self.assertIs(edit["m.new_content"][ESCALATED_KEY], True)
+        new = edit["m.new_content"]
+        self.assertIs(new[ESCALATED_KEY], True)
+        self.assertEqual(
+            (new["body"], new["formatted_body"]),
+            ("The team was told.", "The <b>team</b> was told."),
+        )
         request = self._requests_for(room)[1]
         self.assertEqual(
             (request["event_id"], request["text"]), (asked, "How do I change it?")
@@ -314,7 +334,12 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self._send_event(room, token, REDO_TYPE, redo)
         self._send(room, token, body="Thanks")
         self._wait_for_posts(room, token, 3)
-        self.assertEqual([r["text"] for r in self._requests_for(room)[2:]], ["Thanks"])
+        later = self._requests_for(room)[2:]
+        self.assertEqual([r["text"] for r in later], ["Thanks"])
+        self.assertEqual(
+            [m["text"] for m in later[0]["history"]],
+            ["How do I change it?", "The team was told."],
+        )
 
     async def test_a_slow_handler_does_not_slow_the_message(self) -> None:
         """Synapse answers the sender before it runs the hook, but the message

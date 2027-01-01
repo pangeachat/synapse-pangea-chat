@@ -16,6 +16,7 @@ from synapse_pangea_chat.moderation.choreo_client import (
     _exchange,
 )
 from synapse_pangea_chat.moderation.log_safety import _severed
+from synapse_pangea_chat.support_bot.formatting import safe_html
 
 SUPPORT_PATH = "/choreo/support"
 
@@ -35,6 +36,8 @@ class SupportAnswer:
     destination_path: Optional[str] = None
     #: What the picture sent with the request shows, to be stored in the chat.
     image_description: Optional[str] = None
+    #: ``reply`` with formatting, already cut down to what may be posted.
+    reply_html: Optional[str] = None
 
 
 async def ask_support(
@@ -89,6 +92,7 @@ def _validated(result: Any, *, quiet: bool = False) -> SupportAnswer:
         raise ModerationCheckError("support returned no app path", KIND_SHAPE)
     if (screen is None) != (path is None):
         raise ModerationCheckError("support returned half a button", KIND_SHAPE)
+    html = _text(result, "reply_html")
     return SupportAnswer(
         reply=reply,
         escalate=escalate,
@@ -96,6 +100,7 @@ def _validated(result: Any, *, quiet: bool = False) -> SupportAnswer:
         screen=screen,
         destination_path=path,
         image_description=description,
+        reply_html=safe_html(html) if html is not None else None,
     )
 
 
