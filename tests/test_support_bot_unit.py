@@ -322,7 +322,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.api = MagicMock()
         self.api.is_mine.return_value = True
         self.api.create_and_send_event_into_room = AsyncMock()
-        self.api.update_room_membership = AsyncMock()
+        self.join = self._patch("set_membership", AsyncMock())
         self.api.account_data_manager.get_global = AsyncMock(return_value=None)
         self.quiet = self._patch("quiet_state", AsyncMock(return_value=Quiet.NO))
         self.history = self._patch("recent_messages", AsyncMock(return_value=[]))

@@ -27,6 +27,7 @@ from synapse.util.async_helpers import Linearizer
 from synapse.util.duration import Duration
 from synapse.util.frozenutils import unfreeze
 
+from synapse_pangea_chat.blocked_join_gate.blocked_join_gate import set_membership
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
 from synapse_pangea_chat.config import PangeaChatConfig
 from synapse_pangea_chat.moderation.choreo_client import (
@@ -409,8 +410,15 @@ class SupportBot:
     async def _join(self, event: EventBase) -> None:
         """Take the invitation the app sends when a user opens the chat;
         nobody else accepts it. Joining again is a no-op."""
-        await self._api.update_room_membership(
-            self._support, self._support, event.room_id, Membership.JOIN
+        # Support opens every user's chat, so a limit on how fast one account
+        # joins would leave a user in a busy minute with no answer.
+        await set_membership(
+            self._api,
+            self._support,
+            self._support,
+            event.room_id,
+            Membership.JOIN,
+            ratelimit=False,
         )
         try:
             # So the person who answers sees it as a direct chat.

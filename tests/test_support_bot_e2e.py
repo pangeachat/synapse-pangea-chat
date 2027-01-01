@@ -385,6 +385,15 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertEqual(first, second)
         self.assertNotIn("support bot handler_failed", "\n".join(self.server_log()))
 
+    async def test_many_chats_opened_at_once_are_all_answered(self) -> None:
+        """More than Synapse lets one account join in a burst."""
+        await self._ready()
+        chats = [await self._chat(f"learner{n}") for n in range(12)]
+        for _, token, room in chats:
+            self._send(room, token, body="hello")
+        for _, token, room in chats:
+            self._wait_for_posts(room, token, 1)
+
     async def test_an_escalation_that_did_not_reach_the_team_does_not_quiet(
         self,
     ) -> None:
