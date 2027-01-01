@@ -43,6 +43,10 @@ class SupportAnswer:
     #: Over the daily limit: that the bot has stopped answering, in the user's
     #: language.
     limit_note: Optional[str] = None
+    #: ``reply`` suggests what the user could do next.
+    suggested_step: bool = False
+    #: ``reply`` states facts from the user's account.
+    account_answer: bool = False
 
 
 async def ask_support(
@@ -114,6 +118,8 @@ def _validated(
         image_description=description,
         reply_html=safe_html(html) if html is not None else None,
         limit_note=_text(result, "limit_note") if over_limit else None,
+        suggested_step=result.get("suggested_step") is True,
+        account_answer=result.get("account_answer") is True,
     )
 
 

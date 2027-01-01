@@ -37,6 +37,7 @@ from synapse_pangea_chat.moderation.choreo_client import (
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
 from synapse_pangea_chat.moderation.log_safety import error_site
 from synapse_pangea_chat.sentry_capture import capture_message
+from synapse_pangea_chat.support_bot.about_user import AboutUser
 from synapse_pangea_chat.support_bot.choreo import SupportAnswer, ask_support
 from synapse_pangea_chat.support_bot.formatting import formatted_content
 from synapse_pangea_chat.support_bot.history import (
@@ -46,6 +47,7 @@ from synapse_pangea_chat.support_bot.history import (
     recent_messages,
 )
 from synapse_pangea_chat.support_bot.keys import (
+    ACCOUNT_KEY,
     ANSWERS_KEY,
     DESTINATION_KEY,
     ESCALATED_KEY,
@@ -54,6 +56,7 @@ from synapse_pangea_chat.support_bot.keys import (
     REQUEST_PERSON_KEY,
     SCREEN_KEY,
     STOPPED_KEY,
+    SUGGESTED_KEY,
     SUPPORT_BOT_KEY,
 )
 from synapse_pangea_chat.support_bot.limit import DailyLimit, Today, daily_limit
@@ -126,6 +129,7 @@ class SupportBot:
         self._choreo_base_url = config.moderation_choreo_base_url or ""
         self._choreo_token = config.moderation_choreo_access_token or ""
         self._mark_direct = mark_direct
+        self._about = AboutUser(api, config)
         self._store: Any = api._hs.get_datastores().main
         self._clock = api._hs.get_clock()
         # One message at a time in a chat, so a second one sees the reply to the
@@ -267,7 +271,8 @@ class SupportBot:
                 await self._add_picture(event, request)
                 await self._ask(event, {**request, "quiet": True})
             return
-        limit, noted = await self._today(event)
+        today = await self._today(event)
+        limit = today.limit
         if limit is DailyLimit.STOPPED:
             return
         if limit is not DailyLimit.OPEN:
@@ -277,6 +282,8 @@ class SupportBot:
             # person. Until it has, the next message is read and tries again.
             request["request_person"] = True
         await self._add_context(event, request)
+        if limit is DailyLimit.OPEN:
+            await self._add_about_user(event, request, today)
         answer = await self._ask(event, request, lambda: self._stays_out(event))
         reached = answer is not None and answer.team_reached is True
         # A person may have written while the handler was working. A reply that
@@ -290,7 +297,7 @@ class SupportBot:
         if reached:
             await self._invite_team(event)
         if answer.reply is None:
-            if not noted:
+            if not today.noted:
                 note = answer.limit_note or limit_text(self._email)
                 await self._post(event, note, {LIMIT_KEY: True})
             return
@@ -302,11 +309,12 @@ class SupportBot:
     async def _redo(self, event: EventBase) -> None:
         """Answer the same message again and put the new reply in place of the
         one the user rejected, which stays when there is no new one."""
+        today = await self._today(event)
         found = (
             None
             if await self._stays_out(event)
             # Over the limit there is no new reply, so the one they have stays.
-            or (await self._today(event)).limit is not DailyLimit.OPEN
+            or today.limit is not DailyLimit.OPEN
             else await self._reply_to_redo(event)
         )
         if found is None:
@@ -315,6 +323,7 @@ class SupportBot:
         rejected, question = found
         request = await self._request(question)
         await self._add_context(question, request)
+        await self._add_about_user(question, request, today)
         request["redo"] = {
             "rejected_reply": message_text(rejected.content),
             "reason": redo_reason(event.content),
@@ -371,6 +380,16 @@ class SupportBot:
         )
         if history:
             request["history"] = history
+
+    async def _add_about_user(
+        self, event: EventBase, request: Dict[str, Any], today: Today
+    ) -> None:
+        request["about_user"] = await self._about.read(
+            event.sender,
+            lambda part, e: self._report("about_user_unread", event, e, kind=part),
+        )
+        if today.suggested:
+            request["next_step_allowed"] = False
 
     async def _add_picture(self, event: EventBase, request: Dict[str, Any]) -> None:
         """What the picture shows when the chat already says, else the picture.
@@ -512,7 +531,8 @@ class SupportBot:
                     if "report" not in request or "redo" in request:
                         return None
                     request = {**request, "quiet": True}
-                    request.pop("over_limit", None)
+                    for key in ("over_limit", "about_user", "next_step_allowed"):
+                        request.pop(key, None)
                 answer = await self._call(request)
         except ModerationCheckError as e:
             self._report("handler_failed", event, e, kind=e.kind)
@@ -643,4 +663,8 @@ def _marks(answer: SupportAnswer) -> Dict[str, Any]:
     # The reply says whether the team was told.
     if answer.team_reached is True:
         marks[ESCALATED_KEY] = True
+    if answer.suggested_step:
+        marks[SUGGESTED_KEY] = True
+    if answer.account_answer:
+        marks[ACCOUNT_KEY] = True
     return marks

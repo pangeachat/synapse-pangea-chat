@@ -31,7 +31,14 @@ class VerificationUnavailable(Exception):
 
 
 class VerifiedEducators:
-    def __init__(self, api: ModuleApi, config: PangeaChatConfig):
+    def __init__(
+        self,
+        api: ModuleApi,
+        config: PangeaChatConfig,
+        *,
+        timeout_seconds: int = TIMEOUT_SECONDS,
+    ):
+        self._timeout_seconds = timeout_seconds
         self._http = api.http_client
         self._reactor = api._hs.get_reactor()
         self._store = api._hs.get_datastores().main
@@ -62,7 +69,7 @@ class VerifiedEducators:
                 self._headers,
                 max_bytes=4_096,
                 body={"emails": addresses},
-                timeout_seconds=TIMEOUT_SECONDS,
+                timeout_seconds=self._timeout_seconds,
                 reactor=self._reactor,
             )
         except Exception as error:  # noqa: BLE001

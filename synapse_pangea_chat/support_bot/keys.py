@@ -21,6 +21,11 @@ LIMIT_KEY = "chat.pangea.support_limit"
 #: On the reply after which the bot reads nothing more that day: the team was
 #: told. Read only here.
 STOPPED_KEY = "chat.pangea.support_stopped"
+#: On a reply that suggests a next step, so that none is suggested for a day, and
+#: on one that states facts from the user's account, so that the handler can
+#: leave it out of what it saves. Read only here.
+SUGGESTED_KEY = "chat.pangea.support_suggested_step"
+ACCOUNT_KEY = "chat.pangea.support_account_answer"
 #: On an answer with a button: the screen's name and the app path it opens.
 SCREEN_KEY = "chat.pangea.support_screen"
 DESTINATION_KEY = "pangea.destination.path"

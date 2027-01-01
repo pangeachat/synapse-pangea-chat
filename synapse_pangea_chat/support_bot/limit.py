@@ -15,7 +15,12 @@ from enum import Enum
 from typing import Any, NamedTuple
 
 from synapse_pangea_chat.support_bot.history import edited_id
-from synapse_pangea_chat.support_bot.keys import LIMIT_KEY, STOPPED_KEY, SUPPORT_BOT_KEY
+from synapse_pangea_chat.support_bot.keys import (
+    LIMIT_KEY,
+    STOPPED_KEY,
+    SUGGESTED_KEY,
+    SUPPORT_BOT_KEY,
+)
 from synapse_pangea_chat.support_bot.quiet import message_pages
 
 LIMIT_MS = 24 * 60 * 60 * 1000
@@ -35,6 +40,8 @@ class Today(NamedTuple):
     limit: DailyLimit
     #: The user was told in the past 24 hours that the bot stopped answering.
     noted: bool = False
+    #: A reply in the past 24 hours suggested a next step.
+    suggested: bool = False
 
 
 async def daily_limit(
@@ -49,7 +56,7 @@ async def daily_limit(
     """For the user's message sent at ``now_ms``, which counts itself. Their
     later ones do not: messages are taken in order."""
     replies = messages = 0
-    noted = stopped = False
+    noted = stopped = suggested = False
     async for rows in message_pages(store, room_id):
         recent = [row for row in rows if now_ms - row[2] < LIMIT_MS]
         events = await store.get_events(
@@ -69,6 +76,7 @@ async def daily_limit(
                 messages += edited_id(content) is None
                 continue
             stopped = stopped or content.get(STOPPED_KEY) is True
+            suggested = suggested or content.get(SUGGESTED_KEY) is True
             if content.get(LIMIT_KEY) is True:
                 noted = True
             # A removed reply was paid for too, and the user may remove any.
@@ -83,4 +91,4 @@ async def daily_limit(
         limit = DailyLimit.READ_ONLY
     else:
         limit = DailyLimit.STOPPED if stopped else DailyLimit.LAST_READ
-    return Today(limit, noted)
+    return Today(limit, noted, suggested)

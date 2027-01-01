@@ -13,6 +13,7 @@ import psycopg2
 import requests
 
 from synapse_pangea_chat.support_bot.keys import (
+    ACCOUNT_KEY,
     ANSWERS_KEY,
     DESTINATION_KEY,
     ESCALATED_KEY,
@@ -21,6 +22,7 @@ from synapse_pangea_chat.support_bot.keys import (
     REQUEST_PERSON_KEY,
     SCREEN_KEY,
     STOPPED_KEY,
+    SUGGESTED_KEY,
     SUPPORT_BOT_KEY,
 )
 from synapse_pangea_chat.support_bot.pictures import (
@@ -222,8 +224,10 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
                 }
             ],
         )
+        asked = self._requests_for(room)
+        self.assertEqual(asked[0].pop("about_user")["base_language"], "es")
         self.assertEqual(
-            self._requests_for(room),
+            asked,
             [
                 {
                     "user_id": user_id,
@@ -624,6 +628,83 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertEqual(self._requests_for(room)[-1]["text"], "A new question")
         self.assertNotIn("quiet", self._requests_for(room)[-1])
         self.assertNotIn("handler_failed", "\n".join(self.server_log()))
+
+    async def test_what_the_bot_knows_about_the_user(self) -> None:
+        await self._ready()
+        user_id, token, room = await self._chat()
+
+        def account_data(kind: str, content: Any) -> None:
+            path = f"/user/{quote(user_id)}/account_data/{kind}"
+            self._call("PUT", path, token, content)
+
+        def create(**content: Any) -> str:
+            return str(self._call("POST", "/createRoom", token, content)["room_id"])
+
+        account_data(
+            "profile",
+            {
+                "user_settings": {
+                    "self_identified_role": "teacher",
+                    "source_language": "en",
+                    "target_language": "vi",
+                    "user_cefr": "A1",
+                },
+                "instructions_settings": {"InstructionsEnum.welcomeTutorial": True},
+            },
+        )
+        account_data(
+            "pangea.journey_checklist", {"steps": {"complete_practice": 1700000000000}}
+        )
+        plan = {"type": "pangea.course_plan", "state_key": "", "content": {"uuid": "x"}}
+        create(
+            name="Vietnamese 1",
+            creation_content={"type": "m.space"},
+            initial_state=[plan],
+        )
+        saved = {"room_ids": ["!a:x", "!b:x"]}
+        create(
+            creation_content={"type": "p.analytics", "lang_code": "vi"},
+            initial_state=[
+                {
+                    "type": "pangea.activity_room_ids",
+                    "state_key": "",
+                    "content": saved,
+                }
+            ],
+        )
+
+        self.choreo.answer = {**ANSWER, "suggested_step": True, "account_answer": True}
+        self._send(room, token, body="What plan am I on?")
+        post = self._wait_for_posts(room, token, 1)[0]
+        self.assertEqual((post[SUGGESTED_KEY], post[ACCOUNT_KEY]), (True, True))
+        asked = self._requests_for(room)[-1]
+        self.assertNotIn("next_step_allowed", asked)
+        self.assertEqual(
+            asked["about_user"],
+            {
+                "says_role": "teacher",
+                "base_language": "en",
+                "target_language": "vi",
+                "level_setting": "A1",
+                "tips_closed": ["welcomeTutorial"],
+                "first_time_steps": ["complete_practice"],
+                "prompts": {},
+                "courses": [{"name": "Vietnamese 1", "role": "admin"}],
+                "saved_sessions": {"vi": 2},
+                "level_reached": {},
+                # No confirmed address, so nobody is asked.
+                "verified_educator": False,
+            },
+        )
+
+        self.choreo.answer = dict(ANSWER)
+        self._send(room, token, body="Thanks")
+        self._wait_for_posts(room, token, 2)
+        asked = self._requests_for(room)[-1]
+        self.assertIs(asked["next_step_allowed"], False)
+        marked = [m.get("account_answer") for m in asked["history"]]
+        self.assertEqual(marked, [None, True])
+        self.assertNotIn("about_user_unread", "\n".join(self.server_log()))
 
     async def test_the_daily_limit(self) -> None:
         await self._ready()
