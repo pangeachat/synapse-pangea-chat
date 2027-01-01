@@ -61,7 +61,7 @@ from synapse_pangea_chat.support_bot.pictures import (
     representation_content,
     stored_descriptions,
 )
-from synapse_pangea_chat.support_bot.quiet import Quiet, quiet_state
+from synapse_pangea_chat.support_bot.quiet import person_is_answering
 from synapse_pangea_chat.support_bot.redo import (
     REDO_TYPE,
     redo_reason,
@@ -109,8 +109,8 @@ class SupportBot:
         self._mark_direct = mark_direct
         self._store: Any = api._hs.get_datastores().main
         self._clock = api._hs.get_clock()
-        # One message at a time in a chat, so a second one sees the escalation
-        # the first one caused.
+        # One message at a time in a chat, so a second one sees the reply to the
+        # first.
         self._chats = Linearizer("pangea_support_bot", clock=self._clock)
         # The checks before that run in the order the messages came, so a later
         # message never takes its turn first.
@@ -336,16 +336,16 @@ class SupportBot:
         """Whether the bot leaves ``event`` to a person, and so posts nothing
         for it. The one place that decides it, which is also where typing ends
         when a person takes over."""
-        quiet = await quiet_state(
+        if event.type != REDO_TYPE and event.content.get(REQUEST_PERSON_KEY) is True:
+            # The control always reaches the team.
+            return False
+        stays_out = await person_is_answering(
             self._store,
             event.room_id,
             self._support,
             event.event_id,
             event.origin_server_ts,
         )
-        stays_out = quiet is not Quiet.NO
-        if quiet is Quiet.PERSON and event.type != REDO_TYPE:
-            stays_out = event.content.get(REQUEST_PERSON_KEY) is not True
         if stays_out:
             self._typing.clear(event.room_id, event.event_id)
         return stays_out
@@ -532,8 +532,7 @@ def _marks(answer: SupportAnswer) -> Dict[str, Any]:
     if answer.destination_path is not None:
         marks[SCREEN_KEY] = answer.screen
         marks[DESTINATION_KEY] = answer.destination_path
-    # The reply says whether the team was told. When it was not, nobody is
-    # coming, so the bot keeps answering.
+    # The reply says whether the team was told.
     if answer.team_reached is True:
         marks[ESCALATED_KEY] = True
     return marks

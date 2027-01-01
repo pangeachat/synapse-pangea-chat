@@ -38,8 +38,7 @@ from synapse_pangea_chat.support_bot.pictures import (
 from synapse_pangea_chat.support_bot.quiet import (
     _PAGE,
     QUIET_MS,
-    Quiet,
-    quiet_state,
+    person_is_answering,
 )
 from synapse_pangea_chat.support_bot.redo import REDO_TYPE, redoable_reply
 from synapse_pangea_chat.support_bot.support_bot import SupportBot
@@ -90,52 +89,45 @@ class FakeStore:
         return {i: SimpleNamespace(content=self._contents[i]) for i in ids}
 
 
-class TestQuietState(unittest.IsolatedAsyncioTestCase):
-    async def _state(self, *messages: Any) -> Quiet:
-        """The state for a message the user sends at NOW."""
+class TestPersonIsAnswering(unittest.IsolatedAsyncioTestCase):
+    async def _quiet(self, *messages: Any) -> bool:
+        """For a message the user sends at NOW."""
         store = FakeStore([*messages, (USER, 0, {"body": "now"})])
-        return await quiet_state(store, ROOM, SUPPORT, f"${len(messages)}", NOW)
+        asked = f"${len(messages)}"
+        return await person_is_answering(store, ROOM, SUPPORT, asked, NOW)
 
-    async def test_bot_answers_keep_it_talking(self) -> None:
-        self.assertIs(await self._state(), Quiet.NO)
-        self.assertIs(await self._state((USER, 1, {}), (SUPPORT, 1, BOT)), Quiet.NO)
+    async def test_the_bot_keeps_talking_until_a_person_writes(self) -> None:
+        self.assertFalse(await self._quiet())
+        self.assertFalse(await self._quiet((USER, 1, {}), (SUPPORT, 1, BOT)))
+        # The team was told, and nobody has written yet.
+        told = (SUPPORT, 2, ESCALATED)
+        self.assertFalse(await self._quiet(told, (USER, 1, {})))
+        self.assertFalse(await self._quiet((SUPPORT, 2, _edit("$0", "y"))))
+        self.assertTrue(await self._quiet(told, (SUPPORT, 1, PERSON)))
 
-    async def test_escalation_quiets_for_a_day_of_silence(self) -> None:
-        self.assertIs(await self._state((SUPPORT, 23.9, ESCALATED)), Quiet.ESCALATED)
+    async def test_a_person_quiets_it_for_a_day_of_silence(self) -> None:
         self.assertEqual(QUIET_MS, 24 * HOUR)
-        self.assertIs(await self._state((SUPPORT, 24, ESCALATED)), Quiet.NO)
+        self.assertTrue(await self._quiet((SUPPORT, 23.9, PERSON)))
+        self.assertFalse(await self._quiet((SUPPORT, 24, PERSON)))
+        # Deleted: nothing left to tell whose it was.
+        self.assertFalse(await self._quiet((SUPPORT, 5, {})))
 
     async def test_a_message_from_either_side_restarts_the_day(self) -> None:
-        self.assertIs(
-            await self._state(
-                (SUPPORT, 60, ESCALATED), (USER, 40, {}), (SUPPORT, 20, PERSON)
-            ),
-            Quiet.ESCALATED,
+        person = (SUPPORT, 60, PERSON)
+        self.assertTrue(
+            await self._quiet(person, (USER, 40, {}), (SUPPORT, 20, PERSON))
         )
-
-    async def test_silence_in_the_past_ended_it(self) -> None:
-        self.assertIs(
-            await self._state(
-                (SUPPORT, 60, ESCALATED), (USER, 10, {}), (SUPPORT, 10, BOT)
-            ),
-            Quiet.NO,
-        )
-
-    async def test_a_person_without_an_escalation(self) -> None:
-        self.assertIs(await self._state((SUPPORT, 5, PERSON)), Quiet.PERSON)
-        self.assertIs(await self._state((SUPPORT, 25, PERSON)), Quiet.NO)
-        # Deleted: nothing left to tell whose it was.
-        self.assertIs(await self._state((SUPPORT, 5, {})), Quiet.NO)
+        self.assertTrue(await self._quiet(person, (USER, 40, {}), (USER, 20, {})))
+        # A silence in the past ended it.
+        self.assertFalse(await self._quiet(person, (USER, 10, {}), (SUPPORT, 9, BOT)))
 
     async def test_an_answer_that_arrived_meanwhile_counts(self) -> None:
         store = FakeStore([(USER, 0, {"body": "now"}), (SUPPORT, -0.01, PERSON)])
-        self.assertIs(await quiet_state(store, ROOM, SUPPORT, "$0", NOW), Quiet.PERSON)
+        self.assertTrue(await person_is_answering(store, ROOM, SUPPORT, "$0", NOW))
 
     async def test_reads_past_one_page(self) -> None:
         chatter: List[Any] = [(USER, 2, {})] * (_PAGE * 2)
-        self.assertIs(
-            await self._state((SUPPORT, 3, ESCALATED), *chatter), Quiet.ESCALATED
-        )
+        self.assertTrue(await self._quiet((SUPPORT, 3, PERSON), *chatter))
 
 
 def _edit(target: str, body: str, **keys: Any) -> Dict[str, Any]:
@@ -145,15 +137,6 @@ def _edit(target: str, body: str, **keys: Any) -> Dict[str, Any]:
         "m.relates_to": {"rel_type": "m.replace", "event_id": target},
         "m.new_content": {**BOT, **keys, "body": body},
     }
-
-
-class TestQuietAfterRedo(unittest.IsolatedAsyncioTestCase):
-    async def test_an_escalated_mark_in_an_edit_counts(self) -> None:
-        for keys, state in (({ESCALATED_KEY: True}, Quiet.ESCALATED), ({}, Quiet.NO)):
-            store = FakeStore(
-                [(SUPPORT, 2, BOT), (SUPPORT, 1, _edit("$0", "y", **keys))]
-            )
-            self.assertIs(await quiet_state(store, ROOM, SUPPORT, "$n", NOW), state)
 
 
 class TestRedoableReply(unittest.IsolatedAsyncioTestCase):
@@ -170,7 +153,12 @@ class TestRedoableReply(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self._allowed(reply, (SUPPORT, 0, _edit("$0", "y"))))
 
     async def test_never_an_escalation_a_person_or_the_user(self) -> None:
-        self.assertFalse(await self._allowed((SUPPORT, 1, ESCALATED)))
+        told = (SUPPORT, 1, ESCALATED)
+        self.assertFalse(await self._allowed(told))
+        # What the bot says after it, while a person is awaited, can be.
+        later = (SUPPORT, 0, BOT)
+        self.assertTrue(await self._allowed(told, later, target="$1"))
+        self.assertFalse(await self._allowed(told, later))
         self.assertFalse(await self._allowed((SUPPORT, 1, PERSON)))
         # The user cannot pass their own message off as the bot's.
         self.assertFalse(await self._allowed((USER, 1, BOT)))
@@ -325,7 +313,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.api.create_and_send_event_into_room = AsyncMock()
         self.join = self._patch("set_membership", AsyncMock())
         self.api.account_data_manager.get_global = AsyncMock(return_value=None)
-        self.quiet = self._patch("quiet_state", AsyncMock(return_value=Quiet.NO))
+        self.quiet = self._patch("person_is_answering", AsyncMock(return_value=False))
         self.history = self._patch("recent_messages", AsyncMock(return_value=[]))
         self.ask = self._patch("ask_support", AsyncMock())
         self.described = self._patch("stored_descriptions", AsyncMock(return_value={}))
@@ -383,7 +371,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         ):
             self.ask.return_value = answer
             self.ask.side_effect = None if answer else ModerationCheckError("down")
-            self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+            self.quiet.side_effect = [False, True]
             await self.bot._answer(_event())
             self.assertIsNone(self._posted())
 
@@ -418,20 +406,20 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         away = ModerationCheckError("refused", retryable=True)
         self.ask.side_effect = [away]
-        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON, Quiet.PERSON]
+        self.quiet.side_effect = [False, True, True]
         await self.bot._answer(_event())
         self.ask.assert_awaited_once()
 
         # Their report is still saved.
         self.ask.reset_mock()
         self.ask.side_effect = [away, SupportAnswer("", False)]
-        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON, Quiet.PERSON]
+        self.quiet.side_effect = [False, True, True]
         await self.bot._answer(_event(**{REPORT_KEY: {"screen": "practice"}}))
         self.assertIs(self.ask.await_args.args[0]["quiet"], True)
 
         self.ask.reset_mock()
         self.ask.side_effect = [away]
-        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+        self.quiet.side_effect = [False, True]
         await self.bot._redo(self._redo_request())
         self.ask.assert_awaited_once()
 
@@ -439,7 +427,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._reasons(), [])
 
     async def test_a_user_who_asks_for_a_person_is_retried_past_a_person(self) -> None:
-        self.quiet.return_value = Quiet.PERSON
+        self.quiet.return_value = True
         self.ask.side_effect = [
             ModerationCheckError("refused", retryable=True),
             SupportAnswer("The team was told.", True, True),
@@ -460,14 +448,12 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_report_during_quiet_is_only_saved(self) -> None:
         self.ask.return_value = SupportAnswer("", False)
-        for quiet in (Quiet.ESCALATED, Quiet.PERSON):
-            self.ask.reset_mock()
-            self.quiet.return_value = quiet
-            await self.bot._answer(_event(**{REPORT_KEY: {"screen": "practice"}}))
-            self.assertIs(self.ask.await_args.args[0]["quiet"], True)
-            await self.bot._answer(_event())
-            self.ask.assert_awaited_once()
-            self.assertIsNone(self._posted())
+        self.quiet.return_value = True
+        await self.bot._answer(_event(**{REPORT_KEY: {"screen": "practice"}}))
+        self.assertIs(self.ask.await_args.args[0]["quiet"], True)
+        await self.bot._answer(_event())
+        self.ask.assert_awaited_once()
+        self.assertIsNone(self._posted())
 
     def _sent(self) -> List[Tuple[str, Dict[str, Any]]]:
         calls = self.api.create_and_send_event_into_room.await_args_list
@@ -492,7 +478,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self._sent()), 3)
 
     async def test_a_picture_in_a_quiet_report_is_described_too(self) -> None:
-        self.quiet.return_value = Quiet.ESCALATED
+        self.quiet.return_value = True
         self.ask.return_value = SupportAnswer("", False, image_description="A map.")
         report = {REPORT_KEY: {"screen": "practice"}}
         await self.bot._answer(_event(msgtype="m.image", url="mxc://test/a", **report))
@@ -536,7 +522,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
     async def test_a_redo_replaces_the_reply(self) -> None:
         request = self._redo_request()
         self.ask.return_value = SupportAnswer("The team was told.", True, True)
-        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+        self.quiet.side_effect = [False, True]
         await self.bot._redo(request)
         asked = self.ask.await_args.args[0]
         self.assertEqual((asked["event_id"], asked["text"]), ("$ask", "help me please"))
@@ -561,15 +547,15 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._reasons(), ["handler_failed"])
         self.ask.side_effect = None
         self.ask.return_value = SupportAnswer("Late", False)
-        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+        self.quiet.side_effect = [False, True]
         await self.bot._redo(request)
         self.assertIsNone(self._posted())
 
     async def test_a_redo_that_is_not_allowed_asks_nothing(self) -> None:
         request = self._redo_request()
-        self.quiet.return_value = Quiet.PERSON
+        self.quiet.return_value = True
         await self.bot._redo(request)
-        self.quiet.return_value = Quiet.NO
+        self.quiet.return_value = False
         # The user removed their question.
         self.store.get_event.return_value = SimpleNamespace(content={})
         await self.bot._redo(request)
@@ -583,7 +569,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         self.ask.return_value = SupportAnswer("The team was told.", True, True)
-        self.quiet.side_effect = [Quiet.NO, Quiet.PERSON]
+        self.quiet.side_effect = [False, True]
         await self.bot._answer(_event())
         posted = self._posted()
         assert posted is not None
@@ -605,16 +591,14 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         asks_for_person = _event(**{REQUEST_PERSON_KEY: True})
         redo = self._redo_request()
         for event, quiet, redoable, shown in (
-            (_event(), Quiet.NO, True, True),
-            (_event(), Quiet.PERSON, True, False),
-            (_event(), Quiet.ESCALATED, True, False),
-            (report, Quiet.NO, True, True),
-            (report, Quiet.PERSON, True, False),
-            (asks_for_person, Quiet.PERSON, True, True),
-            (asks_for_person, Quiet.ESCALATED, True, False),
-            (redo, Quiet.NO, True, True),
-            (redo, Quiet.PERSON, True, False),
-            (redo, Quiet.NO, False, False),
+            (_event(), False, True, True),
+            (_event(), True, True, False),
+            (report, False, True, True),
+            (report, True, True, False),
+            (asks_for_person, True, True, True),
+            (redo, False, True, True),
+            (redo, True, True, False),
+            (redo, False, False, False),
         ):
             for invited in (False, True):
                 with self.subTest(event=event, quiet=quiet, invited=invited):
@@ -660,7 +644,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             return SupportAnswer("", False)
 
         self.ask.side_effect = ask
-        self.quiet.side_effect = [Quiet.NO, Quiet.NO, Quiet.PERSON, Quiet.PERSON]
+        self.quiet.side_effect = [False, False, True, True]
         report = _event(**{REPORT_KEY: {"screen": "practice"}})
         await self.bot._answer_safely(report, True, True)
         self.assertEqual(cleared, [False, True])

@@ -309,13 +309,12 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         )
 
         # Replaced once already, and the new reply said a person is coming.
+        # Messages are taken in order, so the next one arriving shows that this
+        # one was left alone.
         self._send_event(room, token, REDO_TYPE, redo)
         self._send(room, token, body="Thanks")
-        # A report is handed over even now: messages are taken in order, so its
-        # arrival shows the two before it were left alone.
-        self._send(room, token, body="Look", **{REPORT_KEY: {"screen": "practice"}})
-        self._wait(lambda: len(self._requests_for(room)) > 2, "the report")
-        self.assertEqual(self._requests_for(room)[2]["text"], "Look")
+        self._wait_for_posts(room, token, 3)
+        self.assertEqual([r["text"] for r in self._requests_for(room)[2:]], ["Thanks"])
 
     async def test_a_slow_handler_does_not_slow_the_message(self) -> None:
         """Synapse answers the sender before it runs the hook, but the message
@@ -485,37 +484,49 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
             ],
         )
 
-    async def test_quiet_after_an_escalation_until_a_day_of_silence(self) -> None:
+    async def test_it_keeps_answering_until_a_person_writes(self) -> None:
         await self._ready()
         _, token, room = await self._chat()
-        self.choreo.answer = {
+        told = {
             **ANSWER,
             "reply": "The team was told.",
             "escalate": True,
             "escalation_reason": "Asked for a person",
             "team_reached": True,
         }
+        self.choreo.answer = told
         self._send(room, token, body="A person", **{REQUEST_PERSON_KEY: True})
         posts = self._wait_for_posts(room, token, 1)
         self.assertEqual(posts[0]["body"], "The team was told.")
         self.assertIs(posts[0][ESCALATED_KEY], True)
-        asked = len(self._requests_for(room))
 
-        self._send(room, token, body="Thanks")
-        self._send(room, token, body="Hello?", **{REQUEST_PERSON_KEY: True})
-        # A report is still handed over to be kept, and still not answered.
-        # The handler has no reply to give for it.
+        self.choreo.answer = dict(ANSWER)
+        self._send(room, token, body="How do I change my language?")
+        posts = self._wait_for_posts(room, token, 2)
+        self.assertEqual(posts[1]["body"], ANSWER["reply"])
+        self.assertNotIn(ESCALATED_KEY, posts[1])
+
+        self._send(room, self.support_token, body="Hi, this is Ana")
+        asked = len(self._requests_for(room))
+        self._send(room, token, body="Hi Ana")
+        # A report is still handed over to be kept, and not answered. The
+        # handler has no reply to give for it.
         self.choreo.answer = {"reply": None, "escalate": False}
         self._send(room, token, body="Look", **{REPORT_KEY: {"screen": "practice"}})
         self._wait(lambda: len(self._requests_for(room)) > asked, "the report")
         self.assertEqual(len(self._requests_for(room)), asked + 1)
         self.assertIs(self._requests_for(room)[-1]["quiet"], True)
-        self.choreo.answer = dict(ANSWER)
 
+        # Asking for a person again still reaches the team.
+        self.choreo.answer = told
+        self._send(room, token, body="Hello?", **{REQUEST_PERSON_KEY: True})
+        self._wait_for_posts(room, token, 3)
+
+        self.choreo.answer = dict(ANSWER)
         self._age_messages(room, 25)
         self._send(room, token, body="A new question")
-        posts = self._wait_for_posts(room, token, 2)
-        self.assertEqual(len(posts), 2)
+        posts = self._wait_for_posts(room, token, 4)
+        self.assertEqual(len(posts), 4)
         self.assertEqual(self._requests_for(room)[-1]["text"], "A new question")
         self.assertNotIn("quiet", self._requests_for(room)[-1])
         self.assertNotIn("handler_failed", "\n".join(self.server_log()))

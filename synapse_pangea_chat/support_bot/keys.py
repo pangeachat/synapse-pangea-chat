@@ -13,8 +13,7 @@ SUPPORT_BOT_KEY = "chat.pangea.support_bot"
 #: to answer that message again. The last one before the reply may be another:
 #: the user can write while an answer is being made.
 ANSWERS_KEY = "chat.pangea.support_answers"
-#: On the bot's reply once the team was told. This is the record the quiet
-#: rule reads (``quiet.py``).
+#: On the bot's reply that told the team: the record of when they were told.
 ESCALATED_KEY = "chat.pangea.support_escalated"
 #: On an answer with a button: the screen's name and the app path it opens.
 SCREEN_KEY = "chat.pangea.support_screen"
