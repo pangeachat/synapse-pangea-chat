@@ -23,12 +23,16 @@ async def recent_messages(
     user_id: str,
     event_id: str,
     now_ms: int,
+    team_user_id: Optional[str] = None,
 ) -> List[Dict[str, str]]:
     """The last messages that say something before ``event_id``, oldest first,
-    and only the user's and Support's. A picture counts once it has a
+    and only the user's and Support's, among which the team's count. A picture counts once it has a
     description. A removed message has nothing left, and an edit is not a
     message of its own; a reply Support replaced is given as it reads now."""
     roles = {user_id: "user", support_user_id: "support"}
+    if team_user_id is not None:
+        # The handler knows one role for the bot and for a person on the team.
+        roles[team_user_id] = "support"
     replaced: Dict[str, str] = {}
     found: List[Dict[str, str]] = []
     # What arrived after the message is not what led to it.

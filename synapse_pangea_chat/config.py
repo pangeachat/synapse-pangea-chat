@@ -272,6 +272,9 @@ class PangeaChatConfig:
     # bot is off: turning it on is a rollout decision (deploy-note). Uses
     # moderation's choreo_base_url and choreo_access_token.
     support_bot_user_id: Optional[str] = None
+    # The team's shared account, which Support invites to a chat that needs a
+    # person. Unset, nobody is invited.
+    support_bot_team_user_id: Optional[str] = None
     # Given to a user when the bot has no answer or the team was not reached.
     support_bot_email: str = "support@pangea.chat"
     # Replies in one chat in 24 hours: each is a paid model call.

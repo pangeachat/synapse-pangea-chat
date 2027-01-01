@@ -32,6 +32,7 @@ from .base_e2e import BaseSynapseE2ETest
 from .mock_support_server import ANSWER, MockSupportServer
 
 SUPPORT = "@support:my.domain.name"
+TEAM = "@team:my.domain.name"
 EMAIL = "help@example.org"
 #: More replies than any other test here gets in one chat.
 LIMIT = 5
@@ -40,6 +41,7 @@ LIMIT = 5
 class TestSupportBotE2E(BaseSynapseE2ETest):
     choreo: MockSupportServer
     support_token: Optional[str] = None
+    team_token: Optional[str] = None
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -58,6 +60,7 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
                 },
                 "support_bot": {
                     "user_id": SUPPORT,
+                    "team_user_id": TEAM,
                     "email": EMAIL,
                     "daily_reply_limit": LIMIT,
                 },
@@ -69,6 +72,10 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
                 "support", "pw", False
             )
             self.assertEqual(user_id, SUPPORT)
+            user_id, cls.team_token = await self._register_localpart(
+                "team", "pw", False
+            )
+            self.assertEqual(user_id, TEAM)
 
     def _call(
         self, method: str, path: str, token: Optional[str], body: Any = None
@@ -484,9 +491,7 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self._wait(lambda: len(self._requests_for(room)) == 2, "the report")
         self.assertFalse(support_types())
 
-    async def test_an_escalation_that_did_not_reach_the_team_does_not_quiet(
-        self,
-    ) -> None:
+    async def test_nobody_is_invited_when_the_team_was_not_reached(self) -> None:
         await self._ready()
         _, token, room = await self._chat()
         self.choreo.answer = {
@@ -503,6 +508,8 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertTrue(self._requests_for(room)[0]["request_person"])
         self.assertEqual(posts[0]["body"], "I could not reach the team.")
         self.assertNotIn(ESCALATED_KEY, posts[0])
+        members = self._events(room, token, "m.room.member")
+        self.assertNotIn(TEAM, [m["state_key"] for m in members])
         self.choreo.reset()
         self._send(room, token, body="And another thing")
         self.assertEqual(
@@ -514,6 +521,57 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
                 {"role": "user", "text": "A person"},
                 {"role": "support", "text": "I could not reach the team."},
             ],
+        )
+
+    async def test_the_team_is_invited_answers_and_leaves(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        self.choreo.answer = {
+            **ANSWER,
+            "reply": "I invited someone from the team.",
+            "escalate": True,
+            "team_reached": True,
+        }
+        self._send(room, token, body="Can I talk to a person?")
+        self._wait_for_posts(room, token, 1)
+        # As the user sees it: the invitation, then the reply.
+        chunk = self._call(
+            "GET", f"/rooms/{quote(room)}/messages?dir=b&limit=3", token
+        )["chunk"]
+        reply, invitation = chunk[0], chunk[1]
+        self.assertEqual(reply["content"]["body"], "I invited someone from the team.")
+        self.assertEqual(
+            (
+                invitation["sender"],
+                invitation["state_key"],
+                invitation["content"]["membership"],
+            ),
+            (SUPPORT, TEAM, "invite"),
+        )
+
+        # Nobody has come yet: the bot is still the one who answers.
+        self.choreo.answer = dict(ANSWER)
+        self._send(room, token, body="Meanwhile, a question")
+        self._wait_for_posts(room, token, 2)
+
+        self._call("POST", f"/rooms/{quote(room)}/join", self.team_token, {})
+        self._send(room, self.team_token, body="Hi, this is Ana")
+        asked = len(self._requests_for(room))
+        self._send(room, token, body="Hi Ana")
+        self.choreo.answer = {"reply": None, "escalate": False}
+        self._send(room, token, body="Look", **{REPORT_KEY: {"screen": "practice"}})
+        self._wait(lambda: len(self._requests_for(room)) > asked, "the report")
+        self.assertEqual(len(self._requests_for(room)), asked + 1)
+        self.assertIs(self._requests_for(room)[-1]["quiet"], True)
+
+        self.choreo.answer = dict(ANSWER)
+        self._call("POST", f"/rooms/{quote(room)}/leave", self.team_token, {})
+        self._send(room, token, body="One more question")
+        posts = self._wait_for_posts(room, token, 3)
+        self.assertEqual(len(posts), 3)
+        self.assertIn(
+            {"role": "support", "text": "Hi, this is Ana"},
+            self._requests_for(room)[-1]["history"],
         )
 
     async def test_it_keeps_answering_until_a_person_writes(self) -> None:

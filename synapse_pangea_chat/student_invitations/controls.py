@@ -813,8 +813,18 @@ class Controls:
             return None
         if other is not None and await self._always_reachable(courses, other):
             return None
-        if not owners and other is not None:
-            return await self._with(courses, other, (MEDIA,))
+        if not owners:
+            if other is not None:
+                return await self._with(courses, other, (MEDIA,))
+            # A support chat the team was brought into: everybody else in it
+            # may be sent media directly.
+            others = await self._members(event.room_id) - {event.sender}
+            for member in others:
+                if not await self._always_reachable(courses, member):
+                    break
+            else:
+                if others:
+                    return None
         return media_in_room(courses, owners)
 
     async def _send_in(

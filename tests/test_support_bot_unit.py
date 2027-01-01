@@ -48,6 +48,7 @@ from synapse_pangea_chat.support_bot.typing_notice import TypingNotice
 
 SUPPORT = "@support:test"
 USER = "@ana:test"
+TEAM = "@team:test"
 ROOM = "!chat:test"
 HOUR = 3_600_000
 NOW = 1_800_000_000_000
@@ -319,6 +320,19 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
             [("support", "new"), ("user", "typo")],
         )
 
+    async def test_the_team_speaks_as_support_and_strangers_are_left_out(self) -> None:
+        store = FakeStore(
+            [
+                (TEAM, 1, {"body": "Ana here"}),
+                ("@x:test", 1, {"body": "hm"}),
+                (USER, 0, {"body": "now"}),
+            ]
+        )
+        self.assertEqual(
+            await recent_messages(store, ROOM, SUPPORT, USER, "$2", NOW, TEAM),
+            [{"role": "support", "text": "Ana here"}],
+        )
+
     async def test_wordless_messages_do_not_hide_the_words_before_them(self) -> None:
         said = (USER, 1, {"body": "words"})
         wordless = [(USER, 1, {"msgtype": "m.image", "body": "a.png"})] * (_PAGE + 5)
@@ -347,9 +361,12 @@ def _event(**content: Any) -> Any:
 
 
 class TestSupportBot(unittest.IsolatedAsyncioTestCase):
+    team: Optional[str] = None
+
     def setUp(self) -> None:
         self.api = MagicMock()
         self.api.is_mine.return_value = True
+        self.api.get_room_state = AsyncMock(return_value={})
         self.api.create_and_send_event_into_room = AsyncMock()
         self.join = self._patch("set_membership", AsyncMock())
         self.api.account_data_manager.get_global = AsyncMock(return_value=None)
@@ -374,6 +391,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
     def _bot(self) -> SupportBot:
         config = SimpleNamespace(
             support_bot_user_id=SUPPORT,
+            support_bot_team_user_id=self.team,
             support_bot_email="help@example.org",
             support_bot_daily_reply_limit=40,
             moderation_choreo_base_url="https://choreo.test",
@@ -925,6 +943,121 @@ class TestRetryable(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(await self._retryable(outcome), expected)
 
 
+class TestTeamAccount(TestSupportBot):
+    """Everything above holds with a team account too."""
+
+    team = TEAM
+
+    def _team_is(self, membership: str) -> None:
+        member = SimpleNamespace(content={"membership": membership})
+        key = ("m.room.member", TEAM)
+        self.api.get_room_state.return_value = {key: member}
+
+    async def test_an_escalation_invites_the_team_before_the_reply(self) -> None:
+        order: List[str] = []
+        self.join.side_effect = lambda *a, **_: order.append("invite")
+        post = self.api.create_and_send_event_into_room
+        post.side_effect = lambda *a: order.append("post")
+        self.ask.return_value = SupportAnswer("I asked the team.", True, True)
+        await self.bot._answer(_event())
+        self.assertEqual(order, ["invite", "post"])
+        args = self.join.await_args.args[1:]
+        self.assertEqual(args, (SUPPORT, TEAM, ROOM, "invite"))
+        self.assertIs(self.join.await_args.kwargs["ratelimit"], False)
+        posted = self._posted()
+        assert posted is not None
+        self.assertIs(posted["content"][ESCALATED_KEY], True)
+
+    async def test_nobody_is_invited_unless_the_reply_says_so(self) -> None:
+        for answer in (
+            SupportAnswer("Hi", False),
+            SupportAnswer("I could not reach the team.", True, False),
+        ):
+            for limit in (DailyLimit.OPEN, DailyLimit.REACHED):
+                self.limit.return_value = limit
+                self.ask.return_value = answer
+                await self.bot._answer(_event())
+        self.join.assert_not_awaited()
+
+    async def test_an_invited_team_is_not_invited_again(self) -> None:
+        self.ask.return_value = SupportAnswer("I asked the team.", True, True)
+        self._team_is("invite")
+        await self.bot._answer(_event())
+        self.join.assert_not_awaited()
+        self.assertIsNotNone(self._posted())
+
+    async def test_a_team_that_left_is_invited_again(self) -> None:
+        self.ask.return_value = SupportAnswer("I asked the team.", True, True)
+        self._team_is("leave")
+        await self.bot._answer(_event())
+        self.join.assert_awaited_once()
+
+    async def test_the_daily_limit_and_a_redo_invite_the_team(self) -> None:
+        self.ask.return_value = SupportAnswer("I asked the team.", True, True)
+        self.limit.return_value = DailyLimit.REACHED
+        await self.bot._answer(_event())
+        self.assertEqual(self.join.await_count, 1)
+        self.limit.return_value = DailyLimit.OPEN
+        await self.bot._redo(self._redo_request())
+        self.assertEqual(self.join.await_count, 2)
+
+    async def test_a_failed_invitation_is_reported_and_the_user_answered(self) -> None:
+        self.join.side_effect = RuntimeError()
+        self.ask.return_value = SupportAnswer("I invited someone.", True, True)
+        await self.bot._answer(_event())
+        self.assertEqual(self._reasons(), ["team_not_invited"])
+        posted = self._posted()
+        assert posted is not None
+        self.assertEqual(posted["content"]["body"], "I invited someone.")
+        self.assertIs(posted["content"][ESCALATED_KEY], True)
+
+    async def test_the_bot_is_quiet_only_while_the_team_is_in_the_chat(self) -> None:
+        typing = self.bot._typing = MagicMock()
+        self.ask.return_value = SupportAnswer("Hi", False)
+        for membership, answers in (("join", 0), ("invite", 1), ("leave", 1)):
+            for content in ({}, {REQUEST_PERSON_KEY: True}):
+                with self.subTest(membership=membership, content=content):
+                    self.ask.reset_mock()
+                    typing.reset_mock()
+                    self.api.create_and_send_event_into_room.reset_mock()
+                    self._team_is(membership)
+                    await self.bot._answer_safely(_event(**content), True, True)
+                    self.assertEqual(self.ask.await_count, answers)
+                    self.assertEqual(typing.show.call_count, answers)
+
+    async def test_a_report_to_the_team_in_the_chat_is_saved(self) -> None:
+        self._team_is("join")
+        self.ask.return_value = SupportAnswer("", False)
+        await self.bot._answer(_event(**{REPORT_KEY: {"screen": "practice"}}))
+        self.assertIs(self.ask.await_args.args[0]["quiet"], True)
+        self.assertIsNone(self._posted())
+
+    def test_who_may_be_in_a_support_chat(self) -> None:
+        def chat(**members: str) -> bool:
+            state: Any = {
+                ("m.room.member", f"@{name}:test"): SimpleNamespace(
+                    membership=membership
+                )
+                for name, membership in members.items()
+            }
+            state[("m.room.create", "")] = SimpleNamespace(content={})
+            return self.bot._is_support_chat(USER, state)
+
+        both = {"ana": "join", "support": "join"}
+        self.assertTrue(chat(**both))
+        for membership in ("invite", "join", "leave"):
+            self.assertTrue(chat(**both, team=membership))
+        self.assertFalse(chat(**both, friend="invite"))
+        self.assertFalse(chat(**both, team="join", friend="join"))
+        self.assertFalse(chat(ana="join", team="join"))
+
+    def test_the_team_is_not_a_user(self) -> None:
+        event = _event()
+        self.assertTrue(self.bot._is_users_message(event))
+        event.sender = TEAM
+        self.assertFalse(self.bot._is_users_message(event))
+
+
 class TestAnswerShape(unittest.TestCase):
     GOOD: Dict[str, Any] = {"reply": "Hi", "explained": True, "escalate": False}
 
@@ -1012,6 +1145,18 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(config.support_bot_user_id, SUPPORT)
         self.assertEqual(config.support_bot_email, "support@pangea.chat")
         self.assertEqual(config.support_bot_daily_reply_limit, 40)
+
+    def test_team_account(self) -> None:
+        def parse(team: Any) -> Any:
+            support_bot = {"user_id": SUPPORT, "team_user_id": team}
+            return PangeaChat.parse_config(
+                {**self.BASE, "moderation": self.CHOREO, "support_bot": support_bot}
+            )
+
+        self.assertEqual(parse(TEAM).support_bot_team_user_id, TEAM)
+        for bad in ("team", 5, SUPPORT):
+            with self.subTest(team=bad), self.assertRaises(ValueError):
+                parse(bad)
 
     def test_daily_reply_limit(self) -> None:
         def parse(limit: Any) -> Any:

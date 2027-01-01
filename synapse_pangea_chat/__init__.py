@@ -172,7 +172,9 @@ from synapse_pangea_chat.user_directory_search import UserDirectorySearch
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat")
 
-_SUPPORT_BOT_CONFIG_KEYS = frozenset({"user_id", "email", "daily_reply_limit"})
+_SUPPORT_BOT_CONFIG_KEYS = frozenset(
+    {"user_id", "team_user_id", "email", "daily_reply_limit"}
+)
 
 # Every key the `moderation` config block accepts. The retired regex key is in
 # the set on purpose: it has its own migration error, which says what to write
@@ -2058,6 +2060,17 @@ class PangeaChat:
                     f"moderation.{moderation_exempt.CONFIG_KEY} while moderation is on"
                 )
 
+        support_bot_team_user_id = support_bot.get("team_user_id")
+        if support_bot_team_user_id is not None and (
+            not isinstance(support_bot_team_user_id, str)
+            or not UserID.is_valid(support_bot_team_user_id)
+            or support_bot_team_user_id == support_bot_user_id
+        ):
+            raise ValueError(
+                'Config "support_bot.team_user_id" must be the Matrix ID of an '
+                "account other than support_bot.user_id"
+            )
+
         student_invitation_rate_limits = parse_rate_limits(config)
 
         # --- lti config ---
@@ -2075,6 +2088,7 @@ class PangeaChat:
         return PangeaChatConfig(
             student_invitation_rate_limits=student_invitation_rate_limits,
             support_bot_user_id=support_bot_user_id,
+            support_bot_team_user_id=support_bot_team_user_id,
             support_bot_email=support_bot_email,
             support_bot_daily_reply_limit=support_bot_daily_reply_limit,
             lti=lti_settings,

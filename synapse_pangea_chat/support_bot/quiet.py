@@ -1,6 +1,7 @@
 """Whether the bot stays out of a support chat, read from the chat itself.
 
-The bot is quiet from a message a person wrote as Support until 24 hours pass
+The bot is quiet while the team's account is in the chat (``support_bot.py``,
+from the room's members), and from a message a person wrote as Support until 24 hours pass
 with no message from either side. Telling the team does not quiet it: until
 somebody writes, the bot is the only one answering. No separate record is kept:
 the messages carry their times and the bot's carry ``SUPPORT_BOT_KEY``, so the

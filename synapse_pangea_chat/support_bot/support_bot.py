@@ -114,6 +114,11 @@ class SupportBot:
         assert config.support_bot_user_id is not None
         self._api = api
         self._support = config.support_bot_user_id
+        self._team = config.support_bot_team_user_id
+        if self._team is not None and not api.is_mine(self._team):
+            raise ValueError(
+                'Config "support_bot.team_user_id" must be an account on this server'
+            )
         self._email = config.support_bot_email
         self._daily_reply_limit = config.support_bot_daily_reply_limit
         self._choreo_base_url = config.moderation_choreo_base_url or ""
@@ -145,7 +150,7 @@ class SupportBot:
         """Awaited for every event on the homeserver, and the event reaches
         nobody's /sync until it returns: no I/O here."""
         try:
-            if not self._is_users_message(event) or not self._is_two_person_chat(
+            if not self._is_users_message(event) or not self._is_support_chat(
                 event.sender, state
             ):
                 return
@@ -176,7 +181,7 @@ class SupportBot:
             return False
         sender = event.sender
         if (
-            sender == self._support
+            sender in (self._support, self._team)
             or not self._api.is_mine(sender)
             or is_probable_bot_user_id(sender)
         ):
@@ -188,7 +193,7 @@ class SupportBot:
         # An edit is not a new question.
         return edited_id(event.content) is None
 
-    def _is_two_person_chat(self, sender: str, state: StateMap[EventBase]) -> bool:
+    def _is_support_chat(self, sender: str, state: StateMap[EventBase]) -> bool:
         """Only the sender and Support are in the room or invited to it."""
         support = state.get((EventTypes.Member, self._support))
         if support is None or support.membership not in (
@@ -205,7 +210,9 @@ class SupportBot:
             if event_type == EventTypes.Member
             and member.membership in (Membership.JOIN, Membership.INVITE)
         }
-        return present == {sender, self._support}
+        # The user and Support, with or without the team. Anyone else there makes
+        # it another kind of chat.
+        return present - {self._team} == {sender, self._support}
 
     async def _answer_safely(
         self, event: EventBase, invited: bool, invited_as_direct: bool
@@ -271,6 +278,9 @@ class SupportBot:
         if answer is None:
             await self._post(event, no_answer_text(self._email))
             return
+        # Before the reply, which says so.
+        if reached:
+            await self._invite_team(event)
         if limited:
             marks = {LIMIT_KEY: True, **({ESCALATED_KEY: True} if reached else {})}
             await self._post(event, limit_text(self._email, reached), marks)
@@ -298,10 +308,16 @@ class SupportBot:
             return
         # As for a first reply: a person may have written meanwhile, but a ping
         # that was made is always recorded.
-        if answer.team_reached is not True and await self._stays_out(event):
+        reached = answer.team_reached is True
+        if not reached and await self._stays_out(event):
             return
+        if reached:
+            await self._invite_team(event)
         await self._post(
-            question, answer.reply, _marks(answer), instead_of=rejected.event_id
+            question,
+            answer.reply,
+            _marks(answer),
+            instead_of=rejected.event_id,
         )
 
     async def _reply_to_redo(
@@ -335,6 +351,7 @@ class SupportBot:
             event.sender,
             event.event_id,
             event.origin_server_ts,
+            self._team,
         )
         if history:
             request["history"] = history
@@ -358,9 +375,13 @@ class SupportBot:
             self._report(e.reason, event)
 
     async def _stays_out(self, event: EventBase) -> bool:
-        """Whether the bot posts nothing for ``event``: a person is answering, or
-        the daily limit is reached and the user was told. The one place that
-        decides it, which is also where typing ends when a person takes over."""
+        """Whether the bot posts nothing for ``event``: the team is in the chat,
+        a person is answering as Support, or the daily limit is reached and the
+        user was told. The one place that decides it, which is also where typing
+        ends when a person takes over."""
+        if await self._team_membership(event.room_id) == Membership.JOIN:
+            self._typing.clear(event.room_id, event.event_id)
+            return True
         if event.type != REDO_TYPE and event.content.get(REQUEST_PERSON_KEY) is True:
             # The control always reaches the team.
             return False
@@ -380,6 +401,37 @@ class SupportBot:
         if stays_out:
             self._typing.clear(event.room_id, event.event_id)
         return stays_out
+
+    async def _team_membership(self, room_id: str) -> Optional[str]:
+        if self._team is None:
+            return None
+        key = (EventTypes.Member, self._team)
+        member = (await self._api.get_room_state(room_id, [key])).get(key)
+        return None if member is None else member.content.get("membership")
+
+    async def _invite_team(self, event: EventBase) -> None:
+        """Bring the team's account into the chat, for a reply that says it was
+        asked. The handler writes one that says it was not when its own alert
+        failed: nobody is invited then, so that what the user reads is true."""
+        if self._team is None:
+            return
+        try:
+            present = (Membership.INVITE, Membership.JOIN)
+            if await self._team_membership(event.room_id) not in present:
+                # Support invites for every user's chat, as it joins them.
+                await set_membership(
+                    self._api,
+                    self._support,
+                    self._team,
+                    event.room_id,
+                    Membership.INVITE,
+                    ratelimit=False,
+                )
+        except Exception as e:
+            reraise_if_cancelled(e)
+            # The reply is posted all the same: the handler's alert has reached
+            # the team, though the user sees no invitation.
+            self._report("team_not_invited", event, e)
 
     async def _daily_limit(self, event: EventBase) -> DailyLimit:
         return await daily_limit(
