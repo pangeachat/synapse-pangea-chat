@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from twisted.internet import defer
+from twisted.internet import defer, task
 from twisted.internet.error import ConnectionRefusedError
 from twisted.web.client import ResponseNeverReceived
 
@@ -43,6 +43,7 @@ from synapse_pangea_chat.support_bot.quiet import (
 )
 from synapse_pangea_chat.support_bot.redo import REDO_TYPE, redoable_reply
 from synapse_pangea_chat.support_bot.support_bot import SupportBot
+from synapse_pangea_chat.support_bot.typing_notice import TypingNotice
 
 SUPPORT = "@support:test"
 USER = "@ana:test"
@@ -597,6 +598,73 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("help me please", str(self.sentry.call_args_list))
         self.assertIsNone(self._posted())
 
+    async def test_typing_shows_only_for_a_message_that_gets_a_reply(self) -> None:
+        typing = self.bot._typing = MagicMock()
+        self.ask.return_value = SupportAnswer("Hi", False)
+        report = _event(**{REPORT_KEY: {"screen": "practice"}})
+        asks_for_person = _event(**{REQUEST_PERSON_KEY: True})
+        redo = self._redo_request()
+        for event, quiet, redoable, shown in (
+            (_event(), Quiet.NO, True, True),
+            (_event(), Quiet.PERSON, True, False),
+            (_event(), Quiet.ESCALATED, True, False),
+            (report, Quiet.NO, True, True),
+            (report, Quiet.PERSON, True, False),
+            (asks_for_person, Quiet.PERSON, True, True),
+            (asks_for_person, Quiet.ESCALATED, True, False),
+            (redo, Quiet.NO, True, True),
+            (redo, Quiet.PERSON, True, False),
+            (redo, Quiet.NO, False, False),
+        ):
+            for invited in (False, True):
+                with self.subTest(event=event, quiet=quiet, invited=invited):
+                    typing.reset_mock()
+                    self.quiet.return_value = quiet
+                    with patch.object(self.bot, "_is_direct", AsyncMock()):
+                        with patch.object(
+                            module,
+                            "redoable_reply",
+                            self.redoable if redoable else AsyncMock(return_value=None),
+                        ):
+                            await self.bot._answer_safely(event, invited, True)
+                    self.assertEqual(typing.show.called, shown)
+                    typing.clear.assert_called_with(ROOM, event.event_id)
+        self.assertEqual(self._reasons(), [])
+
+    async def test_typing_starts_after_the_join_and_outlasts_the_reply(self) -> None:
+        typing = self.bot._typing = MagicMock()
+        order: List[str] = []
+        self.join.side_effect = lambda *a, **_: order.append("join")
+        typing.show.side_effect = lambda *a: order.append("show")
+        typing.clear.side_effect = lambda *a: order.append("clear")
+        post = self.api.create_and_send_event_into_room
+        post.side_effect = lambda *a: order.append("post")
+        self.ask.return_value = SupportAnswer("Hi", False)
+        await self.bot._answer_safely(_event(), True, True)
+        self.assertEqual(order, ["join", "show", "post", "clear"])
+
+        order.clear()
+        post.side_effect = RuntimeError()
+        await self.bot._answer_safely(_event(), True, True)
+        self.assertEqual(order, ["join", "show", "clear"])
+
+    async def test_typing_ends_when_a_person_takes_over_a_report(self) -> None:
+        """What is left is saving the report, which may take a minute."""
+        typing = self.bot._typing = MagicMock()
+        cleared: List[bool] = []
+
+        async def ask(*_: Any, **__: Any) -> SupportAnswer:
+            cleared.append(typing.clear.called)
+            if len(cleared) == 1:
+                raise ModerationCheckError("refused", retryable=True)
+            return SupportAnswer("", False)
+
+        self.ask.side_effect = ask
+        self.quiet.side_effect = [Quiet.NO, Quiet.NO, Quiet.PERSON, Quiet.PERSON]
+        report = _event(**{REPORT_KEY: {"screen": "practice"}})
+        await self.bot._answer_safely(report, True, True)
+        self.assertEqual(cleared, [False, True])
+
     async def test_a_chat_that_is_not_direct_is_left_alone(self) -> None:
         await self.bot._answer_safely(_event(), False, False)
         self.ask.assert_not_awaited()
@@ -641,6 +709,81 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             event = _event()
             event.sender = sender
             self.assertFalse(self.bot._is_users_message(event), sender)
+
+
+class TestTypingNotice(unittest.TestCase):
+    def setUp(self) -> None:
+        self.reactor = task.Clock()
+        self.sent: List[bool] = []
+        #: What sending a notice does, for each one; then it just succeeds.
+        self.outcomes: List[Any] = []
+        api = MagicMock()
+        hs = api._hs
+        hs.hostname = "test"
+        hs.get_clock.return_value.call_later = (
+            lambda delay, f, *a, **_: self.reactor.callLater(delay.as_secs(), f, *a)
+        )
+        hs.get_federation_registry.return_value.on_edu = self._on_edu
+        api.run_as_background_process = lambda _, func, *args: defer.ensureDeferred(
+            func(*args)
+        )
+        self.typing = TypingNotice(api, SUPPORT)
+
+    async def _on_edu(self, kind: str, origin: str, content: Dict[str, Any]) -> None:
+        self.assertEqual((kind, origin), ("m.typing", "test"))
+        self.assertEqual((content["room_id"], content["user_id"]), (ROOM, SUPPORT))
+        self.sent.append(content["typing"])
+        outcome = self.outcomes.pop(0) if self.outcomes else None
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome is not None:
+            await outcome
+
+    def test_renewed_until_the_work_ends(self) -> None:
+        self.typing.show(ROOM, "$a")
+        self.assertEqual(self.sent, [True])
+        self.reactor.pump([20.0] * 6)
+        self.assertGreaterEqual(len(self.sent), 4)
+        self.assertNotIn(False, self.sent)
+        self.sent.clear()
+
+        self.typing.clear(ROOM, "$a")
+        self.typing.clear(ROOM, "$a")
+        self.reactor.pump([60.0] * 3)
+        self.assertEqual(self.sent, [False])
+        self.assertEqual(self.typing._done, {})
+
+    def test_an_older_message_does_not_clear_it_for_a_newer_one(self) -> None:
+        self.typing.show(ROOM, "$a")
+        self.typing.show(ROOM, "$b")
+        self.typing.clear(ROOM, "$a")
+        self.assertEqual(self.sent, [True])
+        self.typing.clear(ROOM, "$b")
+        self.assertEqual(self.sent, [True, False])
+
+    def test_off_never_overtakes_the_next_on(self) -> None:
+        slow: "defer.Deferred[None]" = defer.Deferred()
+        self.outcomes = [None, slow]
+        self.typing.show(ROOM, "$a")
+        self.typing.clear(ROOM, "$a")
+        self.typing.show(ROOM, "$b")
+        self.assertEqual(self.sent, [True, False])
+        slow.callback(None)
+        self.assertEqual(self.sent, [True, False, True])
+        self.typing.clear(ROOM, "$b")
+        self.assertEqual(self.sent, [True, False, True, False])
+
+    def test_a_notice_that_fails_or_hangs_stops_nothing(self) -> None:
+        self.outcomes = [RuntimeError("secret"), defer.Deferred()]
+        with self.assertLogs(
+            "synapse.modules.synapse_pangea_chat.support_bot", "WARNING"
+        ) as logs:
+            self.typing.show(ROOM, "$a")
+            self.reactor.pump([25.0, 10.0])
+            self.typing.clear(ROOM, "$a")
+        self.assertEqual(self.sent, [True, True, False])
+        self.assertEqual(len(logs.output), 2)
+        self.assertNotIn("secret", "".join(logs.output))
 
 
 class TestMessageText(unittest.TestCase):

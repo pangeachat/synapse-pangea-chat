@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
-from typing import Any, Awaitable, Callable, Dict, Mapping, Optional
+from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
 
 from synapse.api.constants import AccountDataTypes, EventTypes, Membership
 from synapse.events import EventBase
@@ -68,6 +68,7 @@ from synapse_pangea_chat.support_bot.redo import (
     redo_target,
     redoable_reply,
 )
+from synapse_pangea_chat.support_bot.typing_notice import TypingNotice
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat.support_bot")
 
@@ -111,6 +112,10 @@ class SupportBot:
         # One message at a time in a chat, so a second one sees the escalation
         # the first one caused.
         self._chats = Linearizer("pangea_support_bot", clock=self._clock)
+        # The checks before that run in the order the messages came, so a later
+        # message never takes its turn first.
+        self._arrivals = Linearizer("pangea_support_bot_arrivals", clock=self._clock)
+        self._typing = TypingNotice(api, self._support)
         # Support's m.direct is one read-modify-write list for every chat.
         self._direct = Linearizer("pangea_support_bot_direct", clock=self._clock)
         # Synapse can announce one event to a process more than once.
@@ -194,15 +199,20 @@ class SupportBot:
         self, event: EventBase, invited: bool, invited_as_direct: bool
     ) -> None:
         try:
-            if not (
-                (invited and invited_as_direct)
-                or await self._is_direct(event.sender, self._support, event.room_id)
-                or await self._is_direct(self._support, event.sender, event.room_id)
-            ):
-                return
+            async with self._arrivals.queue(event.room_id):
+                if not (
+                    (invited and invited_as_direct)
+                    or await self._is_direct(event.sender, self._support, event.room_id)
+                    or await self._is_direct(self._support, event.sender, event.room_id)
+                ):
+                    return
+                # Before waiting for a turn. An invited Support joins first.
+                if not invited:
+                    await self._show_typing(event)
             async with self._chats.queue(event.room_id):
                 if invited:
                     await self._join(event)
+                    await self._show_typing(event)
                 if event.type == REDO_TYPE:
                     await self._redo(event)
                 else:
@@ -210,10 +220,20 @@ class SupportBot:
         except Exception as e:
             reraise_if_cancelled(e)
             self._report("answer_failed", event, e)
+        finally:
+            self._typing.clear(event.room_id, event.event_id)
+
+    async def _show_typing(self, event: EventBase) -> None:
+        """Only for a message the bot is going to answer."""
+        if await self._stays_out(event):
+            return
+        if event.type == REDO_TYPE and await self._reply_to_redo(event) is None:
+            return
+        self._typing.show(event.room_id, event.event_id)
 
     async def _answer(self, event: EventBase) -> None:
         request = await self._request(event)
-        if await self._leaves_it_to_a_person(event, request):
+        if await self._stays_out(event):
             # The handler keeps every report. ``quiet``: only save it, with no
             # ping and no reply, because a person is already in this chat.
             if "report" in request:
@@ -221,13 +241,11 @@ class SupportBot:
                 await self._ask(event, {**request, "quiet": True})
             return
         await self._add_context(event, request)
-        answer = await self._ask(
-            event, request, lambda: self._leaves_it_to_a_person(event, request)
-        )
+        answer = await self._ask(event, request, lambda: self._stays_out(event))
         reached = answer is not None and answer.team_reached is True
         # A person may have written while the handler was working. A reply that
         # says the team was told is still posted: it is the only record of it.
-        if not reached and await self._leaves_it_to_a_person(event, request):
+        if not reached and await self._stays_out(event):
             return
         if answer is None:
             await self._post(event, no_answer_text(self._email))
@@ -237,13 +255,41 @@ class SupportBot:
     async def _redo(self, event: EventBase) -> None:
         """Answer the same message again and put the new reply in place of the
         one the user rejected, which stays when there is no new one."""
+        found = (
+            None if await self._stays_out(event) else await self._reply_to_redo(event)
+        )
+        if found is None:
+            logger.info("support bot: no redo for %s", event.event_id)
+            return
+        rejected, question = found
+        request = await self._request(question)
+        await self._add_context(question, request)
+        request["redo"] = {
+            "rejected_reply": message_text(rejected.content),
+            "reason": redo_reason(event.content),
+        }
+        answer = await self._ask(question, request, lambda: self._stays_out(event))
+        if answer is None:
+            return
+        # As for a first reply: a person may have written meanwhile, but a ping
+        # that was made is always recorded.
+        if answer.team_reached is not True and await self._stays_out(event):
+            return
+        await self._post(
+            question, answer.reply, _marks(answer), instead_of=rejected.event_id
+        )
+
+    async def _reply_to_redo(
+        self, event: EventBase
+    ) -> Optional[Tuple[EventBase, EventBase]]:
+        """The reply the user rejected and the message it answered, or None
+        when there is nothing to write again."""
         target = redo_target(event.content)
         rejected = target and await redoable_reply(
             self._store, event.room_id, self._support, target
         )
-        if not rejected or await self._is_quiet(event):
-            logger.info("support bot: no redo for %s", event.event_id)
-            return
+        if not rejected:
+            return None
         asked_id = rejected.content.get(ANSWERS_KEY)
         question = (
             await self._store.get_event(asked_id, allow_none=True)
@@ -252,24 +298,8 @@ class SupportBot:
         )
         # The user may have removed it since: there is nothing left to answer.
         if question is None or not question.content:
-            logger.info("support bot: no question to redo for %s", event.event_id)
-            return
-        request = await self._request(question)
-        await self._add_context(question, request)
-        request["redo"] = {
-            "rejected_reply": message_text(rejected.content),
-            "reason": redo_reason(event.content),
-        }
-        answer = await self._ask(question, request, lambda: self._is_quiet(event))
-        if answer is None:
-            return
-        # As for a first reply: a person may have written meanwhile, but a ping
-        # that was made is always recorded.
-        if answer.team_reached is not True and await self._is_quiet(event):
-            return
-        await self._post(
-            question, answer.reply, _marks(answer), instead_of=rejected.event_id
-        )
+            return None
+        return rejected, question
 
     async def _add_context(self, event: EventBase, request: Dict[str, Any]) -> None:
         await self._add_picture(event, request)
@@ -302,25 +332,23 @@ class SupportBot:
         except PictureUnavailableError as e:
             self._report(e.reason, event)
 
-    async def _is_quiet(self, event: EventBase) -> bool:
-        return await self._quiet_state(event) is not Quiet.NO
-
-    async def _quiet_state(self, event: EventBase) -> Quiet:
-        return await quiet_state(
+    async def _stays_out(self, event: EventBase) -> bool:
+        """Whether the bot leaves ``event`` to a person, and so posts nothing
+        for it. The one place that decides it, which is also where typing ends
+        when a person takes over."""
+        quiet = await quiet_state(
             self._store,
             event.room_id,
             self._support,
             event.event_id,
             event.origin_server_ts,
         )
-
-    async def _leaves_it_to_a_person(
-        self, event: EventBase, request: Mapping[str, Any]
-    ) -> bool:
-        quiet = await self._quiet_state(event)
-        if quiet is Quiet.PERSON:
-            return not request["request_person"]
-        return quiet is Quiet.ESCALATED
+        stays_out = quiet is not Quiet.NO
+        if quiet is Quiet.PERSON and event.type != REDO_TYPE:
+            stays_out = event.content.get(REQUEST_PERSON_KEY) is not True
+        if stays_out:
+            self._typing.clear(event.room_id, event.event_id)
+        return stays_out
 
     async def _request(self, event: EventBase) -> Dict[str, Any]:
         content = event.content

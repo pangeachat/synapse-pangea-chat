@@ -6,7 +6,7 @@ from __future__ import annotations
 import base64
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import psycopg2
@@ -393,6 +393,65 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
             self._send(room, token, body="hello")
         for _, token, room in chats:
             self._wait_for_posts(room, token, 1)
+
+    def _typing_watch(self, room: str, token: str) -> Callable[[], bool]:
+        """Whether an app that is already open shows Support typing now."""
+        since = self._sync(token)["next_batch"]
+        typing = False
+
+        def support_types() -> bool:
+            nonlocal since, typing
+            path = f"/sync?timeout=100&since={since}"
+            answer = self._call("GET", path, token)
+            since = answer["next_batch"]
+            joined = answer.get("rooms", {}).get("join", {}).get(room, {})
+            for event in joined.get("ephemeral", {}).get("events", []):
+                if event["type"] == "m.typing":
+                    typing = SUPPORT in event["content"]["user_ids"]
+            return typing
+
+        return support_types
+
+    async def test_support_types_until_the_reply(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        support_types = self._typing_watch(room, token)
+        self.choreo.delay_seconds = 3.0
+        # The first message, which Support joins for, and one in an open chat.
+        for count in (1, 2):
+            self._send(room, token, body="hello")
+            self._wait(support_types, "typing", 2.0)
+            self.assertEqual(len(self._bot_posts(room, token)), count - 1)
+            self._wait_for_posts(room, token, count)
+            self._wait(lambda: not support_types(), "its end", 2.0)
+
+        # Also through the wait before a second try, when both fail.
+        self.choreo.delay_seconds = 0.0
+        self.choreo.status = 503
+        self._send(room, token, body="hello?")
+        self._wait(lambda: len(self._requests_for(room)) == 3, "the first try")
+        time.sleep(1)
+        self.assertTrue(support_types())
+        self._wait_for_posts(room, token, 3)
+        self._wait(lambda: not support_types(), "its end", 2.0)
+        self.assertNotIn("not shown in", "\n".join(self.server_log()))
+
+    async def test_support_does_not_type_when_it_leaves_the_chat_to_a_person(
+        self,
+    ) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        self._send(room, token, body="Hello")
+        self._wait_for_posts(room, token, 1)
+        self._send(room, self.support_token, body="Hi, this is Ana")
+        support_types = self._typing_watch(room, token)
+        self.choreo.delay_seconds = 2.0
+
+        self._send(room, token, body="Look", **{REPORT_KEY: {"screen": "practice"}})
+
+        # The handler is being asked to save it, and nothing will be posted.
+        self._wait(lambda: len(self._requests_for(room)) == 2, "the report")
+        self.assertFalse(support_types())
 
     async def test_an_escalation_that_did_not_reach_the_team_does_not_quiet(
         self,
