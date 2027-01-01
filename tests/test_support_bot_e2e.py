@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -226,6 +227,8 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         )
         asked = self._requests_for(room)
         self.assertEqual(asked[0].pop("about_user")["base_language"], "es")
+        self.assertEqual(asked[0].pop("next_step_facts")["unread"], ["educator_list"])
+        self.assertEqual(asked[0].pop("suggested_steps"), [])
         self.assertEqual(
             asked,
             [
@@ -673,10 +676,14 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
             ],
         )
 
-        self.choreo.answer = {**ANSWER, "suggested_step": True, "account_answer": True}
+        self.choreo.answer = {
+            **ANSWER,
+            "suggested_step": "practice",
+            "account_answer": True,
+        }
         self._send(room, token, body="What plan am I on?")
         post = self._wait_for_posts(room, token, 1)[0]
-        self.assertEqual((post[SUGGESTED_KEY], post[ACCOUNT_KEY]), (True, True))
+        self.assertEqual((post[SUGGESTED_KEY], post[ACCOUNT_KEY]), ("practice", True))
         asked = self._requests_for(room)[-1]
         self.assertNotIn("next_step_allowed", asked)
         self.assertEqual(
@@ -705,6 +712,143 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         marked = [m.get("account_answer") for m in asked["history"]]
         self.assertEqual(marked, [None, True])
         self.assertNotIn("about_user_unread", "\n".join(self.server_log()))
+
+    async def test_what_a_next_step_is_worked_out_from(self) -> None:
+        await self._ready()
+        user_id, token, room = await self._chat()
+        teacher, teacher_token = await self.new_user("teacher")
+        bot, bot_token = await self._register_localpart(
+            f"bot-{uuid.uuid4().hex[:8]}", "pw", False
+        )
+
+        def event(kind: str, content: Any, key: str = "") -> Dict[str, Any]:
+            return {"type": kind, "state_key": key, "content": content}
+
+        def create(*state: Any, **content: Any) -> str:
+            body = {**content, "initial_state": list(state)}
+            reply = self._call("POST", "/createRoom", teacher_token, body)
+            return str(reply["room_id"])
+
+        def join(where: str, *tokens: str) -> None:
+            for who in tokens:
+                self._call("POST", f"/join/{quote(where)}", who, {})
+
+        def put(where: str, kind: str, content: Any, key: str = "") -> None:
+            path = f"/rooms/{quote(where)}/state/{kind}/{quote(key)}"
+            self._call("PUT", path, teacher_token, content)
+
+        link = {"via": [SUPPORT.split(":")[1]]}
+        course = create(
+            event("pangea.course_plan", {"uuid": "quest"}),
+            name="Vietnamese 1",
+            preset="public_chat",
+            creation_content={"type": "m.space"},
+        )
+
+        def session(name: str, *, listed: bool = True) -> Tuple[str, Dict[str, Any]]:
+            roles = {"roles": {"a": {"id": "a", "user_id": teacher}}}
+            made = create(
+                event("pangea.activity_plan", {"activity_id": name, "title": "long"}),
+                event("pangea.activity_roles", roles),
+                event("m.space.parent", link, course),
+                preset="public_chat",
+            )
+            if listed:
+                put(course, "m.space.child", link, made)
+            return made, roles
+
+        mine, roles = session("mine")
+        other, _ = session("other")
+        session("unlisted", listed=False)
+        removed, _ = session("removed")
+        put(course, "m.space.child", {}, removed)
+        join(course, token)
+        join(mine, token, bot_token)
+        time.sleep(10)  # Synapse's own limit on how fast one person writes.
+        left, _ = session("left")
+        join(left, token)
+        self._call("POST", f"/rooms/{quote(left)}/leave", token, {})
+        self._send(mine, teacher_token, body="secret words")
+        self._send(mine, token, body="secret words")
+
+        pusher = {
+            "kind": "http",
+            "app_id": "com.talktolearn.chat.data_message",
+            "app_display_name": "x",
+            "device_display_name": "x",
+            "pushkey": "secret key",
+            "lang": "en",
+            "data": {"url": "https://push.example.org/_matrix/push/v1/notify"},
+        }
+        self._call("POST", "/pushers/set", token, pusher)
+        journey = {"steps": {"a": 1}, "prompts": {"get_the_app": {"dismissCount": 2}}}
+        path = f"/user/{quote(user_id)}/account_data/pangea.journey_checklist"
+        self._call("PUT", path, token, journey)
+
+        self.choreo.answer = {**ANSWER, "suggested_step": "practice"}
+        self._send(room, token, body="Hello")
+        self._wait_for_posts(room, token, 1)
+        asked = self._requests_for(room)[-1]
+        self.assertEqual(asked["suggested_steps"], [])
+        self.assertNotIn("secret", str(asked["next_step_facts"]))
+        facts = asked["next_step_facts"]
+        self.assertEqual(facts["unread"], ["educator_list"])
+        self.assertEqual(facts["journey"], journey)
+        self.assertEqual(
+            facts["pushers"],
+            [{"kind": "http", "app_id": "com.talktolearn.chat.data_message"}],
+        )
+        self.assertGreater(facts["account"]["creation_ts"], 1_700_000_000_000)
+        rooms = {r["room_id"]: r for r in facts["rooms"]}
+        self.assertEqual(set(rooms), {course, mine})
+        self.assertEqual(rooms[course]["kind"], "course")
+        self.assertEqual(rooms[course]["name"], "Vietnamese 1")
+        self.assertEqual(rooms[course]["members"], sorted([teacher, user_id]))
+        self.assertNotIn("messages", rooms[course])
+        self.assertEqual(
+            [e["type"] for e in rooms[course]["state"]],
+            ["m.room.create", "m.room.power_levels", "pangea.course_plan"],
+        )
+        activity = rooms[mine]
+        self.assertEqual(activity["kind"], "activity")
+        self.assertEqual(activity["parent_course_room_id"], course)
+        self.assertEqual(activity["members"], sorted([teacher, user_id, bot]))
+        state = {e["type"]: e for e in activity["state"]}
+        self.assertEqual(state["pangea.activity_roles"]["content"], roles)
+        self.assertEqual(state["pangea.activity_roles"]["sender"], teacher)
+        self.assertEqual(
+            state["pangea.activity_plan"]["content"], {"activity_id": "mine"}
+        )
+        self.assertIsNone(activity["messages"]["bot"])
+        self.assertGreaterEqual(
+            activity["messages"]["mine"], activity["messages"]["person"]
+        )
+        sessions = {s["room_id"]: s for s in facts["course_sessions"]}
+        self.assertEqual(set(sessions), {other, left})
+        self.assertEqual(
+            sessions[other],
+            {
+                "course_room_id": course,
+                "room_id": other,
+                "activity_id": "other",
+                "members": [teacher],
+                "roles": roles,
+            },
+        )
+
+        # None for a day, and then the handler is told what it suggested.
+        self._send(room, token, body="Thanks")
+        self._wait_for_posts(room, token, 2)
+        asked = self._requests_for(room)[-1]
+        self.assertIs(asked["next_step_allowed"], False)
+        self.assertNotIn("next_step_facts", asked)
+        self._age_messages(room, 25)
+        self._send(room, token, body="Hello again")
+        self._wait_for_posts(room, token, 3)
+        asked = self._requests_for(room)[-1]
+        self.assertEqual(asked["suggested_steps"], ["practice"])
+        self.assertIn("next_step_facts", asked)
+        self.assertNotIn("next_step_unread", "\n".join(self.server_log()))
 
     async def test_the_daily_limit(self) -> None:
         await self._ready()

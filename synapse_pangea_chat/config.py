@@ -281,6 +281,8 @@ class PangeaChatConfig:
     support_bot_daily_reply_limit: int = 40
     # Over the reply limit, the user's messages in 24 hours that are still read.
     support_bot_daily_message_limit: int = 80
+    # After a reply that suggests a next step, how long the bot suggests none.
+    support_bot_suggestion_gap_minutes: int = 1440
 
     # --- blocked_join_gate config ---
     # Refuse knocks/joins from users every room admin has blocked. Off switch

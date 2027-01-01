@@ -173,7 +173,14 @@ from synapse_pangea_chat.user_directory_search import UserDirectorySearch
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat")
 
 _SUPPORT_BOT_CONFIG_KEYS = frozenset(
-    {"user_id", "team_user_id", "email", "daily_reply_limit", "daily_message_limit"}
+    {
+        "user_id",
+        "team_user_id",
+        "email",
+        "daily_reply_limit",
+        "daily_message_limit",
+        "suggestion_gap_minutes",
+    }
 )
 
 # Every key the `moderation` config block accepts. The retired regex key is in
@@ -2019,14 +2026,23 @@ class PangeaChat:
             raise ValueError('Config "support_bot.email" must be an email address')
         support_bot_daily_reply_limit = support_bot.get("daily_reply_limit", 40)
         support_bot_daily_message_limit = support_bot.get("daily_message_limit", 80)
+        support_bot_suggestion_gap_minutes = support_bot.get(
+            "suggestion_gap_minutes", 1440
+        )
         for name, limit in (
             ("daily_reply_limit", support_bot_daily_reply_limit),
             ("daily_message_limit", support_bot_daily_message_limit),
+            ("suggestion_gap_minutes", support_bot_suggestion_gap_minutes),
         ):
             if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
                 raise ValueError(
                     f'Config "support_bot.{name}" must be a whole number above zero'
                 )
+        # Only the past day of the chat is read for it.
+        if support_bot_suggestion_gap_minutes > 1440:
+            raise ValueError(
+                'Config "support_bot.suggestion_gap_minutes" must be at most 1440'
+            )
         if support_bot and support_bot_user_id is None:
             raise ValueError('Config "support_bot.user_id" is required')
         if support_bot_user_id is not None:
@@ -2092,6 +2108,7 @@ class PangeaChat:
             support_bot_email=support_bot_email,
             support_bot_daily_reply_limit=support_bot_daily_reply_limit,
             support_bot_daily_message_limit=support_bot_daily_message_limit,
+            support_bot_suggestion_gap_minutes=support_bot_suggestion_gap_minutes,
             lti=lti_settings,
             lti_config_error=lti_config_error,
             public_courses_burst_duration_seconds=public_courses_burst_duration_seconds,

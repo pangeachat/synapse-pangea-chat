@@ -6,6 +6,7 @@ nothing of the response in an exception), on another route.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Mapping, Optional
 
 import attr
@@ -46,8 +47,8 @@ class SupportAnswer:
     #: On the last message read that day: that the team was asked and the bot has
     #: stopped reading, in the user's language.
     stop_note: Optional[str] = None
-    #: ``reply`` suggests what the user could do next.
-    suggested_step: bool = False
+    #: The step that ``reply`` suggests to the user.
+    suggested_step: Optional[str] = None
     #: ``reply`` states facts from the user's account.
     account_answer: bool = False
 
@@ -128,9 +129,16 @@ def _validated(
         reply_html=safe_html(html) if html is not None else None,
         limit_note=_text(result, "limit_note") if over_limit else None,
         stop_note=_text(result, "stop_note") if last_read else None,
-        suggested_step=result.get("suggested_step") is True,
+        suggested_step=_step(result.get("suggested_step")),
         account_answer=result.get("account_answer") is True,
     )
+
+
+def _step(name: Any) -> Optional[str]:
+    """The step's name, which is kept in the chat. Anything else costs the user
+    no answer."""
+    known = isinstance(name, str) and re.fullmatch(r"[a-z0-9_]{1,60}", name)
+    return name if known else None
 
 
 def _text(result: Dict[str, Any], key: str) -> Optional[str]:

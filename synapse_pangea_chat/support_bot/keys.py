@@ -21,7 +21,8 @@ LIMIT_KEY = "chat.pangea.support_limit"
 #: On the message that says the bot reads nothing more that day: the team was told.
 #: Read only here.
 STOPPED_KEY = "chat.pangea.support_stopped"
-#: On a reply that suggests a next step, so that none is suggested for a day, and
+#: On a reply that suggests a next step, its name, so that none is suggested for a
+#: day and this one is not suggested again, and
 #: on one that states facts from the user's account, so that the handler can
 #: leave it out of what it saves. Read only here.
 SUGGESTED_KEY = "chat.pangea.support_suggested_step"

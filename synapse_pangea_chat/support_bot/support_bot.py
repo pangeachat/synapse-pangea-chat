@@ -60,6 +60,7 @@ from synapse_pangea_chat.support_bot.keys import (
     SUPPORT_BOT_KEY,
 )
 from synapse_pangea_chat.support_bot.limit import DailyLimit, Today, daily_limit
+from synapse_pangea_chat.support_bot.next_step import NextStepFacts
 from synapse_pangea_chat.support_bot.pictures import (
     PICTURE_TYPE,
     REPRESENTATION_TYPE,
@@ -141,6 +142,8 @@ class SupportBot:
         self._choreo_token = config.moderation_choreo_access_token or ""
         self._mark_direct = mark_direct
         self._about = AboutUser(api, config)
+        self._next_step = NextStepFacts(api)
+        self._suggestion_gap_ms = config.support_bot_suggestion_gap_minutes * 60 * 1000
         self._store: Any = api._hs.get_datastores().main
         self._clock = api._hs.get_clock()
         # One message at a time in a chat, so a second one sees the reply to the
@@ -295,6 +298,8 @@ class SupportBot:
         await self._add_context(event, request)
         if limit is DailyLimit.OPEN:
             await self._add_about_user(event, request, today)
+            if not today.suggested and not _asks_for_a_person(event):
+                await self._add_next_step_facts(event, request)
         answer = await self._ask(event, request, lambda: self._stays_out(event))
         reached = answer is not None and answer.team_reached is True
         # A person may have written while the handler was working. A reply that
@@ -402,6 +407,24 @@ class SupportBot:
         if today.suggested:
             request["next_step_allowed"] = False
 
+    async def _add_next_step_facts(
+        self, event: EventBase, request: Dict[str, Any]
+    ) -> None:
+        """What the handler works out a next step from. Without the steps it
+        already suggested it suggests none, so then nothing more is read."""
+        try:
+            request["suggested_steps"] = await self._next_step.suggested_steps(
+                event.room_id, self._support
+            )
+        except Exception as e:
+            reraise_if_cancelled(e)
+            self._report("next_step_unread", event, e, kind="suggested_steps")
+            return
+        request["next_step_facts"] = await self._next_step.read(
+            event.sender,
+            lambda part, e: self._report("next_step_unread", event, e, kind=part),
+        )
+
     async def _add_picture(self, event: EventBase, request: Dict[str, Any]) -> None:
         """What the picture shows when the chat already says, else the picture.
         Without either the user still gets an answer to their words."""
@@ -481,6 +504,7 @@ class SupportBot:
             event.origin_server_ts,
             self._daily_reply_limit,
             self._daily_message_limit,
+            self._suggestion_gap_ms,
         )
 
     async def _request(self, event: EventBase) -> Dict[str, Any]:
@@ -547,6 +571,8 @@ class SupportBot:
                         "last_read",
                         "about_user",
                         "next_step_allowed",
+                        "next_step_facts",
+                        "suggested_steps",
                     ):
                         request.pop(key, None)
                 answer = await self._call(request)
@@ -680,7 +706,7 @@ def _marks(answer: SupportAnswer) -> Dict[str, Any]:
     if answer.team_reached is True:
         marks[ESCALATED_KEY] = True
     if answer.suggested_step:
-        marks[SUGGESTED_KEY] = True
+        marks[SUGGESTED_KEY] = answer.suggested_step
     if answer.account_answer:
         marks[ACCOUNT_KEY] = True
     return marks

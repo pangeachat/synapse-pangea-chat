@@ -40,7 +40,8 @@ class Today(NamedTuple):
     limit: DailyLimit
     #: The user was told in the past 24 hours that the bot stopped answering.
     noted: bool = False
-    #: A reply in the past 24 hours suggested a next step.
+    #: A reply in the past 24 hours, or the shorter time asked for, suggested a
+    #: next step.
     suggested: bool = False
 
 
@@ -52,6 +53,7 @@ async def daily_limit(
     now_ms: int,
     max_replies: int,
     max_messages: int,
+    suggestion_gap_ms: int = LIMIT_MS,
 ) -> Today:
     """For the user's message sent at ``now_ms``, which counts itself. Their
     later ones do not: messages are taken in order."""
@@ -76,7 +78,9 @@ async def daily_limit(
                 messages += edited_id(content) is None
                 continue
             stopped = stopped or content.get(STOPPED_KEY) is True
-            suggested = suggested or content.get(SUGGESTED_KEY) is True
+            suggested = suggested or (
+                bool(content.get(SUGGESTED_KEY)) and now_ms - row[2] < suggestion_gap_ms
+            )
             if content.get(LIMIT_KEY) is True:
                 noted = True
             # A removed reply was paid for too, and the user may remove any.

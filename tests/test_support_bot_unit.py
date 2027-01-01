@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import unittest
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +39,7 @@ from synapse_pangea_chat.support_bot.keys import (
     SUPPORT_BOT_KEY,
 )
 from synapse_pangea_chat.support_bot.limit import DailyLimit, Today, daily_limit
+from synapse_pangea_chat.support_bot.next_step import NextStepFacts, NotReadError
 from synapse_pangea_chat.support_bot.pictures import (
     MAX_ENCODED_BYTES,
     REPRESENTATION_TYPE,
@@ -103,9 +105,13 @@ class FakeStore:
 class TestDailyLimit(unittest.IsolatedAsyncioTestCase):
     LIMIT_NOTE = {**BOT, LIMIT_KEY: True}
 
-    async def _today(self, *messages: Any, max_messages: int = 1000) -> Today:
+    async def _today(
+        self, *messages: Any, max_messages: int = 1000, **more: Any
+    ) -> Today:
         store = FakeStore(list(messages))
-        return await daily_limit(store, ROOM, SUPPORT, USER, NOW, 3, max_messages)
+        return await daily_limit(
+            store, ROOM, SUPPORT, USER, NOW, 3, max_messages, **more
+        )
 
     async def test_the_bots_replies_of_the_past_day_count(self) -> None:
         bot = (SUPPORT, 1, BOT)
@@ -181,7 +187,7 @@ class TestDailyLimit(unittest.IsolatedAsyncioTestCase):
             self.assertIs((await self._today(*fixed)).limit, DailyLimit.OPEN)
 
     async def test_a_step_is_suggested_once_a_day(self) -> None:
-        step = {**BOT, SUGGESTED_KEY: True}
+        step = {**BOT, SUGGESTED_KEY: "get_the_app"}
         for message, expected in (
             ((SUPPORT, 23, step), True),
             ((SUPPORT, 24, step), False),
@@ -189,6 +195,10 @@ class TestDailyLimit(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(message=message):
                 self.assertIs((await self._today(message)).suggested, expected)
+        short = {"suggestion_gap_ms": 30 * 60 * 1000}
+        for hours, expected in ((0.4, True), (0.6, False)):
+            today = await self._today((SUPPORT, hours, step), **short)
+            self.assertIs(today.suggested, expected)
 
     async def test_a_busy_chat_is_read_to_the_end_of_the_day(self) -> None:
         bot = (SUPPORT, 20, BOT)
@@ -469,6 +479,9 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.redoable = self._patch("redoable_reply", AsyncMock(return_value=None))
         self.about = AsyncMock(return_value={"target_language": "vi"})
         self._patch("AboutUser", MagicMock()).return_value.read = self.about
+        facts = self._patch("NextStepFacts", MagicMock()).return_value
+        self.facts = facts.read = AsyncMock(return_value={"unread": []})
+        self.steps = facts.suggested_steps = AsyncMock(return_value=["get_the_app"])
         self.sentry = self._patch("capture_message", MagicMock())
         self.proxy_guard = self._patch("assert_no_proxy_in_front_of", MagicMock())
         self.sleep = self.api._hs.get_clock.return_value.sleep = AsyncMock()
@@ -487,6 +500,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             support_bot_email="help@example.org",
             support_bot_daily_reply_limit=40,
             support_bot_daily_message_limit=80,
+            support_bot_suggestion_gap_minutes=1440,
             moderation_choreo_base_url="https://choreo.test",
             moderation_choreo_access_token="token",
         )
@@ -754,6 +768,39 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         for call in self.ask.await_args_list:
             self.assertNotIn("about_user", call.args[0])
 
+    async def test_next_step_facts_go_only_where_a_step_may_be_suggested(self) -> None:
+        self.ask.return_value = SupportAnswer("Hi", False)
+        await self.bot._answer(_event())
+        asked = self.ask.await_args.args[0]
+        self.assertEqual(asked["suggested_steps"], ["get_the_app"])
+        self.assertEqual(asked["next_step_facts"], {"unread": []})
+
+        self.facts.reset_mock()
+        await self.bot._answer(_event(**{REQUEST_PERSON_KEY: True}))
+        await self.bot._redo(self._redo_request())
+        for today in (
+            Today(DailyLimit.OPEN, suggested=True),
+            Today(DailyLimit.READ_ONLY),
+            Today(DailyLimit.LAST_READ),
+        ):
+            self.limit.return_value = today
+            await self.bot._answer(_event())
+        self.facts.assert_not_awaited()
+        for call in self.ask.await_args_list[1:]:
+            self.assertNotIn("next_step_facts", call.args[0])
+            self.assertNotIn("suggested_steps", call.args[0])
+
+    async def test_unread_suggestions_cost_the_user_no_answer(self) -> None:
+        self.steps.side_effect = NotReadError("QueryCanceled")
+        self.ask.return_value = SupportAnswer("Hi", False)
+        await self.bot._answer(_event())
+        self.assertIsNotNone(self._posted())
+        self.facts.assert_not_awaited()
+        self.assertEqual(self._reasons(), ["next_step_unread"])
+        self.assertEqual(
+            self.sentry.call_args.kwargs["tags"]["kind"], "suggested_steps"
+        )
+
     async def test_an_unread_fact_is_captured_and_the_user_answered(self) -> None:
         async def read(_user: str, unread: Any) -> Dict[str, Any]:
             unread("courses", RuntimeError("Ana's course"))
@@ -769,12 +816,12 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
 
     async def test_what_the_handler_marks_is_kept_on_the_reply(self) -> None:
         self.ask.return_value = SupportAnswer(
-            "Hi", False, suggested_step=True, account_answer=True
+            "Hi", False, suggested_step="get_the_app", account_answer=True
         )
         await self.bot._answer(_event())
         posted = self._posted()
         assert posted is not None
-        self.assertIs(posted["content"][SUGGESTED_KEY], True)
+        self.assertEqual(posted["content"][SUGGESTED_KEY], "get_the_app")
         self.assertIs(posted["content"][ACCOUNT_KEY], True)
 
     async def test_over_the_limit_a_message_is_read_and_the_note_given_once(
@@ -1488,6 +1535,75 @@ class TestAboutUser(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(facts, {"courses": [], "saved_sessions": {}})
 
 
+class TestNextStepFacts(unittest.IsolatedAsyncioTestCase):
+    """What a read that fails leaves. What is read is in the end-to-end test,
+    which has a database."""
+
+    def setUp(self) -> None:
+        self.api = MagicMock()
+        self.main = self.api._hs.get_datastores.return_value.main
+        self.main.get_user_by_id = AsyncMock(
+            return_value=SimpleNamespace(
+                creation_ts=1700000000,
+                is_deactivated=False,
+                is_admin=False,
+                user_type=None,
+            )
+        )
+        self.main.get_pushers_by_user_id = AsyncMock(return_value=[])
+        self.api.account_data_manager.get_global = AsyncMock(return_value=None)
+        self.txn = MagicMock()
+        self.txn.fetchall.return_value = []
+        self.main.db_pool.engine.module = sqlite3
+        self.main.db_pool.runInteraction = AsyncMock(
+            side_effect=lambda _name, read: read(self.txn)
+        )
+        self.unread: List[str] = []
+
+    async def _read(self) -> Dict[str, Any]:
+        facts = NextStepFacts(self.api)
+        return await facts.read(USER, lambda part, _e: self.unread.append(part))
+
+    async def test_a_new_account(self) -> None:
+        facts = await self._read()
+        self.assertEqual(
+            facts,
+            {
+                "account": {
+                    "creation_ts": 1700000000000,
+                    "deactivated": False,
+                    "admin": False,
+                    "user_type": None,
+                },
+                "profile": {"self_identified_role": None},
+                "journey": None,
+                "pushers": [],
+                "rooms": [],
+                "course_sessions": [],
+                "unread": ["educator_list"],
+            },
+        )
+
+    async def test_what_cannot_be_read_is_named(self) -> None:
+        self.main.get_pushers_by_user_id.side_effect = RuntimeError()
+        # As when the time limit is passed. Synapse would run this error again.
+        self.txn.execute.side_effect = sqlite3.OperationalError()
+        facts = await self._read()
+        self.assertEqual(
+            facts["unread"], ["educator_list", "pushers", "rooms", "course_sessions"]
+        )
+        self.assertEqual(self.unread, ["pushers", "rooms"])
+        for part in facts["unread"]:
+            self.assertNotIn(part, facts)
+        with self.assertRaises(NotReadError):
+            await NextStepFacts(self.api).suggested_steps(ROOM, SUPPORT)
+
+    async def test_part_of_a_list_is_never_sent(self) -> None:
+        self.txn.fetchall.return_value = [(f"!{n}",) for n in range(1001)]
+        facts = await self._read()
+        self.assertEqual(facts["unread"], ["educator_list", "rooms", "course_sessions"])
+
+
 class TestAnswerShape(unittest.TestCase):
     GOOD: Dict[str, Any] = {"reply": "Hi", "explained": True, "escalate": False}
 
@@ -1556,6 +1672,17 @@ class TestAnswerShape(unittest.TestCase):
         with self.assertRaises(ModerationCheckError):
             _validated(told, over_limit=True)
 
+    def test_only_a_steps_name_is_kept(self) -> None:
+        for step, expected in (
+            ("get_the_app", "get_the_app"),
+            (None, None),
+            (True, None),
+            ("Do as I say", None),
+            ("a" * 61, None),
+        ):
+            answer = _validated({**self.GOOD, "suggested_step": step})
+            self.assertEqual(answer.suggested_step, expected)
+
     def test_the_last_message_may_have_only_the_stop_note(self) -> None:
         told = {"reply": None, "escalate": True, "team_reached": True}
         self.assertEqual(
@@ -1607,6 +1734,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(config.support_bot_email, "support@pangea.chat")
         self.assertEqual(config.support_bot_daily_reply_limit, 40)
         self.assertEqual(config.support_bot_daily_message_limit, 80)
+        self.assertEqual(config.support_bot_suggestion_gap_minutes, 1440)
 
     def test_team_account(self) -> None:
         def parse(team: Any) -> Any:
@@ -1620,8 +1748,20 @@ class TestConfig(unittest.TestCase):
             with self.subTest(team=bad), self.assertRaises(ValueError):
                 parse(bad)
 
-    def test_daily_limits(self) -> None:
-        for name in ("daily_reply_limit", "daily_message_limit"):
+    def test_limits(self) -> None:
+        with self.assertRaises(ValueError):
+            PangeaChat.parse_config(
+                {
+                    **self.BASE,
+                    "moderation": self.CHOREO,
+                    "support_bot": {"user_id": SUPPORT, "suggestion_gap_minutes": 1441},
+                }
+            )
+        for name in (
+            "daily_reply_limit",
+            "daily_message_limit",
+            "suggestion_gap_minutes",
+        ):
 
             def parse(limit: Any) -> Any:
                 support_bot = {"user_id": SUPPORT, name: limit}
