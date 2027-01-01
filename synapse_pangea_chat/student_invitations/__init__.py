@@ -49,6 +49,7 @@ from synapse_pangea_chat.student_invitations.suspended_message import (
     ROUTE as SUSPENDED_MESSAGE_ROUTE,
 )
 from synapse_pangea_chat.student_invitations.suspended_message import (
+    SupportChat,
     SuspendedMessageRoute,
     SuspendedMessages,
     SynapseRoomReads,
@@ -315,6 +316,7 @@ def register_student_invitations(
     burst, seconds = limit_for(
         config.student_invitation_rate_limits, SUSPENDED_MESSAGE_ROUTE
     )
+    support, team = config.support_bot_user_id, config.support_bot_team_user_id
     suspended_messages = SuspendedMessages(
         is_suspended=suspensions.is_suspended,
         managing=controls.managing,
@@ -322,6 +324,7 @@ def register_student_invitations(
         support=support_accounts(config.protected_courses_always_reachable),
         rooms=SynapseRoomReads(api),
         sender=SynapseSender(api),
+        support_chat=SupportChat(support, team) if support and team else None,
     )
     # Re-checks the room's shape at the moment Synapse authorises the send.
     api.register_third_party_rules_callbacks(

@@ -24,6 +24,7 @@ from synapse_pangea_chat.student_invitations.suspended_message import (
     MAX_TXN_ID_CHARS,
     Flight,
     RoomFacts,
+    SupportChat,
     SuspendedMessages,
     support_accounts,
 )
@@ -33,6 +34,7 @@ ADMIN = "@admin:x"
 OTHER_ADMIN = "@other-admin:x"
 MATE = "@mate:x"
 SUPPORT = "@support:x"
+TEAM = "@team:x"
 BOT = "@bot:x"
 COURSE = "!course:x"
 OTHER_COURSE = "!other-course:x"
@@ -281,6 +283,46 @@ class TestSuspendedMessage(unittest.IsolatedAsyncioTestCase):
                 self.rooms.direct_by_user[STUDENT] = {other: [DM]}
                 self.refused(await self.send(self.body()))
 
+    async def test_the_team_may_be_in_the_support_chat(self) -> None:
+        self.messages._support_chat = SupportChat(SUPPORT, TEAM)
+        both = {STUDENT: "join", SUPPORT: "join"}
+        self.rooms.direct_by_user[STUDENT] = {SUPPORT: [DM]}
+        for team in ("invite", "join"):
+            with self.subTest(team=team):
+                self.sender.sent.clear()
+                self._room({**both, TEAM: team})
+                result = await self.send(self.body(txn_id=team))
+                self.assertEqual(result, (200, {"event_id": "$sent"}))
+
+    async def test_nobody_else_may_be_in_the_support_chat(self) -> None:
+        self.messages._support_chat = SupportChat(SUPPORT, TEAM)
+        both = {STUDENT: "join", SUPPORT: "join"}
+        self.rooms.direct_by_user[STUDENT] = {
+            other: [DM] for other in (SUPPORT, TEAM, ADMIN)
+        }
+        for present in (
+            {**both, MATE: "join"},
+            {**both, MATE: "invite"},
+            {**both, ADMIN: "join"},
+            {**both, TEAM: "join", MATE: "invite"},
+            {**both, TEAM: "knock"},
+            # Not the support chat: the team without Support, or not joined.
+            {STUDENT: "join", TEAM: "join"},
+            {STUDENT: "join", ADMIN: "join", TEAM: "join"},
+            {STUDENT: "join", SUPPORT: "invite", TEAM: "join"},
+        ):
+            with self.subTest(present=present):
+                self._room(present)
+                self.refused(await self.send(self.body()))
+
+    async def test_without_a_team_account_there_is_no_exception(self) -> None:
+        self.rooms.direct_by_user[STUDENT] = {SUPPORT: [DM]}
+        self._room({STUDENT: "join", SUPPORT: "join", TEAM: "join"})
+        self.refused(await self.send(self.body()))
+
+    def _room(self, present: Dict[str, str]) -> None:
+        self.rooms.facts_by_room[DM] = dm_facts(present=present)
+
     def test_support_leaves_out_pangeas_bots(self) -> None:
         self.assertEqual(
             support_accounts([SUPPORT, BOT, "@bot-tutor:x", "@cms-bot:x"]),
@@ -408,6 +450,23 @@ class TestRoomRecheckedAtSend(TestSuspendedMessage):
     async def test_support_is_reachable_without_any_managing_course(self) -> None:
         self.sender.state_at_send = dm_state({STUDENT: "join", SUPPORT: "join"})
         await super().test_support_is_reachable_without_any_managing_course()
+
+    def _room(self, present: Dict[str, str]) -> None:
+        super()._room(present)
+        self.sender.state_at_send = dm_state(present)
+
+    async def test_the_team_may_arrive_in_the_support_chat_before_the_send(
+        self,
+    ) -> None:
+        self.messages._support_chat = SupportChat(SUPPORT, TEAM)
+        both = {STUDENT: "join", SUPPORT: "join"}
+        self.rooms.direct_by_user[STUDENT] = {SUPPORT: [DM]}
+        self.rooms.facts_by_room[DM] = dm_facts(present=both)
+        self.sender.state_at_send = dm_state({**both, TEAM: "invite"})
+        self.assertEqual((await self.send(self.body()))[0], 200)
+        self.sender.sent.clear()
+        self.sender.state_at_send = dm_state({**both, TEAM: "join", MATE: "invite"})
+        self.refused(await self.send(self.body(txn_id="t2")))
 
     async def test_a_room_unchanged_at_send_is_sent(self) -> None:
         self.assertEqual(await self.send(self.body()), (200, {"event_id": "$sent"}))
