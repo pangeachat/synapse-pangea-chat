@@ -274,6 +274,8 @@ class PangeaChatConfig:
     support_bot_user_id: Optional[str] = None
     # Given to a user when the bot has no answer or the team was not reached.
     support_bot_email: str = "support@pangea.chat"
+    # Replies in one chat in 24 hours: each is a paid model call.
+    support_bot_daily_reply_limit: int = 40
 
     # --- blocked_join_gate config ---
     # Refuse knocks/joins from users every room admin has blocked. Off switch

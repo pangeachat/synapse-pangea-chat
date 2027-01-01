@@ -16,6 +16,7 @@ from synapse_pangea_chat.support_bot.keys import (
     ANSWERS_KEY,
     DESTINATION_KEY,
     ESCALATED_KEY,
+    LIMIT_KEY,
     REPORT_KEY,
     REQUEST_PERSON_KEY,
     SCREEN_KEY,
@@ -32,6 +33,8 @@ from .mock_support_server import ANSWER, MockSupportServer
 
 SUPPORT = "@support:my.domain.name"
 EMAIL = "help@example.org"
+#: More replies than any other test here gets in one chat.
+LIMIT = 5
 
 
 class TestSupportBotE2E(BaseSynapseE2ETest):
@@ -53,7 +56,11 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
                     "choreo_base_url": self.choreo.base_url,
                     "choreo_access_token": "syt_mock_service_token",
                 },
-                "support_bot": {"user_id": SUPPORT, "email": EMAIL},
+                "support_bot": {
+                    "user_id": SUPPORT,
+                    "email": EMAIL,
+                    "daily_reply_limit": LIMIT,
+                },
             },
         )
         cls = type(self)
@@ -555,6 +562,36 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertEqual(self._requests_for(room)[-1]["text"], "A new question")
         self.assertNotIn("quiet", self._requests_for(room)[-1])
         self.assertNotIn("handler_failed", "\n".join(self.server_log()))
+
+    async def test_the_daily_limit(self) -> None:
+        await self._ready()
+        _, token, room = await self._chat()
+        for n in range(LIMIT):
+            self._send(room, token, body=f"Question {n}")
+            self._wait_for_posts(room, token, n + 1)
+        told = {**ANSWER, "escalate": True, "team_reached": True}
+        self.choreo.answer = told
+
+        self._send(room, token, body="One more")
+        note = self._wait_for_posts(room, token, LIMIT + 1)[-1]
+        self.assertIn("limit for today", note["body"])
+        self.assertIn(EMAIL, note["body"])
+        self.assertEqual((note[LIMIT_KEY], note[ESCALATED_KEY]), (True, True))
+        self.assertIs(self._requests_for(room)[-1]["request_person"], True)
+
+        # Messages are taken in order: only the last of these was answered.
+        self._send(room, token, body="And another")
+        self._send(room, token, body="A person", **{REQUEST_PERSON_KEY: True})
+        posts = self._wait_for_posts(room, token, LIMIT + 2)
+        self.assertEqual(len(posts), LIMIT + 2)
+        asked = [r["text"] for r in self._requests_for(room)]
+        self.assertEqual(asked[LIMIT:], ["One more", "A person"])
+
+        self.choreo.answer = dict(ANSWER)
+        self._age_messages(room, 25)
+        self._send(room, token, body="The next day")
+        posts = self._wait_for_posts(room, token, LIMIT + 3)
+        self.assertEqual(posts[-1]["body"], ANSWER["reply"])
 
     async def test_a_person_answering_as_support_is_left_to_it(self) -> None:
         await self._ready()

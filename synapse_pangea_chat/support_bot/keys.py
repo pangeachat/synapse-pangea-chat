@@ -15,6 +15,9 @@ SUPPORT_BOT_KEY = "chat.pangea.support_bot"
 ANSWERS_KEY = "chat.pangea.support_answers"
 #: On the bot's reply that told the team: the record of when they were told.
 ESCALATED_KEY = "chat.pangea.support_escalated"
+#: On the bot's message that it reached its daily limit. Read only here, so that
+#: it is posted once a day.
+LIMIT_KEY = "chat.pangea.support_limit"
 #: On an answer with a button: the screen's name and the app path it opens.
 SCREEN_KEY = "chat.pangea.support_screen"
 DESTINATION_KEY = "pangea.destination.path"

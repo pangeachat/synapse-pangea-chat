@@ -172,7 +172,7 @@ from synapse_pangea_chat.user_directory_search import UserDirectorySearch
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat")
 
-_SUPPORT_BOT_CONFIG_KEYS = frozenset({"user_id", "email"})
+_SUPPORT_BOT_CONFIG_KEYS = frozenset({"user_id", "email", "daily_reply_limit"})
 
 # Every key the `moderation` config block accepts. The retired regex key is in
 # the set on purpose: it has its own migration error, which says what to write
@@ -2015,6 +2015,16 @@ class PangeaChat:
         support_bot_email = support_bot.get("email", "support@pangea.chat")
         if not isinstance(support_bot_email, str) or "@" not in support_bot_email:
             raise ValueError('Config "support_bot.email" must be an email address')
+        support_bot_daily_reply_limit = support_bot.get("daily_reply_limit", 40)
+        if (
+            not isinstance(support_bot_daily_reply_limit, int)
+            or isinstance(support_bot_daily_reply_limit, bool)
+            or support_bot_daily_reply_limit < 1
+        ):
+            raise ValueError(
+                'Config "support_bot.daily_reply_limit" must be a whole number '
+                "above zero"
+            )
         if support_bot and support_bot_user_id is None:
             raise ValueError('Config "support_bot.user_id" is required')
         if support_bot_user_id is not None:
@@ -2066,6 +2076,7 @@ class PangeaChat:
             student_invitation_rate_limits=student_invitation_rate_limits,
             support_bot_user_id=support_bot_user_id,
             support_bot_email=support_bot_email,
+            support_bot_daily_reply_limit=support_bot_daily_reply_limit,
             lti=lti_settings,
             lti_config_error=lti_config_error,
             public_courses_burst_duration_seconds=public_courses_burst_duration_seconds,

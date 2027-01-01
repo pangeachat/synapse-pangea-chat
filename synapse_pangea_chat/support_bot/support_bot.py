@@ -49,11 +49,13 @@ from synapse_pangea_chat.support_bot.keys import (
     ANSWERS_KEY,
     DESTINATION_KEY,
     ESCALATED_KEY,
+    LIMIT_KEY,
     REPORT_KEY,
     REQUEST_PERSON_KEY,
     SCREEN_KEY,
     SUPPORT_BOT_KEY,
 )
+from synapse_pangea_chat.support_bot.limit import DailyLimit, daily_limit
 from synapse_pangea_chat.support_bot.pictures import (
     PICTURE_TYPE,
     REPRESENTATION_TYPE,
@@ -97,6 +99,14 @@ def no_answer_text(support_email: str) -> str:
     )
 
 
+def limit_text(support_email: str, team_told: bool) -> str:
+    team = "The team has been told" if team_told else "I could not reach the team"
+    return (
+        "This is an automated message. I have reached my limit for today in this "
+        f"chat. {team}. You can also email us at {support_email}."
+    )
+
+
 class SupportBot:
     def __init__(
         self, api: ModuleApi, config: PangeaChatConfig, mark_direct: MarkDirect
@@ -105,6 +115,7 @@ class SupportBot:
         self._api = api
         self._support = config.support_bot_user_id
         self._email = config.support_bot_email
+        self._daily_reply_limit = config.support_bot_daily_reply_limit
         self._choreo_base_url = config.moderation_choreo_base_url or ""
         self._choreo_token = config.moderation_choreo_access_token or ""
         self._mark_direct = mark_direct
@@ -236,12 +247,21 @@ class SupportBot:
         request = await self._request(event)
         if await self._stays_out(event):
             # The handler keeps every report. ``quiet``: only save it, with no
-            # ping and no reply, because a person is already in this chat.
+            # ping and no reply.
             if "report" in request:
                 await self._add_picture(event, request)
                 await self._ask(event, {**request, "quiet": True})
             return
         await self._add_context(event, request)
+        # The first message over the daily limit. Only the handler can tell the
+        # team, so it is asked for a person, once a day. It reads the message as
+        # well, so the team also hears of possible danger in it.
+        limited = (
+            not request["request_person"]
+            and await self._daily_limit(event) is not DailyLimit.OPEN
+        )
+        if limited:
+            request["request_person"] = True
         answer = await self._ask(event, request, lambda: self._stays_out(event))
         reached = answer is not None and answer.team_reached is True
         # A person may have written while the handler was working. A reply that
@@ -250,6 +270,10 @@ class SupportBot:
             return
         if answer is None:
             await self._post(event, no_answer_text(self._email))
+            return
+        if limited:
+            marks = {LIMIT_KEY: True, **({ESCALATED_KEY: True} if reached else {})}
+            await self._post(event, limit_text(self._email, reached), marks)
             return
         await self._post(event, answer.reply, _marks(answer))
 
@@ -334,9 +358,9 @@ class SupportBot:
             self._report(e.reason, event)
 
     async def _stays_out(self, event: EventBase) -> bool:
-        """Whether the bot leaves ``event`` to a person, and so posts nothing
-        for it. The one place that decides it, which is also where typing ends
-        when a person takes over."""
+        """Whether the bot posts nothing for ``event``: a person is answering, or
+        the daily limit is reached and the user was told. The one place that
+        decides it, which is also where typing ends when a person takes over."""
         if event.type != REDO_TYPE and event.content.get(REQUEST_PERSON_KEY) is True:
             # The control always reaches the team.
             return False
@@ -347,9 +371,24 @@ class SupportBot:
             event.event_id,
             event.origin_server_ts,
         )
+        if not stays_out:
+            limit = await self._daily_limit(event)
+            # Without a new reply, the one the user has stays.
+            stays_out = limit is DailyLimit.TOLD or (
+                limit is DailyLimit.REACHED and event.type == REDO_TYPE
+            )
         if stays_out:
             self._typing.clear(event.room_id, event.event_id)
         return stays_out
+
+    async def _daily_limit(self, event: EventBase) -> DailyLimit:
+        return await daily_limit(
+            self._store,
+            event.room_id,
+            self._support,
+            event.origin_server_ts,
+            self._daily_reply_limit,
+        )
 
     async def _request(self, event: EventBase) -> Dict[str, Any]:
         content = event.content

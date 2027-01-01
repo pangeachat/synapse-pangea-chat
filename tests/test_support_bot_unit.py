@@ -24,10 +24,12 @@ from synapse_pangea_chat.support_bot.history import message_text, recent_message
 from synapse_pangea_chat.support_bot.keys import (
     ANSWERS_KEY,
     ESCALATED_KEY,
+    LIMIT_KEY,
     REPORT_KEY,
     REQUEST_PERSON_KEY,
     SUPPORT_BOT_KEY,
 )
+from synapse_pangea_chat.support_bot.limit import DailyLimit, daily_limit
 from synapse_pangea_chat.support_bot.pictures import (
     MAX_ENCODED_BYTES,
     REPRESENTATION_TYPE,
@@ -87,6 +89,44 @@ class FakeStore:
 
     async def get_events(self, ids: List[str]) -> Dict[str, Any]:
         return {i: SimpleNamespace(content=self._contents[i]) for i in ids}
+
+
+class TestDailyLimit(unittest.IsolatedAsyncioTestCase):
+    LIMIT_NOTE = {**BOT, LIMIT_KEY: True}
+
+    async def _limit(self, *messages: Any) -> DailyLimit:
+        return await daily_limit(FakeStore(list(messages)), ROOM, SUPPORT, NOW, 3)
+
+    async def test_the_bots_replies_of_the_past_day_count(self) -> None:
+        bot = (SUPPORT, 1, BOT)
+        for messages, expected in (
+            ((), DailyLimit.OPEN),
+            ((bot, bot), DailyLimit.OPEN),
+            ((bot, bot, bot), DailyLimit.REACHED),
+            # Only the bot's own, whatever a user puts on a message.
+            ((bot, bot, (USER, 1, BOT), (SUPPORT, 1, PERSON)), DailyLimit.OPEN),
+            # Written again, or removed since: each was a model call.
+            ((bot, bot, (SUPPORT, 1, _edit("$0", "y"))), DailyLimit.REACHED),
+            ((bot, bot, (SUPPORT, 1, {})), DailyLimit.REACHED),
+            # It lifts as the replies get old, one at a time.
+            (((SUPPORT, 24, BOT), bot, bot), DailyLimit.OPEN),
+            (((SUPPORT, 23.9, BOT), bot, bot), DailyLimit.REACHED),
+        ):
+            with self.subTest(messages=messages):
+                self.assertIs(await self._limit(*messages), expected)
+
+    async def test_the_note_is_given_once_a_day_and_is_not_a_reply(self) -> None:
+        bot = (SUPPORT, 1, BOT)
+        note = (SUPPORT, 1, self.LIMIT_NOTE)
+        self.assertIs(await self._limit(bot, bot, note), DailyLimit.OPEN)
+        self.assertIs(await self._limit(bot, bot, bot, note), DailyLimit.TOLD)
+        old = (SUPPORT, 25, self.LIMIT_NOTE)
+        self.assertIs(await self._limit(old, bot, bot, bot), DailyLimit.REACHED)
+
+    async def test_a_busy_chat_is_read_to_the_end_of_the_day(self) -> None:
+        bot = (SUPPORT, 20, BOT)
+        chatter = [(USER, 1, {"body": "hm"})] * (_PAGE + 5)
+        self.assertIs(await self._limit(bot, bot, bot, *chatter), DailyLimit.REACHED)
 
 
 class TestPersonIsAnswering(unittest.IsolatedAsyncioTestCase):
@@ -314,6 +354,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.join = self._patch("set_membership", AsyncMock())
         self.api.account_data_manager.get_global = AsyncMock(return_value=None)
         self.quiet = self._patch("person_is_answering", AsyncMock(return_value=False))
+        self.limit = self._patch("daily_limit", AsyncMock(return_value=DailyLimit.OPEN))
         self.history = self._patch("recent_messages", AsyncMock(return_value=[]))
         self.ask = self._patch("ask_support", AsyncMock())
         self.described = self._patch("stored_descriptions", AsyncMock(return_value={}))
@@ -334,6 +375,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         config = SimpleNamespace(
             support_bot_user_id=SUPPORT,
             support_bot_email="help@example.org",
+            support_bot_daily_reply_limit=40,
             moderation_choreo_base_url="https://choreo.test",
             moderation_choreo_access_token="token",
         )
@@ -574,6 +616,72 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         posted = self._posted()
         assert posted is not None
         self.assertIs(posted["content"][ESCALATED_KEY], True)
+
+    async def test_the_first_message_over_the_limit_tells_the_team_and_user(
+        self,
+    ) -> None:
+        self.limit.return_value = DailyLimit.REACHED
+        for answer, reached in (
+            (SupportAnswer("Told.", True, True, "s", "/s"), True),
+            (SupportAnswer("Not told.", True, False), False),
+        ):
+            with self.subTest(reached=reached):
+                self.api.create_and_send_event_into_room.reset_mock()
+                self.ask.return_value = answer
+                await self.bot._answer(_event())
+                # The handler tells the team only when asked for a person.
+                self.assertIs(self.ask.await_args.args[0]["request_person"], True)
+                posted = self._posted()
+                assert posted is not None
+                marks = {ESCALATED_KEY: True} if reached else {}
+                self.assertEqual(
+                    posted["content"],
+                    {
+                        "msgtype": "m.text",
+                        "body": module.limit_text("help@example.org", reached),
+                        LIMIT_KEY: True,
+                        SUPPORT_BOT_KEY: True,
+                        ANSWERS_KEY: "$ask",
+                        **marks,
+                    },
+                )
+
+    async def test_over_the_limit_a_failed_handler_is_not_taken_as_told(self) -> None:
+        self.limit.return_value = DailyLimit.REACHED
+        self.ask.side_effect = ModerationCheckError("no", "timeout")
+        await self.bot._answer(_event())
+        posted = self._posted()
+        assert posted is not None
+        self.assertEqual(
+            posted["content"]["body"], module.no_answer_text("help@example.org")
+        )
+        self.assertNotIn(LIMIT_KEY, posted["content"])
+
+    async def test_after_that_only_reports_and_the_button_get_through(self) -> None:
+        self.limit.return_value = DailyLimit.TOLD
+        typing = self.bot._typing = MagicMock()
+        await self.bot._answer_safely(_event(), True, True)
+        self.ask.assert_not_awaited()
+        typing.show.assert_not_called()
+
+        self.ask.return_value = SupportAnswer("", False)
+        await self.bot._answer(_event(**{REPORT_KEY: {"screen": "practice"}}))
+        self.assertIs(self.ask.await_args.args[0]["quiet"], True)
+        self.assertIsNone(self._posted())
+
+        self.ask.return_value = SupportAnswer("The team was told.", True, True)
+        await self.bot._answer(_event(**{REQUEST_PERSON_KEY: True}))
+        posted = self._posted()
+        assert posted is not None
+        self.assertEqual(posted["content"]["body"], "The team was told.")
+        self.assertNotIn(LIMIT_KEY, posted["content"])
+
+    async def test_nothing_is_written_again_over_the_limit(self) -> None:
+        for limit in (DailyLimit.REACHED, DailyLimit.TOLD):
+            self.limit.return_value = limit
+            await self.bot._redo(self._redo_request())
+        self.ask.assert_not_awaited()
+        self.assertIsNone(self._posted())
 
     async def test_an_unexpected_failure_is_captured_without_the_text(self) -> None:
         self.quiet.side_effect = RuntimeError("help me please")
@@ -903,6 +1011,19 @@ class TestConfig(unittest.TestCase):
         )
         self.assertEqual(config.support_bot_user_id, SUPPORT)
         self.assertEqual(config.support_bot_email, "support@pangea.chat")
+        self.assertEqual(config.support_bot_daily_reply_limit, 40)
+
+    def test_daily_reply_limit(self) -> None:
+        def parse(limit: Any) -> Any:
+            support_bot = {"user_id": SUPPORT, "daily_reply_limit": limit}
+            return PangeaChat.parse_config(
+                {**self.BASE, "moderation": self.CHOREO, "support_bot": support_bot}
+            )
+
+        self.assertEqual(parse(5).support_bot_daily_reply_limit, 5)
+        for bad in (0, -1, True, "40", 2.5, None):
+            with self.subTest(limit=bad), self.assertRaises(ValueError):
+                parse(bad)
 
     def test_support_must_be_exempt_while_moderation_is_on(self) -> None:
         def parse(**moderation: Any) -> Any:
