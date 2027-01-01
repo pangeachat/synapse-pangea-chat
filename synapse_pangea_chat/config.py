@@ -279,6 +279,8 @@ class PangeaChatConfig:
     support_bot_email: str = "support@pangea.chat"
     # Replies in one chat in 24 hours: each is a paid model call.
     support_bot_daily_reply_limit: int = 40
+    # Over the reply limit, the user's messages in 24 hours that are still read.
+    support_bot_daily_message_limit: int = 80
 
     # --- blocked_join_gate config ---
     # Refuse knocks/joins from users every room admin has blocked. Off switch

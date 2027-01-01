@@ -27,9 +27,10 @@ from synapse_pangea_chat.support_bot.keys import (
     LIMIT_KEY,
     REPORT_KEY,
     REQUEST_PERSON_KEY,
+    STOPPED_KEY,
     SUPPORT_BOT_KEY,
 )
-from synapse_pangea_chat.support_bot.limit import DailyLimit, daily_limit
+from synapse_pangea_chat.support_bot.limit import DailyLimit, Today, daily_limit
 from synapse_pangea_chat.support_bot.pictures import (
     MAX_ENCODED_BYTES,
     REPRESENTATION_TYPE,
@@ -95,39 +96,83 @@ class FakeStore:
 class TestDailyLimit(unittest.IsolatedAsyncioTestCase):
     LIMIT_NOTE = {**BOT, LIMIT_KEY: True}
 
-    async def _limit(self, *messages: Any) -> DailyLimit:
-        return await daily_limit(FakeStore(list(messages)), ROOM, SUPPORT, NOW, 3)
+    async def _today(self, *messages: Any, max_messages: int = 1000) -> Today:
+        store = FakeStore(list(messages))
+        return await daily_limit(store, ROOM, SUPPORT, USER, NOW, 3, max_messages)
 
     async def test_the_bots_replies_of_the_past_day_count(self) -> None:
         bot = (SUPPORT, 1, BOT)
         for messages, expected in (
             ((), DailyLimit.OPEN),
             ((bot, bot), DailyLimit.OPEN),
-            ((bot, bot, bot), DailyLimit.REACHED),
+            ((bot, bot, bot), DailyLimit.READ_ONLY),
             # Only the bot's own, whatever a user puts on a message.
             ((bot, bot, (USER, 1, BOT), (SUPPORT, 1, PERSON)), DailyLimit.OPEN),
             # Written again, or removed since: each was a model call.
-            ((bot, bot, (SUPPORT, 1, _edit("$0", "y"))), DailyLimit.REACHED),
-            ((bot, bot, (SUPPORT, 1, {})), DailyLimit.REACHED),
+            ((bot, bot, (SUPPORT, 1, _edit("$0", "y"))), DailyLimit.READ_ONLY),
+            ((bot, bot, (SUPPORT, 1, {})), DailyLimit.READ_ONLY),
             # It lifts as the replies get old, one at a time.
             (((SUPPORT, 24, BOT), bot, bot), DailyLimit.OPEN),
-            (((SUPPORT, 23.9, BOT), bot, bot), DailyLimit.REACHED),
+            (((SUPPORT, 23.9, BOT), bot, bot), DailyLimit.READ_ONLY),
         ):
             with self.subTest(messages=messages):
-                self.assertIs(await self._limit(*messages), expected)
+                self.assertIs((await self._today(*messages)).limit, expected)
 
     async def test_the_note_is_given_once_a_day_and_is_not_a_reply(self) -> None:
         bot = (SUPPORT, 1, BOT)
         note = (SUPPORT, 1, self.LIMIT_NOTE)
-        self.assertIs(await self._limit(bot, bot, note), DailyLimit.OPEN)
-        self.assertIs(await self._limit(bot, bot, bot, note), DailyLimit.TOLD)
         old = (SUPPORT, 25, self.LIMIT_NOTE)
-        self.assertIs(await self._limit(old, bot, bot, bot), DailyLimit.REACHED)
+        for messages, expected in (
+            ((bot, bot, note), Today(DailyLimit.OPEN, True)),
+            ((bot, bot, bot, note), Today(DailyLimit.READ_ONLY, True)),
+            ((old, bot, bot, bot), Today(DailyLimit.READ_ONLY, False)),
+        ):
+            with self.subTest(messages=messages):
+                self.assertEqual(await self._today(*messages), expected)
+
+    async def test_the_users_messages_count_up_to_this_one(self) -> None:
+        replies = [(SUPPORT, 1, BOT)] * 3
+        hm = (USER, 0.5, {"body": "hm"})
+        for messages, expected in (
+            ((hm, hm), DailyLimit.READ_ONLY),
+            ((hm, hm, hm), DailyLimit.LAST_READ),
+            ((hm, hm, hm, hm), DailyLimit.LAST_READ),
+            # Removed, it was read all the same. An edit never was.
+            ((hm, hm, (USER, 0.5, {})), DailyLimit.LAST_READ),
+            ((hm, hm, (USER, 0.5, _edit("$0", "y"))), DailyLimit.READ_ONLY),
+            # Yesterday's, a later one, and the team's.
+            (((USER, 24, {"body": "hm"}), hm, hm), DailyLimit.READ_ONLY),
+            ((hm, hm, (USER, -0.1, {"body": "hm"})), DailyLimit.READ_ONLY),
+            ((hm, hm, (TEAM, 0.5, {"body": "hm"})), DailyLimit.READ_ONLY),
+        ):
+            with self.subTest(messages=messages):
+                today = await self._today(*replies, *messages, max_messages=3)
+                self.assertIs(today.limit, expected)
+        # Below the reply limit the bot answers, however much the user writes.
+        today = await self._today(*replies[:2], hm, hm, hm, max_messages=3)
+        self.assertIs(today.limit, DailyLimit.OPEN)
+
+    async def test_it_stops_reading_once_the_team_was_told(self) -> None:
+        replies = [(SUPPORT, 1, BOT)] * 3
+        hms = [(USER, 0.5, {"body": "hm"})] * 3
+        stop = {**ESCALATED, STOPPED_KEY: True}
+        for messages, expected in (
+            ([(SUPPORT, 0.4, stop)], DailyLimit.STOPPED),
+            # Told for another reason, before the limit: it is told again.
+            ([(SUPPORT, 0.4, ESCALATED)], DailyLimit.LAST_READ),
+            ([(USER, 0.4, stop)], DailyLimit.LAST_READ),
+        ):
+            with self.subTest(messages=messages):
+                today = await self._today(*replies, *hms, *messages, max_messages=3)
+                self.assertIs(today.limit, expected)
+        today = await self._today((SUPPORT, 25, stop), *replies, *hms, max_messages=3)
+        self.assertIs(today.limit, DailyLimit.LAST_READ)
 
     async def test_a_busy_chat_is_read_to_the_end_of_the_day(self) -> None:
         bot = (SUPPORT, 20, BOT)
         chatter = [(USER, 1, {"body": "hm"})] * (_PAGE + 5)
-        self.assertIs(await self._limit(bot, bot, bot, *chatter), DailyLimit.REACHED)
+        today = await self._today(bot, bot, bot, *chatter)
+        self.assertIs(today.limit, DailyLimit.READ_ONLY)
 
 
 class TestPersonIsAnswering(unittest.IsolatedAsyncioTestCase):
@@ -371,7 +416,9 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.join = self._patch("set_membership", AsyncMock())
         self.api.account_data_manager.get_global = AsyncMock(return_value=None)
         self.quiet = self._patch("person_is_answering", AsyncMock(return_value=False))
-        self.limit = self._patch("daily_limit", AsyncMock(return_value=DailyLimit.OPEN))
+        self.limit = self._patch(
+            "daily_limit", AsyncMock(return_value=Today(DailyLimit.OPEN))
+        )
         self.history = self._patch("recent_messages", AsyncMock(return_value=[]))
         self.ask = self._patch("ask_support", AsyncMock())
         self.described = self._patch("stored_descriptions", AsyncMock(return_value={}))
@@ -394,6 +441,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             support_bot_team_user_id=self.team,
             support_bot_email="help@example.org",
             support_bot_daily_reply_limit=40,
+            support_bot_daily_message_limit=80,
             moderation_choreo_base_url="https://choreo.test",
             moderation_choreo_access_token="token",
         )
@@ -635,68 +683,113 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         assert posted is not None
         self.assertIs(posted["content"][ESCALATED_KEY], True)
 
-    async def test_the_first_message_over_the_limit_tells_the_team_and_user(
+    async def test_over_the_limit_a_message_is_read_and_the_note_given_once(
         self,
     ) -> None:
-        self.limit.return_value = DailyLimit.REACHED
-        for answer, reached in (
-            (SupportAnswer("Told.", True, True, "s", "/s"), True),
-            (SupportAnswer("Not told.", True, False), False),
+        for note, noted, expected in (
+            ("Hết lượt hôm nay.", False, "Hết lượt hôm nay."),
+            (None, False, module.limit_text("help@example.org")),
+            ("Hết lượt hôm nay.", True, None),
         ):
-            with self.subTest(reached=reached):
+            with self.subTest(note=note, noted=noted):
                 self.api.create_and_send_event_into_room.reset_mock()
-                self.ask.return_value = answer
+                self.limit.return_value = Today(DailyLimit.READ_ONLY, noted)
+                self.ask.return_value = SupportAnswer(None, False, limit_note=note)
                 await self.bot._answer(_event())
-                # The handler tells the team only when asked for a person.
-                self.assertIs(self.ask.await_args.args[0]["request_person"], True)
+                asked = self.ask.await_args.args[0]
+                self.assertIs(asked["over_limit"], True)
+                self.assertIs(asked["request_person"], False)
                 posted = self._posted()
+                if expected is None:
+                    self.assertIsNone(posted)
+                    continue
                 assert posted is not None
-                marks = {ESCALATED_KEY: True} if reached else {}
                 self.assertEqual(
                     posted["content"],
                     {
                         "msgtype": "m.text",
-                        "body": module.limit_text("help@example.org", reached),
+                        "body": expected,
                         LIMIT_KEY: True,
                         SUPPORT_BOT_KEY: True,
                         ANSWERS_KEY: "$ask",
-                        **marks,
                     },
                 )
 
-    async def test_over_the_limit_a_failed_handler_is_not_taken_as_told(self) -> None:
-        self.limit.return_value = DailyLimit.REACHED
-        self.ask.side_effect = ModerationCheckError("no", "timeout")
+    async def test_over_the_limit_what_the_user_must_know_is_posted(self) -> None:
+        self.limit.return_value = Today(DailyLimit.READ_ONLY, True)
+        self.ask.return_value = SupportAnswer("Call 911.", True, True, limit_note="n")
         await self.bot._answer(_event())
         posted = self._posted()
         assert posted is not None
-        self.assertEqual(
-            posted["content"]["body"], module.no_answer_text("help@example.org")
-        )
+        self.assertEqual(posted["content"]["body"], "Call 911.")
+        self.assertIs(posted["content"][ESCALATED_KEY], True)
         self.assertNotIn(LIMIT_KEY, posted["content"])
+        self.assertNotIn(STOPPED_KEY, posted["content"])
 
-    async def test_after_that_only_reports_and_the_button_get_through(self) -> None:
-        self.limit.return_value = DailyLimit.TOLD
+    async def test_over_the_limit_a_failed_handler_is_as_ever(self) -> None:
+        for limit in (DailyLimit.READ_ONLY, DailyLimit.LAST_READ):
+            self.limit.return_value = Today(limit, True)
+            self.api.create_and_send_event_into_room.reset_mock()
+            self.ask.side_effect = ModerationCheckError("no", "timeout")
+            await self.bot._answer(_event())
+            posted = self._posted()
+            assert posted is not None
+            self.assertEqual(
+                posted["content"]["body"], module.no_answer_text("help@example.org")
+            )
+            self.assertNotIn(LIMIT_KEY, posted["content"])
+            self.assertNotIn(STOPPED_KEY, posted["content"])
+
+    async def test_the_last_message_read_tells_the_team(self) -> None:
+        self.limit.return_value = Today(DailyLimit.LAST_READ, True)
+        for reached in (True, False):
+            with self.subTest(reached=reached):
+                self.api.create_and_send_event_into_room.reset_mock()
+                self.ask.return_value = SupportAnswer("A person.", True, reached)
+                await self.bot._answer(_event())
+                asked = self.ask.await_args.args[0]
+                self.assertIs(asked["request_person"], True)
+                self.assertIs(asked["over_limit"], True)
+                posted = self._posted()
+                assert posted is not None
+                self.assertEqual(posted["content"]["body"], "A person.")
+                # Not told: the next message is read and tries again.
+                self.assertEqual(STOPPED_KEY in posted["content"], reached)
+
+    async def test_after_that_nothing_is_sent(self) -> None:
+        self.limit.return_value = Today(DailyLimit.STOPPED, True)
         typing = self.bot._typing = MagicMock()
-        await self.bot._answer_safely(_event(), True, True)
+        for extra in ({}, {REQUEST_PERSON_KEY: True}, {REPORT_KEY: {"screen": "x"}}):
+            await self.bot._answer_safely(_event(**extra), True, True)
         self.ask.assert_not_awaited()
+        self.assertIsNone(self._posted())
         typing.show.assert_not_called()
 
-        self.ask.return_value = SupportAnswer("", False)
-        await self.bot._answer(_event(**{REPORT_KEY: {"screen": "practice"}}))
-        self.assertIs(self.ask.await_args.args[0]["quiet"], True)
-        self.assertIsNone(self._posted())
+    async def test_typing_over_the_limit_only_for_a_request_for_a_person(self) -> None:
+        typing = self.bot._typing = MagicMock()
+        for limit in (DailyLimit.READ_ONLY, DailyLimit.LAST_READ):
+            self.limit.return_value = Today(limit)
+            typing.show.reset_mock()
+            await self.bot._show_typing(_event())
+            typing.show.assert_not_called()
+            await self.bot._show_typing(_event(**{REQUEST_PERSON_KEY: True}))
+            typing.show.assert_called_once()
 
-        self.ask.return_value = SupportAnswer("The team was told.", True, True)
-        await self.bot._answer(_event(**{REQUEST_PERSON_KEY: True}))
-        posted = self._posted()
-        assert posted is not None
-        self.assertEqual(posted["content"]["body"], "The team was told.")
-        self.assertNotIn(LIMIT_KEY, posted["content"])
+    async def test_a_report_saved_for_the_team_is_not_over_the_limit(self) -> None:
+        self.limit.return_value = Today(DailyLimit.READ_ONLY)
+        self.quiet.side_effect = [False, True, True]
+        self.ask.side_effect = [
+            ModerationCheckError("no", "transport", retryable=True),
+            SupportAnswer(None, False),
+        ]
+        await self.bot._answer(_event(**{REPORT_KEY: {"screen": "x"}}))
+        again = self.ask.await_args.args[0]
+        self.assertIs(again["quiet"], True)
+        self.assertNotIn("over_limit", again)
 
     async def test_nothing_is_written_again_over_the_limit(self) -> None:
-        for limit in (DailyLimit.REACHED, DailyLimit.TOLD):
-            self.limit.return_value = limit
+        for limit in (DailyLimit.READ_ONLY, DailyLimit.LAST_READ, DailyLimit.STOPPED):
+            self.limit.return_value = Today(limit)
             await self.bot._redo(self._redo_request())
         self.ask.assert_not_awaited()
         self.assertIsNone(self._posted())
@@ -973,8 +1066,8 @@ class TestTeamAccount(TestSupportBot):
             SupportAnswer("Hi", False),
             SupportAnswer("I could not reach the team.", True, False),
         ):
-            for limit in (DailyLimit.OPEN, DailyLimit.REACHED):
-                self.limit.return_value = limit
+            for limit in (DailyLimit.OPEN, DailyLimit.READ_ONLY):
+                self.limit.return_value = Today(limit)
                 self.ask.return_value = answer
                 await self.bot._answer(_event())
         self.join.assert_not_awaited()
@@ -994,10 +1087,10 @@ class TestTeamAccount(TestSupportBot):
 
     async def test_the_daily_limit_and_a_redo_invite_the_team(self) -> None:
         self.ask.return_value = SupportAnswer("I asked the team.", True, True)
-        self.limit.return_value = DailyLimit.REACHED
+        self.limit.return_value = Today(DailyLimit.LAST_READ)
         await self.bot._answer(_event())
         self.assertEqual(self.join.await_count, 1)
-        self.limit.return_value = DailyLimit.OPEN
+        self.limit.return_value = Today(DailyLimit.OPEN)
         await self.bot._redo(self._redo_request())
         self.assertEqual(self.join.await_count, 2)
 
@@ -1108,6 +1201,24 @@ class TestAnswerShape(unittest.TestCase):
                 self.assertEqual(answer.reply, "Hi")
                 self.assertEqual(answer.reply_html, expected)
 
+    def test_over_the_limit_there_may_be_no_reply(self) -> None:
+        nothing = {"reply": None, "escalate": False, "limit_note": "Enough"}
+        self.assertEqual(
+            _validated(nothing, over_limit=True),
+            SupportAnswer(None, False, limit_note="Enough"),
+        )
+        self.assertEqual(
+            _validated({**nothing, "limit_note": None}, over_limit=True),
+            SupportAnswer(None, False),
+        )
+        # Only then, and never when the team was asked.
+        self.assertIsNone(_validated({**self.GOOD, "limit_note": "x"}).limit_note)
+        with self.assertRaises(ModerationCheckError):
+            _validated(nothing)
+        told = {**nothing, "escalate": True, "team_reached": True}
+        with self.assertRaises(ModerationCheckError):
+            _validated(told, over_limit=True)
+
     def test_anything_else_is_no_answer(self) -> None:
         answers: List[Any] = [
             [],
@@ -1145,6 +1256,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(config.support_bot_user_id, SUPPORT)
         self.assertEqual(config.support_bot_email, "support@pangea.chat")
         self.assertEqual(config.support_bot_daily_reply_limit, 40)
+        self.assertEqual(config.support_bot_daily_message_limit, 80)
 
     def test_team_account(self) -> None:
         def parse(team: Any) -> Any:
@@ -1158,17 +1270,20 @@ class TestConfig(unittest.TestCase):
             with self.subTest(team=bad), self.assertRaises(ValueError):
                 parse(bad)
 
-    def test_daily_reply_limit(self) -> None:
-        def parse(limit: Any) -> Any:
-            support_bot = {"user_id": SUPPORT, "daily_reply_limit": limit}
-            return PangeaChat.parse_config(
-                {**self.BASE, "moderation": self.CHOREO, "support_bot": support_bot}
-            )
+    def test_daily_limits(self) -> None:
+        for name in ("daily_reply_limit", "daily_message_limit"):
 
-        self.assertEqual(parse(5).support_bot_daily_reply_limit, 5)
-        for bad in (0, -1, True, "40", 2.5, None):
-            with self.subTest(limit=bad), self.assertRaises(ValueError):
-                parse(bad)
+            def parse(limit: Any) -> Any:
+                support_bot = {"user_id": SUPPORT, name: limit}
+                config = PangeaChat.parse_config(
+                    {**self.BASE, "moderation": self.CHOREO, "support_bot": support_bot}
+                )
+                return getattr(config, f"support_bot_{name}")
+
+            self.assertEqual(parse(5), 5)
+            for bad in (0, -1, True, "40", 2.5, None):
+                with self.subTest(name, limit=bad), self.assertRaises(ValueError):
+                    parse(bad)
 
     def test_support_must_be_exempt_while_moderation_is_on(self) -> None:
         def parse(**moderation: Any) -> Any:

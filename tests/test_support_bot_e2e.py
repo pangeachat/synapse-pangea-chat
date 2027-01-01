@@ -20,6 +20,7 @@ from synapse_pangea_chat.support_bot.keys import (
     REPORT_KEY,
     REQUEST_PERSON_KEY,
     SCREEN_KEY,
+    STOPPED_KEY,
     SUPPORT_BOT_KEY,
 )
 from synapse_pangea_chat.support_bot.pictures import (
@@ -36,6 +37,8 @@ TEAM = "@team:my.domain.name"
 EMAIL = "help@example.org"
 #: More replies than any other test here gets in one chat.
 LIMIT = 5
+#: The message after two that are read over the limit.
+LAST_READ = LIMIT + 3
 
 
 class TestSupportBotE2E(BaseSynapseE2ETest):
@@ -63,6 +66,7 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
                     "team_user_id": TEAM,
                     "email": EMAIL,
                     "daily_reply_limit": LIMIT,
+                    "daily_message_limit": LAST_READ,
                 },
             },
         )
@@ -627,23 +631,40 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         for n in range(LIMIT):
             self._send(room, token, body=f"Question {n}")
             self._wait_for_posts(room, token, n + 1)
-        told = {**ANSWER, "escalate": True, "team_reached": True}
-        self.choreo.answer = told
 
+        # Read, and only the note comes back, once.
+        nothing = {"reply": None, "escalate": False, "team_reached": None}
+        self.choreo.answer = {**nothing, "limit_note": "Hết lượt hôm nay."}
         self._send(room, token, body="One more")
         note = self._wait_for_posts(room, token, LIMIT + 1)[-1]
-        self.assertIn("limit for today", note["body"])
-        self.assertIn(EMAIL, note["body"])
-        self.assertEqual((note[LIMIT_KEY], note[ESCALATED_KEY]), (True, True))
-        self.assertIs(self._requests_for(room)[-1]["request_person"], True)
-
-        # Messages are taken in order: only the last of these was answered.
+        self.assertEqual(note["body"], "Hết lượt hôm nay.")
+        self.assertIs(note[LIMIT_KEY], True)
         self._send(room, token, body="And another")
+        self._wait(
+            lambda: self._requests_for(room)[-1]["text"] == "And another", "the read"
+        )
+        over = self._requests_for(room)[LIMIT:]
+        self.assertEqual([r["over_limit"] for r in over], [True, True])
+        self.assertEqual([r["request_person"] for r in over], [False, False])
+        self.assertNotIn("over_limit", self._requests_for(room)[LIMIT - 1])
+
+        # The last message read: the team is told and invited.
+        told = {"reply": "I asked the team.", "escalate": True, "team_reached": True}
+        self.choreo.answer = told
+        self._send(room, token, body="The last one")
+        stop = self._wait_for_posts(room, token, LIMIT + 2)[-1]
+        self.assertEqual(stop["body"], "I asked the team.")
+        self.assertEqual((stop[STOPPED_KEY], stop[ESCALATED_KEY]), (True, True))
+        self.assertIs(self._requests_for(room)[-1]["request_person"], True)
+        members = self._events(room, token, "m.room.member")
+        self.assertIn(TEAM, [m["state_key"] for m in members])
+
+        self._send(room, token, body="Nobody reads this")
+        time.sleep(10)  # Synapse's own limit on how fast one person writes.
         self._send(room, token, body="A person", **{REQUEST_PERSON_KEY: True})
-        posts = self._wait_for_posts(room, token, LIMIT + 2)
-        self.assertEqual(len(posts), LIMIT + 2)
-        asked = [r["text"] for r in self._requests_for(room)]
-        self.assertEqual(asked[LIMIT:], ["One more", "A person"])
+        time.sleep(3)
+        self.assertEqual(len(self._bot_posts(room, token)), LIMIT + 2)
+        self.assertEqual(len(self._requests_for(room)), LIMIT + 3)
 
         self.choreo.answer = dict(ANSWER)
         self._age_messages(room, 25)

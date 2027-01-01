@@ -27,7 +27,9 @@ REQUEST_TIMEOUT_SECONDS = 60.0
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)
 class SupportAnswer:
-    reply: str
+    #: None when there is nothing to say: only for a ``quiet`` or ``over_limit``
+    #: request.
+    reply: Optional[str]
     escalate: bool
     #: Whether the handler told the team. Set when ``escalate`` is, and
     #: ``reply`` already says it.
@@ -38,6 +40,9 @@ class SupportAnswer:
     image_description: Optional[str] = None
     #: ``reply`` with formatting, already cut down to what may be posted.
     reply_html: Optional[str] = None
+    #: Over the daily limit: that the bot has stopped answering, in the user's
+    #: language.
+    limit_note: Optional[str] = None
 
 
 async def ask_support(
@@ -49,7 +54,7 @@ async def ask_support(
     clock: Any,
     timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
 ) -> SupportAnswer:
-    """An empty ``reply`` when the request is ``quiet``. Raises
+    """No ``reply`` when the request is ``quiet``. Raises
     ModerationCheckError on any transport, HTTP, decode or shape failure: there
     is no answer then, and the caller must not invent one."""
     try:
@@ -63,25 +68,32 @@ async def ask_support(
             batched=False,
             path=SUPPORT_PATH,
         )
-        return _validated(result, quiet=payload.get("quiet") is True)
+        return _validated(
+            result,
+            quiet=payload.get("quiet") is True,
+            over_limit=payload.get("over_limit") is True,
+        )
     except ModerationCheckError as error:
         _severed(error)
         raise
 
 
-def _validated(result: Any, *, quiet: bool = False) -> SupportAnswer:
+def _validated(
+    result: Any, *, quiet: bool = False, over_limit: bool = False
+) -> SupportAnswer:
     if not isinstance(result, dict):
         raise ModerationCheckError("support returned a non-object", KIND_SHAPE)
     description = _text(result, "image_description")
     if quiet:
         # Asked only to save a report: there is no reply to check.
-        return SupportAnswer("", False, image_description=description)
-    reply = result.get("reply")
-    if not isinstance(reply, str) or not reply.strip():
-        raise ModerationCheckError("support returned no reply", KIND_SHAPE)
+        return SupportAnswer(None, False, image_description=description)
     escalate = result.get("escalate")
     if not isinstance(escalate, bool):
         raise ModerationCheckError("support did not say if it escalates", KIND_SHAPE)
+    reply = _text(result, "reply")
+    # A user whose message went to the team is always told.
+    if reply is None and (escalate or not over_limit):
+        raise ModerationCheckError("support returned no reply", KIND_SHAPE)
     reached = result.get("team_reached")
     if not isinstance(reached, bool) if escalate else reached is not None:
         raise ModerationCheckError("support returned a bad team_reached", KIND_SHAPE)
@@ -101,6 +113,7 @@ def _validated(result: Any, *, quiet: bool = False) -> SupportAnswer:
         destination_path=path,
         image_description=description,
         reply_html=safe_html(html) if html is not None else None,
+        limit_note=_text(result, "limit_note") if over_limit else None,
     )
 
 

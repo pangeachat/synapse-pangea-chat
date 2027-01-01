@@ -53,9 +53,10 @@ from synapse_pangea_chat.support_bot.keys import (
     REPORT_KEY,
     REQUEST_PERSON_KEY,
     SCREEN_KEY,
+    STOPPED_KEY,
     SUPPORT_BOT_KEY,
 )
-from synapse_pangea_chat.support_bot.limit import DailyLimit, daily_limit
+from synapse_pangea_chat.support_bot.limit import DailyLimit, Today, daily_limit
 from synapse_pangea_chat.support_bot.pictures import (
     PICTURE_TYPE,
     REPRESENTATION_TYPE,
@@ -99,11 +100,11 @@ def no_answer_text(support_email: str) -> str:
     )
 
 
-def limit_text(support_email: str, team_told: bool) -> str:
-    team = "The team has been told" if team_told else "I could not reach the team"
+def limit_text(support_email: str) -> str:
+    """For when the handler gives no note in the user's language."""
     return (
         "This is an automated message. I have reached my limit for today in this "
-        f"chat. {team}. You can also email us at {support_email}."
+        f"chat. Please try again tomorrow, or email us at {support_email}."
     )
 
 
@@ -121,6 +122,7 @@ class SupportBot:
             )
         self._email = config.support_bot_email
         self._daily_reply_limit = config.support_bot_daily_reply_limit
+        self._daily_message_limit = config.support_bot_daily_message_limit
         self._choreo_base_url = config.moderation_choreo_base_url or ""
         self._choreo_token = config.moderation_choreo_access_token or ""
         self._mark_direct = mark_direct
@@ -246,6 +248,12 @@ class SupportBot:
         """Only for a message the bot is going to answer."""
         if await self._stays_out(event):
             return
+        limit = (await self._today(event)).limit
+        # Over the limit the bot seldom answers, except a request for a person.
+        if limit is DailyLimit.STOPPED or (
+            limit is not DailyLimit.OPEN and not _asks_for_a_person(event)
+        ):
+            return
         if event.type == REDO_TYPE and await self._reply_to_redo(event) is None:
             return
         self._typing.show(event.room_id, event.event_id)
@@ -259,16 +267,16 @@ class SupportBot:
                 await self._add_picture(event, request)
                 await self._ask(event, {**request, "quiet": True})
             return
-        await self._add_context(event, request)
-        # The first message over the daily limit. Only the handler can tell the
-        # team, so it is asked for a person, once a day. It reads the message as
-        # well, so the team also hears of possible danger in it.
-        limited = (
-            not request["request_person"]
-            and await self._daily_limit(event) is not DailyLimit.OPEN
-        )
-        if limited:
+        limit, noted = await self._today(event)
+        if limit is DailyLimit.STOPPED:
+            return
+        if limit is not DailyLimit.OPEN:
+            request["over_limit"] = True
+        if limit is DailyLimit.LAST_READ:
+            # Only the handler can tell the team, and it does when asked for a
+            # person. Until it has, the next message is read and tries again.
             request["request_person"] = True
+        await self._add_context(event, request)
         answer = await self._ask(event, request, lambda: self._stays_out(event))
         reached = answer is not None and answer.team_reached is True
         # A person may have written while the handler was working. A reply that
@@ -281,17 +289,25 @@ class SupportBot:
         # Before the reply, which says so.
         if reached:
             await self._invite_team(event)
-        if limited:
-            marks = {LIMIT_KEY: True, **({ESCALATED_KEY: True} if reached else {})}
-            await self._post(event, limit_text(self._email, reached), marks)
+        if answer.reply is None:
+            if not noted:
+                note = answer.limit_note or limit_text(self._email)
+                await self._post(event, note, {LIMIT_KEY: True})
             return
-        await self._post(event, answer.reply, _marks(answer))
+        marks = _marks(answer)
+        if reached and limit is DailyLimit.LAST_READ:
+            marks[STOPPED_KEY] = True
+        await self._post(event, answer.reply, marks)
 
     async def _redo(self, event: EventBase) -> None:
         """Answer the same message again and put the new reply in place of the
         one the user rejected, which stays when there is no new one."""
         found = (
-            None if await self._stays_out(event) else await self._reply_to_redo(event)
+            None
+            if await self._stays_out(event)
+            # Over the limit there is no new reply, so the one they have stays.
+            or (await self._today(event)).limit is not DailyLimit.OPEN
+            else await self._reply_to_redo(event)
         )
         if found is None:
             logger.info("support bot: no redo for %s", event.event_id)
@@ -304,7 +320,7 @@ class SupportBot:
             "reason": redo_reason(event.content),
         }
         answer = await self._ask(question, request, lambda: self._stays_out(event))
-        if answer is None:
+        if answer is None or answer.reply is None:
             return
         # As for a first reply: a person may have written meanwhile, but a ping
         # that was made is always recorded.
@@ -375,14 +391,13 @@ class SupportBot:
             self._report(e.reason, event)
 
     async def _stays_out(self, event: EventBase) -> bool:
-        """Whether the bot posts nothing for ``event``: the team is in the chat,
-        a person is answering as Support, or the daily limit is reached and the
-        user was told. The one place that decides it, which is also where typing
-        ends when a person takes over."""
+        """Whether the bot posts nothing for ``event`` because the team is in the
+        chat or a person is answering as Support. The one place that decides it,
+        which is also where typing ends when a person takes over."""
         if await self._team_membership(event.room_id) == Membership.JOIN:
             self._typing.clear(event.room_id, event.event_id)
             return True
-        if event.type != REDO_TYPE and event.content.get(REQUEST_PERSON_KEY) is True:
+        if _asks_for_a_person(event):
             # The control always reaches the team.
             return False
         stays_out = await person_is_answering(
@@ -392,12 +407,6 @@ class SupportBot:
             event.event_id,
             event.origin_server_ts,
         )
-        if not stays_out:
-            limit = await self._daily_limit(event)
-            # Without a new reply, the one the user has stays.
-            stays_out = limit is DailyLimit.TOLD or (
-                limit is DailyLimit.REACHED and event.type == REDO_TYPE
-            )
         if stays_out:
             self._typing.clear(event.room_id, event.event_id)
         return stays_out
@@ -433,13 +442,15 @@ class SupportBot:
             # the team, though the user sees no invitation.
             self._report("team_not_invited", event, e)
 
-    async def _daily_limit(self, event: EventBase) -> DailyLimit:
+    async def _today(self, event: EventBase) -> Today:
         return await daily_limit(
             self._store,
             event.room_id,
             self._support,
+            event.sender,
             event.origin_server_ts,
             self._daily_reply_limit,
+            self._daily_message_limit,
         )
 
     async def _request(self, event: EventBase) -> Dict[str, Any]:
@@ -501,6 +512,7 @@ class SupportBot:
                     if "report" not in request or "redo" in request:
                         return None
                     request = {**request, "quiet": True}
+                    request.pop("over_limit", None)
                 answer = await self._call(request)
         except ModerationCheckError as e:
             self._report("handler_failed", event, e, kind=e.kind)
@@ -617,6 +629,10 @@ class SupportBot:
             tags=tags,
             without_breadcrumbs=True,
         )
+
+
+def _asks_for_a_person(event: EventBase) -> bool:
+    return event.type != REDO_TYPE and event.content.get(REQUEST_PERSON_KEY) is True
 
 
 def _marks(answer: SupportAnswer) -> Dict[str, Any]:

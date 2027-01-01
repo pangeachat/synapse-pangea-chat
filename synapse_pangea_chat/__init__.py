@@ -173,7 +173,7 @@ from synapse_pangea_chat.user_directory_search import UserDirectorySearch
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat")
 
 _SUPPORT_BOT_CONFIG_KEYS = frozenset(
-    {"user_id", "team_user_id", "email", "daily_reply_limit"}
+    {"user_id", "team_user_id", "email", "daily_reply_limit", "daily_message_limit"}
 )
 
 # Every key the `moderation` config block accepts. The retired regex key is in
@@ -2018,15 +2018,15 @@ class PangeaChat:
         if not isinstance(support_bot_email, str) or "@" not in support_bot_email:
             raise ValueError('Config "support_bot.email" must be an email address')
         support_bot_daily_reply_limit = support_bot.get("daily_reply_limit", 40)
-        if (
-            not isinstance(support_bot_daily_reply_limit, int)
-            or isinstance(support_bot_daily_reply_limit, bool)
-            or support_bot_daily_reply_limit < 1
+        support_bot_daily_message_limit = support_bot.get("daily_message_limit", 80)
+        for name, limit in (
+            ("daily_reply_limit", support_bot_daily_reply_limit),
+            ("daily_message_limit", support_bot_daily_message_limit),
         ):
-            raise ValueError(
-                'Config "support_bot.daily_reply_limit" must be a whole number '
-                "above zero"
-            )
+            if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+                raise ValueError(
+                    f'Config "support_bot.{name}" must be a whole number above zero'
+                )
         if support_bot and support_bot_user_id is None:
             raise ValueError('Config "support_bot.user_id" is required')
         if support_bot_user_id is not None:
@@ -2091,6 +2091,7 @@ class PangeaChat:
             support_bot_team_user_id=support_bot_team_user_id,
             support_bot_email=support_bot_email,
             support_bot_daily_reply_limit=support_bot_daily_reply_limit,
+            support_bot_daily_message_limit=support_bot_daily_message_limit,
             lti=lti_settings,
             lti_config_error=lti_config_error,
             public_courses_burst_duration_seconds=public_courses_burst_duration_seconds,
