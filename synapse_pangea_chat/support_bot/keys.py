@@ -27,6 +27,9 @@ STOPPED_KEY = "chat.pangea.support_stopped"
 #: leave it out of what it saves. Read only here.
 SUGGESTED_KEY = "chat.pangea.support_suggested_step"
 ACCOUNT_KEY = "chat.pangea.support_account_answer"
+#: On a reply that thanked the user for feedback, so that the bot does it once in a
+#: chat. Read only here.
+THANKED_KEY = "chat.pangea.support_thanked"
 #: On an answer with a button: the screen's name and the app path it opens.
 SCREEN_KEY = "chat.pangea.support_screen"
 DESTINATION_KEY = "pangea.destination.path"

@@ -59,6 +59,7 @@ from synapse_pangea_chat.support_bot.keys import (
     STOPPED_KEY,
     SUGGESTED_KEY,
     SUPPORT_BOT_KEY,
+    THANKED_KEY,
 )
 from synapse_pangea_chat.support_bot.limit import DailyLimit, Today, daily_limit
 from synapse_pangea_chat.support_bot.next_step import NextStepFacts
@@ -98,12 +99,20 @@ _PROFILE_ACCOUNT_DATA_TYPE = "profile"
 MarkDirect = Callable[[str, str, str], Awaitable[bool]]
 
 
-def no_answer_text(support_email: str, *, team_invited: bool, introduced: bool) -> str:
-    """``introduced``: the recent chat already holds a message from Support. As in
+def no_answer_text(
+    support_email: str, *, team_invited: bool, before: bool, introduced: bool
+) -> str:
+    """``before``: the team was invited already, and no new invitation is seen.
+    ``introduced``: the recent chat already holds a message from Support. As in
     the handler's prompt, the bot says what it is only when it does not."""
     return ("" if introduced else "I'm an automated assistant. ") + (
-        "I can't answer right now. I have invited someone from the team to this "
-        "chat; please give them some time to respond. If it is urgent, email "
+        "I can't answer right now. "
+        + (
+            "Someone from the team has already been invited to this chat"
+            if before
+            else "I have invited someone from the team to this chat"
+        )
+        + "; please give them some time to respond. If it is urgent, email "
         f"{support_email}."
         if team_invited
         else "I can't answer right now. Please try again later, or email us at "
@@ -319,6 +328,7 @@ class SupportBot:
             text = no_answer_text(
                 self._email,
                 team_invited=team_invited,
+                before=request.get("team_invited") is True,
                 introduced=any(
                     message["role"] == "support"
                     for message in request.get("history", ())
@@ -355,7 +365,7 @@ class SupportBot:
             return
         rejected, question = found
         request = await self._request(question)
-        await self._add_context(question, request)
+        await self._add_context(question, request, redone=rejected.event_id)
         await self._add_about_user(question, request, today)
         request["redo"] = {
             "rejected_reply": message_text(rejected.content),
@@ -400,8 +410,26 @@ class SupportBot:
             return None
         return rejected, question
 
-    async def _add_context(self, event: EventBase, request: Dict[str, Any]) -> None:
+    async def _add_context(
+        self,
+        event: EventBase,
+        request: Dict[str, Any],
+        *,
+        redone: Optional[str] = None,
+    ) -> None:
+        """``redone``: the reply that the answer will take the place of."""
         await self._add_picture(event, request)
+        # So that the bot does not claim a new invitation, or thank the user again.
+        if await self._team_membership(event.room_id) == Membership.INVITE:
+            request["team_invited"] = True
+        try:
+            if await self._next_step.already_thanked(
+                event.room_id, self._support, redone
+            ):
+                request["already_thanked"] = True
+        except Exception as e:
+            reraise_if_cancelled(e)
+            self._report("thanks_unread", event, e)
         history = await recent_messages(
             self._store,
             event.room_id,
@@ -595,6 +623,8 @@ class SupportBot:
                         "next_step_allowed",
                         "next_step_facts",
                         "suggested_steps",
+                        "team_invited",
+                        "already_thanked",
                     ):
                         request.pop(key, None)
                 answer = await self._call(request)
@@ -734,4 +764,6 @@ def _marks(answer: SupportAnswer) -> Dict[str, Any]:
         marks[SUGGESTED_KEY] = answer.suggested_step
     if answer.account_answer:
         marks[ACCOUNT_KEY] = True
+    if answer.thanked:
+        marks[THANKED_KEY] = True
     return marks

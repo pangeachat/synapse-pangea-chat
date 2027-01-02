@@ -54,6 +54,8 @@ class SupportAnswer:
     suggested_step: Optional[str] = None
     #: ``reply`` states facts from the user's account.
     account_answer: bool = False
+    #: ``reply`` thanks the user for feedback.
+    thanked: bool = False
 
 
 async def ask_support(
@@ -134,6 +136,7 @@ def _validated(
         stop_note=_text(result, "stop_note") if last_read else None,
         suggested_step=_step(result.get("suggested_step")),
         account_answer=result.get("account_answer") is True,
+        thanked=result.get("thanked") is True,
     )
 
 

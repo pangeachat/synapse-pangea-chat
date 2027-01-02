@@ -28,7 +28,8 @@ from synapse_pangea_chat.analytics_forward.consent import (
 )
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
 from synapse_pangea_chat.moderation.compat import reraise_if_cancelled
-from synapse_pangea_chat.support_bot.keys import SUGGESTED_KEY
+from synapse_pangea_chat.support_bot.history import edited_id
+from synapse_pangea_chat.support_bot.keys import SUGGESTED_KEY, THANKED_KEY
 
 #: Of one query. A user is waiting, and the chat server must not be held up.
 QUERY_TIMEOUT_MS = 250
@@ -36,7 +37,8 @@ QUERY_TIMEOUT_MS = 250
 #: More than this is not read at all.
 MAX_ROOMS = 1000
 MAX_MEMBERS = 5000
-#: How far back in the chat a suggestion is looked for, in Support's messages.
+#: How far back in the chat a suggestion or thanks is looked for, in Support's
+#: messages.
 MAX_SUGGESTED_MESSAGES = 1000
 
 ACTIVITY_PLAN_TYPE = "pangea.activity_plan"
@@ -75,15 +77,36 @@ class NextStepFacts:
 
     async def suggested_steps(self, room_id: str, support_user_id: str) -> List[str]:
         """The steps the bot already suggested in this chat, oldest first."""
+        sent = await self._sent(room_id, support_user_id)
+        named = [content.get(SUGGESTED_KEY) for _, content in sent]
+        return list(dict.fromkeys(step for step in named if isinstance(step, str)))
+
+    async def already_thanked(
+        self, room_id: str, support_user_id: str, leave_out: Optional[str] = None
+    ) -> bool:
+        """Whether a reply in this chat, as it reads now, thanked the user for
+        feedback. ``leave_out``: a reply that is about to be written again."""
+        sent = await self._sent(room_id, support_user_id)
+        gone = {leave_out} | {edited_id(content) for _, content in sent}
+        return any(
+            content.get(THANKED_KEY) is True and event_id not in gone
+            for event_id, content in sent
+        )
+
+    async def _sent(
+        self, room_id: str, support_user_id: str
+    ) -> List[Tuple[str, Mapping[str, Any]]]:
+        """Support's messages in the chat and what they hold, oldest first."""
         rows = await self._query(
-            "SELECT j.json FROM events e JOIN event_json j ON j.event_id = e.event_id "
+            "SELECT e.event_id, j.json FROM events e JOIN event_json j ON j.event_id = e.event_id "
             "WHERE e.room_id = ? AND e.sender = ? AND e.type = 'm.room.message' "
             "ORDER BY e.stream_ordering DESC LIMIT ?",
             (room_id, support_user_id, MAX_SUGGESTED_MESSAGES),
         )
-        steps = [_mapping(json.loads(raw).get("content")) for (raw,) in reversed(rows)]
-        named = [content.get(SUGGESTED_KEY) for content in steps]
-        return list(dict.fromkeys(step for step in named if isinstance(step, str)))
+        return [
+            (event_id, _mapping(json.loads(raw).get("content")))
+            for event_id, raw in reversed(rows)
+        ]
 
     async def read(self, user_id: str, unread: Unread) -> Dict[str, Any]:
         facts: Dict[str, Any] = {}

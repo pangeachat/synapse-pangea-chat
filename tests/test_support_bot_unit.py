@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import unittest
 from types import SimpleNamespace
@@ -40,6 +41,7 @@ from synapse_pangea_chat.support_bot.keys import (
     STOPPED_KEY,
     SUGGESTED_KEY,
     SUPPORT_BOT_KEY,
+    THANKED_KEY,
 )
 from synapse_pangea_chat.support_bot.limit import DailyLimit, Today, daily_limit
 from synapse_pangea_chat.support_bot.next_step import NextStepFacts, NotReadError
@@ -489,6 +491,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         facts = self._patch("NextStepFacts", MagicMock()).return_value
         self.facts = facts.read = AsyncMock(return_value={"unread": []})
         self.steps = facts.suggested_steps = AsyncMock(return_value=["get_the_app"])
+        self.thanked = facts.already_thanked = AsyncMock(return_value=False)
         self.sentry = self._patch("capture_message", MagicMock())
         self.proxy_guard = self._patch("assert_no_proxy_in_front_of", MagicMock())
         self.sleep = self.api._hs.get_clock.return_value.sleep = AsyncMock()
@@ -575,9 +578,37 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self._reasons(), ["handler_failed"])
             self.assertEqual(self.ask.await_count, asked)
 
+    async def test_thanks_are_marked_and_told_to_the_handler(self) -> None:
+        self.ask.return_value = SupportAnswer("Thank you!", False, thanked=True)
+        await self.bot._answer(_event())
+        self.assertNotIn("already_thanked", self.ask.await_args.args[0])
+        posted = self._posted()
+        assert posted is not None
+        self.assertIs(posted["content"][THANKED_KEY], True)
+
+        self.thanked.return_value = True
+        await self.bot._answer(_event())
+        self.assertIs(self.ask.await_args.args[0]["already_thanked"], True)
+        self.assertIsNone(self.thanked.await_args.args[2])
+
+        await self.bot._redo(self._redo_request())
+        self.assertIs(self.ask.await_args.args[0]["already_thanked"], True)
+        rejected = self.redoable.return_value.event_id
+        self.assertEqual(self.thanked.await_args.args[2], rejected)
+        new = self._sent()[-1][1]["m.new_content"]
+        self.assertIs(new[THANKED_KEY], True)
+
+        # Unread, it is left out and the user is answered.
+        self.thanked.side_effect = RuntimeError()
+        await self.bot._answer(_event())
+        self.assertNotIn("already_thanked", self.ask.await_args.args[0])
+        self.assertEqual(self._reasons(), ["thanks_unread"])
+        self.assertEqual(len(self._sent()), 4)
+
     async def test_a_person_who_took_over_during_the_wait_stops_the_retry(
         self,
     ) -> None:
+        self.thanked.return_value = True
         away = ModerationCheckError("refused", retryable=True)
         self.ask.side_effect = [away]
         self.quiet.side_effect = [False, True, True]
@@ -590,6 +621,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.quiet.side_effect = [False, True, True]
         await self.bot._answer(_event(**{REPORT_KEY: {"screen": "practice"}}))
         self.assertIs(self.ask.await_args.args[0]["quiet"], True)
+        self.assertNotIn("already_thanked", self.ask.await_args.args[0])
 
         self.ask.reset_mock()
         self.ask.side_effect = [away]
@@ -1286,6 +1318,7 @@ class TestTeamAccount(TestSupportBot):
         self.ask.return_value = SupportAnswer("I asked the team.", True, True)
         self._team_is("invite")
         await self.bot._answer(_event())
+        self.assertIs(self.ask.await_args.args[0]["team_invited"], True)
         self.join.assert_not_awaited()
         self.assertIsNotNone(self._posted())
 
@@ -1293,6 +1326,7 @@ class TestTeamAccount(TestSupportBot):
         self.ask.return_value = SupportAnswer("I asked the team.", True, True)
         self._team_is("leave")
         await self.bot._answer(_event())
+        self.assertNotIn("team_invited", self.ask.await_args.args[0])
         self.join.assert_awaited_once()
 
     async def test_the_daily_limit_and_a_redo_invite_the_team(self) -> None:
@@ -1320,9 +1354,9 @@ class TestTeamAccount(TestSupportBot):
         post = self.api.create_and_send_event_into_room
         post.side_effect = lambda *a: order.append("post")
         self.ask.side_effect = ModerationCheckError("no", "timeout")
-        for membership, expected in (
-            ("leave", ["invite", "post"]),
-            ("invite", ["post"]),
+        for membership, expected, says in (
+            ("leave", ["invite", "post"], "I have invited someone"),
+            ("invite", ["post"], "has already been invited"),
         ):
             with self.subTest(membership=membership):
                 order.clear()
@@ -1332,7 +1366,7 @@ class TestTeamAccount(TestSupportBot):
                 self.assertEqual(order, expected)
                 posted = self._posted()
                 assert posted is not None
-                self.assertIn("I have invited someone", posted["content"]["body"])
+                self.assertIn(says, posted["content"]["body"])
                 self.assertIs(posted["content"][ESCALATED_KEY], True)
 
     async def test_no_answer_and_no_invitation_promises_nobody(self) -> None:
@@ -1651,6 +1685,27 @@ class TestNextStepFacts(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(part, facts)
         with self.assertRaises(NotReadError):
             await NextStepFacts(self.api).suggested_steps(ROOM, SUPPORT)
+
+    async def test_thanks_count_while_the_reply_stands(self) -> None:
+        thanks = {THANKED_KEY: True, "body": "Thank you!"}
+        plain = {"m.relates_to": {"rel_type": "m.replace", "event_id": "$a"}}
+        for messages, leave_out, expected in (
+            ([("$a", thanks), ("$b", {"body": "Hi"})], None, True),
+            ([("$a", thanks)], "$a", False),
+            ([("$a", thanks), ("$b", plain)], None, False),
+            ([("$a", {}), ("$b", {**plain, **thanks})], None, True),
+            ([], None, False),
+        ):
+            with self.subTest(messages=messages, leave_out=leave_out):
+                # Newest first, as the query gives them.
+                self.txn.fetchall.return_value = [
+                    (event_id, json.dumps({"content": content}))
+                    for event_id, content in reversed(messages)
+                ]
+                facts = NextStepFacts(self.api)
+                self.assertIs(
+                    await facts.already_thanked(ROOM, SUPPORT, leave_out), expected
+                )
 
     async def test_part_of_a_list_is_never_sent(self) -> None:
         self.txn.fetchall.return_value = [(f"!{n}",) for n in range(1001)]

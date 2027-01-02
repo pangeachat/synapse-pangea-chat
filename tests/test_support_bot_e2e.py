@@ -585,6 +585,8 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.choreo.answer = dict(ANSWER)
         self._send(room, token, body="Meanwhile, a question")
         self._wait_for_posts(room, token, 2)
+        told = [r.get("team_invited") for r in self._requests_for(room)]
+        self.assertEqual(told, [None, True])
 
         self._call("POST", f"/rooms/{quote(room)}/join", self.team_token, {})
         self._send(room, self.team_token, body="Hi, this is Ana")
@@ -701,12 +703,14 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
             **ANSWER,
             "suggested_step": "practice",
             "account_answer": True,
+            "thanked": True,
         }
         self._send(room, token, body="What plan am I on?")
         post = self._wait_for_posts(room, token, 1)[0]
         self.assertEqual((post[SUGGESTED_KEY], post[ACCOUNT_KEY]), ("practice", True))
         asked = self._requests_for(room)[-1]
         self.assertNotIn("next_step_allowed", asked)
+        self.assertNotIn("already_thanked", asked)
         self.assertEqual(
             asked["about_user"],
             {
@@ -730,6 +734,7 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self._wait_for_posts(room, token, 2)
         asked = self._requests_for(room)[-1]
         self.assertIs(asked["next_step_allowed"], False)
+        self.assertIs(asked["already_thanked"], True)
         marked = [m.get("account_answer") for m in asked["history"]]
         self.assertEqual(marked, [None, True])
         self.assertNotIn("about_user_unread", "\n".join(self.server_log()))
