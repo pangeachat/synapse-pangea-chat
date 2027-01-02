@@ -597,12 +597,12 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.thanked.return_value = True
         await self.bot._answer(_event())
         self.assertIs(self.ask.await_args.args[0]["already_thanked"], True)
-        self.assertIsNone(self.thanked.await_args.args[2])
+        self.assertIsNone(self.thanked.await_args_list[-1].args[2])
 
         await self.bot._redo(self._redo_request())
         self.assertIs(self.ask.await_args.args[0]["already_thanked"], True)
         rejected = self.redoable.return_value.event_id
-        self.assertEqual(self.thanked.await_args.args[2], rejected)
+        self.assertEqual(self.thanked.await_args_list[-1].args[2], rejected)
         new = self._sent()[-1][1]["m.new_content"]
         self.assertIs(new[THANKED_KEY], True)
         self.assertIs(new[ASKED_KEY], True)
