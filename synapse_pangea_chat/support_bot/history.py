@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Optional
 
-from synapse_pangea_chat.support_bot.keys import ACCOUNT_KEY
+from synapse_pangea_chat.support_bot.keys import ACCOUNT_KEY, ASKED_KEY
 from synapse_pangea_chat.support_bot.pictures import PICTURE_TYPE, stored_descriptions
 from synapse_pangea_chat.support_bot.quiet import message_pages
 
@@ -15,6 +15,9 @@ HISTORY_MAX = 20
 #: Message types whose body is a caption only when it differs from the file's
 #: name (Matrix media captions).
 MEDIA_TYPES = frozenset({PICTURE_TYPE, "m.video", "m.audio", "m.file"})
+
+#: The marks of the bot's replies that the handler is given, by its names.
+_MARKS = {ACCOUNT_KEY: "account_answer", ASKED_KEY: "asked_for_person"}
 
 
 async def recent_messages(
@@ -71,8 +74,10 @@ async def recent_messages(
                 content = replaced.get(row[0], content)
             text = message_text(content)
             message: Dict[str, Any] = {"role": roles[row[1]], "text": text}
-            if row[1] == support_user_id and content.get(ACCOUNT_KEY) is True:
-                message["account_answer"] = True
+            if row[1] == support_user_id:
+                for key, name in _MARKS.items():
+                    if content.get(key) is True:
+                        message[name] = True
             if content.get("msgtype") == PICTURE_TYPE:
                 message["has_picture"] = True
                 if row[0] in described:

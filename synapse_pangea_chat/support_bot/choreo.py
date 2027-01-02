@@ -56,6 +56,8 @@ class SupportAnswer:
     account_answer: bool = False
     #: ``reply`` thanks the user for feedback.
     thanked: bool = False
+    #: ``reply`` answers a request for a person.
+    asked_for_person: bool = False
 
 
 async def ask_support(
@@ -137,6 +139,7 @@ def _validated(
         suggested_step=_step(result.get("suggested_step")),
         account_answer=result.get("account_answer") is True,
         thanked=result.get("thanked") is True,
+        asked_for_person=result.get("asked_for_person") is True,
     )
 
 

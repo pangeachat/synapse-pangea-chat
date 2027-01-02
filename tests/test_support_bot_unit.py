@@ -31,6 +31,7 @@ from synapse_pangea_chat.support_bot.history import message_text, recent_message
 from synapse_pangea_chat.support_bot.keys import (
     ACCOUNT_KEY,
     ANSWERS_KEY,
+    ASKED_KEY,
     DASHBOARD_KEY,
     DESTINATION_KEY,
     ESCALATED_KEY,
@@ -419,14 +420,14 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
             [{"role": "support", "text": "Ana here"}],
         )
 
-    async def test_an_answer_about_the_account_is_marked(self) -> None:
+    async def test_an_answer_about_the_account_or_a_person_is_marked(self) -> None:
         account = {"body": "x", ACCOUNT_KEY: True}
         again = {**_edit("$0", "new"), "m.new_content": {**account, "body": "new"}}
         store = FakeStore(
             [
                 (SUPPORT, 1, {**BOT, "body": "old"}),
-                (SUPPORT, 1, {**BOT, **account}),
-                (USER, 1, account),
+                (SUPPORT, 1, {**BOT, **account, ASKED_KEY: True}),
+                (USER, 1, {**account, ASKED_KEY: True}),
                 (SUPPORT, 1, again),
                 (USER, 0, {"body": "now"}),
             ]
@@ -435,7 +436,12 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
             await recent_messages(store, ROOM, SUPPORT, USER, "$4", NOW),
             [
                 {"role": "support", "text": "new", "account_answer": True},
-                {"role": "support", "text": "x", "account_answer": True},
+                {
+                    "role": "support",
+                    "text": "x",
+                    "account_answer": True,
+                    "asked_for_person": True,
+                },
                 {"role": "user", "text": "x"},
             ],
         )
@@ -579,7 +585,9 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.ask.await_count, asked)
 
     async def test_thanks_are_marked_and_told_to_the_handler(self) -> None:
-        self.ask.return_value = SupportAnswer("Thank you!", False, thanked=True)
+        self.ask.return_value = SupportAnswer(
+            "Thank you!", False, thanked=True, asked_for_person=True
+        )
         await self.bot._answer(_event())
         self.assertNotIn("already_thanked", self.ask.await_args.args[0])
         posted = self._posted()
@@ -597,6 +605,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.thanked.await_args.args[2], rejected)
         new = self._sent()[-1][1]["m.new_content"]
         self.assertIs(new[THANKED_KEY], True)
+        self.assertIs(new[ASKED_KEY], True)
 
         # Unread, it is left out and the user is answered.
         self.thanked.side_effect = RuntimeError()

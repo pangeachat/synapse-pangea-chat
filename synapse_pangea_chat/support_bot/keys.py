@@ -30,6 +30,9 @@ ACCOUNT_KEY = "chat.pangea.support_account_answer"
 #: On a reply that thanked the user for feedback, so that the bot does it once in a
 #: chat. Read only here.
 THANKED_KEY = "chat.pangea.support_thanked"
+#: On a reply to a request for a person, so that the handler does not alert the team
+#: again each time the user asks while it is awaited. Read only here.
+ASKED_KEY = "chat.pangea.support_asked_for_person"
 #: On an answer with a button: the screen's name and the app path it opens.
 SCREEN_KEY = "chat.pangea.support_screen"
 DESTINATION_KEY = "pangea.destination.path"

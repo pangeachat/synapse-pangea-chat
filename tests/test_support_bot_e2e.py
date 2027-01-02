@@ -564,6 +564,7 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
             "reply": "I invited someone from the team.",
             "escalate": True,
             "team_reached": True,
+            "asked_for_person": True,
         }
         self._send(room, token, body="Can I talk to a person?")
         self._wait_for_posts(room, token, 1)
@@ -588,6 +589,14 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self._wait_for_posts(room, token, 2)
         told = [r.get("team_invited") for r in self._requests_for(room)]
         self.assertEqual(told, [None, True])
+        self.assertEqual(
+            self._requests_for(room)[-1]["history"][1],
+            {
+                "role": "support",
+                "text": "I invited someone from the team.",
+                "asked_for_person": True,
+            },
+        )
 
         self._call("POST", f"/rooms/{quote(room)}/join", self.team_token, {})
         self._send(room, self.team_token, body="Hi, this is Ana")

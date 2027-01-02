@@ -49,6 +49,7 @@ from synapse_pangea_chat.support_bot.history import (
 from synapse_pangea_chat.support_bot.keys import (
     ACCOUNT_KEY,
     ANSWERS_KEY,
+    ASKED_KEY,
     DASHBOARD_KEY,
     DESTINATION_KEY,
     ESCALATED_KEY,
@@ -767,4 +768,6 @@ def _marks(answer: SupportAnswer) -> Dict[str, Any]:
         marks[ACCOUNT_KEY] = True
     if answer.thanked:
         marks[THANKED_KEY] = True
+    if answer.asked_for_person:
+        marks[ASKED_KEY] = True
     return marks
