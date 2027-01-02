@@ -25,6 +25,7 @@ from synapse_pangea_chat.support_bot.keys import (
     STOPPED_KEY,
     SUGGESTED_KEY,
     SUPPORT_BOT_KEY,
+    THANKED_KEY,
 )
 from synapse_pangea_chat.support_bot.pictures import (
     REPRESENTATION_TYPE,
@@ -737,7 +738,21 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self.assertIs(asked["already_thanked"], True)
         marked = [m.get("account_answer") for m in asked["history"]]
         self.assertEqual(marked, [None, True])
-        self.assertNotIn("about_user_unread", "\n".join(self.server_log()))
+
+        # Removed from the chat, the reply that said thanks counts no more.
+        thanks = next(
+            e["event_id"]
+            for e in self._events(room, token, "m.room.message")
+            if e["content"].get(THANKED_KEY)
+        )
+        path = f"/rooms/{quote(room)}/redact/{quote(thanks)}/{uuid.uuid4().hex}"
+        self._call("PUT", path, token, {})
+        self._send(room, token, body="One more thing")
+        self._wait(lambda: len(self._requests_for(room)) == 3, "the next request")
+        self.assertNotIn("already_thanked", self._requests_for(room)[-1])
+        log = "\n".join(self.server_log())
+        self.assertNotIn("about_user_unread", log)
+        self.assertNotIn("thanks_unread", log)
 
     async def test_what_a_next_step_is_worked_out_from(self) -> None:
         await self._ready()

@@ -96,10 +96,12 @@ class NextStepFacts:
     async def _sent(
         self, room_id: str, support_user_id: str
     ) -> List[Tuple[str, Mapping[str, Any]]]:
-        """Support's messages in the chat and what they hold, oldest first."""
+        """Support's messages still in the chat and what they hold, oldest first."""
         rows = await self._query(
             "SELECT e.event_id, j.json FROM events e JOIN event_json j ON j.event_id = e.event_id "
             "WHERE e.room_id = ? AND e.sender = ? AND e.type = 'm.room.message' "
+            # A removed message keeps its stored content for some days.
+            "AND NOT EXISTS (SELECT 1 FROM redactions r WHERE r.redacts = e.event_id) "
             "ORDER BY e.stream_ordering DESC LIMIT ?",
             (room_id, support_user_id, MAX_SUGGESTED_MESSAGES),
         )
