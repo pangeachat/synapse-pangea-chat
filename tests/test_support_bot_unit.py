@@ -943,7 +943,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.limit.return_value = Today(DailyLimit.LAST_READ)
         for reply, note, expected in (
             (None, "Hết rồi.", ["Hết rồi."]),
-            (None, None, [module.stop_text("help@example.org")]),
+            (None, None, [module.stop_text("help@example.org", before=False)]),
             # In danger: the advice comes first.
             ("Call 911.", "Hết rồi.", ["Call 911.", "Hết rồi."]),
         ):
@@ -1347,6 +1347,20 @@ class TestTeamAccount(TestSupportBot):
         assert posted is not None
         self.assertEqual(posted["content"]["body"], "I invited someone.")
         self.assertIs(posted["content"][ESCALATED_KEY], True)
+
+    async def test_the_last_message_read_claims_no_new_invitation(self) -> None:
+        self.limit.return_value = Today(DailyLimit.LAST_READ)
+        self.ask.return_value = SupportAnswer(None, True, True)
+        self._team_is("invite")
+        await self.bot._answer(_event())
+        posted = self._posted()
+        assert posted is not None
+        self.assertEqual(
+            posted["content"]["body"],
+            "Someone from the team has already been invited to this chat. I won't "
+            "read any more messages here until tomorrow. If it is urgent, email "
+            "help@example.org.",
+        )
 
     async def test_when_no_answer_comes_the_team_is_invited_first(self) -> None:
         order: List[str] = []

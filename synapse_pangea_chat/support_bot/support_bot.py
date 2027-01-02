@@ -99,21 +99,22 @@ _PROFILE_ACCOUNT_DATA_TYPE = "profile"
 MarkDirect = Callable[[str, str, str], Awaitable[bool]]
 
 
+def _invited_text(before: bool) -> str:
+    """``before``: the team was invited already, and no new invitation is seen."""
+    if before:
+        return "Someone from the team has already been invited to this chat"
+    return "I have invited someone from the team to this chat"
+
+
 def no_answer_text(
     support_email: str, *, team_invited: bool, before: bool, introduced: bool
 ) -> str:
-    """``before``: the team was invited already, and no new invitation is seen.
-    ``introduced``: the recent chat already holds a message from Support. As in
-    the handler's prompt, the bot says what it is only when it does not."""
+    """``before``: as in ``_invited_text``. ``introduced``: the recent chat already
+    holds a message from Support. As in the handler's prompt, the bot says what it
+    is only when it does not."""
     return ("" if introduced else "I'm an automated assistant. ") + (
-        "I can't answer right now. "
-        + (
-            "Someone from the team has already been invited to this chat"
-            if before
-            else "I have invited someone from the team to this chat"
-        )
-        + "; please give them some time to respond. If it is urgent, email "
-        f"{support_email}."
+        f"I can't answer right now. {_invited_text(before)}; please give them some "
+        f"time to respond. If it is urgent, email {support_email}."
         if team_invited
         else "I can't answer right now. Please try again later, or email us at "
         f"{support_email}."
@@ -130,12 +131,11 @@ def limit_text(support_email: str) -> str:
     )
 
 
-def stop_text(support_email: str) -> str:
+def stop_text(support_email: str, *, before: bool) -> str:
     """As ``limit_text``, for when the bot stops reading. The team was told."""
     return (
-        "I have invited someone from the team to this chat. I won't read any more "
-        "messages here until tomorrow. If it is urgent, email "
-        f"{support_email}."
+        f"{_invited_text(before)}. I won't read any more messages here until "
+        f"tomorrow. If it is urgent, email {support_email}."
     )
 
 
@@ -322,13 +322,14 @@ class SupportBot:
         # says the team was told is still posted: it is the only record of it.
         if not reached and await self._stays_out(event):
             return
+        invited_before = request.get("team_invited") is True
         if answer is None:
             # Nobody has read the message, and it may be one that needs a person.
             team_invited = await self._invite_team(event)
             text = no_answer_text(
                 self._email,
                 team_invited=team_invited,
-                before=request.get("team_invited") is True,
+                before=invited_before,
                 introduced=any(
                     message["role"] == "support"
                     for message in request.get("history", ())
@@ -346,7 +347,7 @@ class SupportBot:
             note = answer.limit_note or limit_text(self._email)
             await self._post(event, note, {LIMIT_KEY: True})
         if stopping:
-            note = answer.stop_note or stop_text(self._email)
+            note = answer.stop_note or stop_text(self._email, before=invited_before)
             await self._post(event, note, {STOPPED_KEY: True, ESCALATED_KEY: True})
 
     async def _redo(self, event: EventBase) -> None:
