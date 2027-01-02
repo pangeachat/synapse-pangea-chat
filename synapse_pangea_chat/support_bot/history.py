@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Optional
 
+from synapse_pangea_chat.support_bot.keys import ACCOUNT_KEY, ASKED_KEY
 from synapse_pangea_chat.support_bot.pictures import PICTURE_TYPE, stored_descriptions
 from synapse_pangea_chat.support_bot.quiet import message_pages
 
@@ -15,6 +16,9 @@ HISTORY_MAX = 20
 #: name (Matrix media captions).
 MEDIA_TYPES = frozenset({PICTURE_TYPE, "m.video", "m.audio", "m.file"})
 
+#: The marks of the bot's replies that the handler is given, by its names.
+_MARKS = {ACCOUNT_KEY: "account_answer", ASKED_KEY: "asked_for_person"}
+
 
 async def recent_messages(
     store: Any,
@@ -23,14 +27,19 @@ async def recent_messages(
     user_id: str,
     event_id: str,
     now_ms: int,
-) -> List[Dict[str, str]]:
+    team_user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """The last messages that say something before ``event_id``, oldest first,
-    and only the user's and Support's. A picture counts once it has a
-    description. A removed message has nothing left, and an edit is not a
-    message of its own; a reply Support replaced is given as it reads now."""
+    and only the user's and Support's, among which the team's count. A picture
+    always counts: without a description, the handler is told that it was there.
+    A removed message has nothing left, and an edit is not a message of its own; a
+    reply Support replaced is given as it reads now."""
     roles = {user_id: "user", support_user_id: "support"}
-    replaced: Dict[str, str] = {}
-    found: List[Dict[str, str]] = []
+    if team_user_id is not None:
+        # The handler knows one role for the bot and for a person on the team.
+        roles[team_user_id] = "support"
+    replaced: Dict[str, Mapping[str, Any]] = {}
+    found: List[Dict[str, Any]] = []
     # What arrived after the message is not what led to it.
     reached = False
     async for rows in message_pages(store, room_id):
@@ -55,17 +64,24 @@ async def recent_messages(
                 new = event.content.get("m.new_content")
                 if row[1] == support_user_id and isinstance(new, Mapping):
                     # Newest first, so the first one met is the one shown.
-                    replaced.setdefault(original, message_text(new))
+                    replaced.setdefault(original, new)
                 continue
             if not reached:
                 continue
-            text = message_text(event.content)
+            content = event.content
             # Another account's edit of a message changes nothing.
             if row[1] == support_user_id:
-                text = replaced.get(row[0], text)
-            message = {"role": roles[row[1]], "text": text}
-            if row[0] in described:
-                message["image_description"] = described[row[0]]
+                content = replaced.get(row[0], content)
+            text = message_text(content)
+            message: Dict[str, Any] = {"role": roles[row[1]], "text": text}
+            if row[1] == support_user_id:
+                for key, name in _MARKS.items():
+                    if content.get(key) is True:
+                        message[name] = True
+            if content.get("msgtype") == PICTURE_TYPE:
+                message["has_picture"] = True
+                if row[0] in described:
+                    message["image_description"] = described[row[0]]
             elif not text:
                 continue
             found.append(message)

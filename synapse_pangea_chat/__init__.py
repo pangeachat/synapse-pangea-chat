@@ -172,7 +172,16 @@ from synapse_pangea_chat.user_directory_search import UserDirectorySearch
 
 logger = logging.getLogger("synapse.modules.synapse_pangea_chat")
 
-_SUPPORT_BOT_CONFIG_KEYS = frozenset({"user_id", "email"})
+_SUPPORT_BOT_CONFIG_KEYS = frozenset(
+    {
+        "user_id",
+        "team_user_id",
+        "email",
+        "daily_reply_limit",
+        "daily_message_limit",
+        "suggestion_gap_minutes",
+    }
+)
 
 # Every key the `moderation` config block accepts. The retired regex key is in
 # the set on purpose: it has its own migration error, which says what to write
@@ -2015,6 +2024,25 @@ class PangeaChat:
         support_bot_email = support_bot.get("email", "support@pangea.chat")
         if not isinstance(support_bot_email, str) or "@" not in support_bot_email:
             raise ValueError('Config "support_bot.email" must be an email address')
+        support_bot_daily_reply_limit = support_bot.get("daily_reply_limit", 40)
+        support_bot_daily_message_limit = support_bot.get("daily_message_limit", 80)
+        support_bot_suggestion_gap_minutes = support_bot.get(
+            "suggestion_gap_minutes", 1440
+        )
+        for name, limit in (
+            ("daily_reply_limit", support_bot_daily_reply_limit),
+            ("daily_message_limit", support_bot_daily_message_limit),
+            ("suggestion_gap_minutes", support_bot_suggestion_gap_minutes),
+        ):
+            if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+                raise ValueError(
+                    f'Config "support_bot.{name}" must be a whole number above zero'
+                )
+        # Only the past day of the chat is read for it.
+        if support_bot_suggestion_gap_minutes > 1440:
+            raise ValueError(
+                'Config "support_bot.suggestion_gap_minutes" must be at most 1440'
+            )
         if support_bot and support_bot_user_id is None:
             raise ValueError('Config "support_bot.user_id" is required')
         if support_bot_user_id is not None:
@@ -2048,6 +2076,17 @@ class PangeaChat:
                     f"moderation.{moderation_exempt.CONFIG_KEY} while moderation is on"
                 )
 
+        support_bot_team_user_id = support_bot.get("team_user_id")
+        if support_bot_team_user_id is not None and (
+            not isinstance(support_bot_team_user_id, str)
+            or not UserID.is_valid(support_bot_team_user_id)
+            or support_bot_team_user_id == support_bot_user_id
+        ):
+            raise ValueError(
+                'Config "support_bot.team_user_id" must be the Matrix ID of an '
+                "account other than support_bot.user_id"
+            )
+
         student_invitation_rate_limits = parse_rate_limits(config)
 
         # --- lti config ---
@@ -2065,7 +2104,11 @@ class PangeaChat:
         return PangeaChatConfig(
             student_invitation_rate_limits=student_invitation_rate_limits,
             support_bot_user_id=support_bot_user_id,
+            support_bot_team_user_id=support_bot_team_user_id,
             support_bot_email=support_bot_email,
+            support_bot_daily_reply_limit=support_bot_daily_reply_limit,
+            support_bot_daily_message_limit=support_bot_daily_message_limit,
+            support_bot_suggestion_gap_minutes=support_bot_suggestion_gap_minutes,
             lti=lti_settings,
             lti_config_error=lti_config_error,
             public_courses_burst_duration_seconds=public_courses_burst_duration_seconds,

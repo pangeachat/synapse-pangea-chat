@@ -792,6 +792,17 @@ class MediaTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.image(S, self.dm(other)), "NOT_SPAM", other)
         self.assertEqual(await self.image(S, self.dm(X)), _refusal("outside.media"))
 
+    async def test_a_group_of_only_exempt_accounts_is_exempt(self) -> None:
+        """A support chat the team was brought into."""
+        self.set(in_course={MEDIA: False}, outside={MEDIA: False, DMS: True})
+        room = self.dm(self.reachable)
+        for members, expected in (
+            ([S, self.reachable, TA], "NOT_SPAM"),
+            ([S, self.reachable, X], _refusal("outside.media")),
+        ):
+            self.api.members[room] = self.api.main.joined = members
+            self.assertEqual(await self.image(S, room), expected, members)
+
     async def test_the_strictest_managing_course_wins(self) -> None:
         self.store.ROWS = {S: [A, OTHER]}
         self.api._contents[OTHER] = {"protected": True}

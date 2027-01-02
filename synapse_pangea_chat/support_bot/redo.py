@@ -1,8 +1,9 @@
 """Which reply of the bot a user may have written again.
 
 Only the bot's latest reply, once, and not one that told the user the team is
-coming: that reply is the record the quiet rule reads. The app offers the
-button under the same conditions.
+coming: that reply is the record that the team was told, and writing it again
+could tell them twice. A later reply can be, while they are awaited. The app
+offers the button under the same conditions.
 """
 
 from __future__ import annotations

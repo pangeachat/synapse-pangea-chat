@@ -20,6 +20,10 @@ ROUTE = P + "course_management/suspended_message"
 NOT_ALLOWED = "ORG.PANGEA.SUSPENDED_MESSAGE_NOT_ALLOWED"
 
 
+SUPPORT = "@support:my.domain.name"
+TEAM = "@team:my.domain.name"
+
+
 class TestSuspendedMessageE2E(ProtectedE2E):
     moderation: MockModerationServer
 
@@ -91,19 +95,30 @@ class TestSuspendedMessageE2E(ProtectedE2E):
                     "tier2_enabled": True,
                     "choreo_base_url": self.moderation.base_url,
                     "choreo_access_token": "syt_mock_service_token",
+                    "exempt_user_id_globs": [SUPPORT],
                 },
+                "support_bot": {"user_id": SUPPORT, "team_user_id": TEAM},
+                "protected_courses_always_reachable": [SUPPORT],
+                "course_management_suspended_message_requests_per_burst": 100,
             },
             synapse_config_overrides=LIMITS,
         )
         teacher, t_token = await self.teacher()
         student, s_token = await self.new_user("student")
         mate, m_token = await self.new_user("mate")
+        _, support_token = await self._register_localpart("support", "pw", False)
+        _, team_token = await self._register_localpart("team", "pw", False)
         server = teacher.split(":", 1)[1]
         # The direct chats exist before the student is managed, as the app
         # would have made them.
         with_admin = self.dm(s_token, teacher, t_token)
         with_mate = self.dm(s_token, mate, m_token)
-        self.set_direct(s_token, student, {teacher: [with_admin], mate: [with_mate]})
+        with_support = self.dm(s_token, SUPPORT, support_token)
+        self.set_direct(
+            s_token,
+            student,
+            {teacher: [with_admin], mate: [with_mate], SUPPORT: [with_support]},
+        )
         course = self.course(t_token)
         chat = self.chat(course, t_token, server)
         self.ok(
@@ -181,6 +196,32 @@ class TestSuspendedMessageE2E(ProtectedE2E):
             other = self.write(s_token, room, "hi", f"t-{room}")
             self.assertEqual(other.status_code, 403, other.text)
             self.assertEqual(other.json()["errcode"], NOT_ALLOWED)
+
+        # Support brings the team into its chat: the student still writes there,
+        # and not once anybody else is in it.
+        def invite(user_id: str) -> None:
+            self.ok(
+                "POST",
+                f"/_matrix/client/v3/rooms/{quote(with_support)}/invite",
+                support_token,
+                body={"user_id": user_id},
+            )
+
+        def write_to_support(txn: str) -> int:
+            return int(self.write(s_token, with_support, "hi", txn).status_code)
+
+        self.assertEqual(write_to_support("s1"), 200)
+        invite(TEAM)
+        self.assertEqual(write_to_support("s2"), 200)
+        self.ok(
+            "POST",
+            f"/_matrix/client/v3/join/{quote(with_support)}",
+            team_token,
+            body={},
+        )
+        self.assertEqual(write_to_support("s3"), 200)
+        invite(teacher)
+        self.assertEqual(write_to_support("s4"), 403)
 
         # Reinstated: the route refuses and the normal send works.
         self.ok(

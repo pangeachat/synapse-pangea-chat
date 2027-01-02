@@ -1,19 +1,20 @@
 """Whether the bot stays out of a support chat, read from the chat itself.
 
-The bot is quiet from an escalation until 24 hours pass with no message from
-either side. No separate record is kept: the escalated reply carries
-``ESCALATED_KEY`` and the messages carry their times, so the answer survives a
-restart, is the same on every process, and cannot disagree with what the user
-was told. A table would have to be updated on every message and would be wrong
-after any message the module missed.
+The bot is quiet while the team's account is in the chat (``support_bot.py``,
+from the room's members), and from a message a person wrote as Support until 24 hours pass
+with no message from either side. Telling the team does not quiet it: until
+somebody writes, the bot is the only one answering. No separate record is kept:
+the messages carry their times and the bot's carry ``SUPPORT_BOT_KEY``, so the
+answer survives a restart, is the same on every process, and cannot disagree
+with what the user saw. A table would have to be updated on every message and
+would be wrong after any message the module missed.
 """
 
 from __future__ import annotations
 
-import enum
 from typing import Any, AsyncIterator, List, Tuple
 
-from synapse_pangea_chat.support_bot.keys import ESCALATED_KEY, SUPPORT_BOT_KEY
+from synapse_pangea_chat.support_bot.keys import SUPPORT_BOT_KEY
 
 QUIET_MS = 24 * 60 * 60 * 1000
 
@@ -29,22 +30,12 @@ _MESSAGES_SQL = """
 _Row = Tuple[str, str, int, int]
 
 
-class Quiet(enum.Enum):
-    NO = "no"
-    #: The team was told and a person will answer here.
-    ESCALATED = "escalated"
-    #: A person wrote as Support with no escalation before it. The bot leaves
-    #: the conversation to them, but a user who presses the ask-for-a-person
-    #: control still reaches the team, who were never told.
-    PERSON = "person"
-
-
-async def quiet_state(
+async def person_is_answering(
     store: Any, room_id: str, support_user_id: str, event_id: str, now_ms: int
-) -> Quiet:
-    """The state for the message ``event_id``, sent at ``now_ms``. Messages
-    that arrived after it count too: a person may have answered meanwhile."""
-    state = Quiet.NO
+) -> bool:
+    """Whether a person has taken up the chat by the message ``event_id``, sent
+    at ``now_ms``. Messages that arrived after it count too: a person may have
+    answered meanwhile."""
     later_ms = now_ms
     async for rows in message_pages(store, room_id):
         unbroken: List[_Row] = []
@@ -59,14 +50,12 @@ async def quiet_state(
             unbroken.append(row)
         ours = [r[0] for r in unbroken if r[1] == support_user_id]
         for event in (await store.get_events(ours)).values():
-            if event.content.get(ESCALATED_KEY) is True:
-                return Quiet.ESCALATED
             # A redacted message has no content left to tell whose it was.
             if event.content and event.content.get(SUPPORT_BOT_KEY) is not True:
-                state = Quiet.PERSON
+                return True
         if silence_found:
             break
-    return state
+    return False
 
 
 async def message_pages(store: Any, room_id: str) -> AsyncIterator[List[_Row]]:

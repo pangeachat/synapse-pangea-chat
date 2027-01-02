@@ -37,9 +37,11 @@ Contract, for the app::
 - The room qualifies only when, read now: the caller has joined it; it is
   not a space; anyone may join it only by invitation; it is not encrypted;
   its members (joined, invited or knocking) are exactly the caller and one
-  other; the caller's ``m.direct`` lists it under that other person; and
-  that person is an admin of a Protected course managing the caller (not
-  one the caller is an admin of) or a Pangea support account. Support is
+  other, except that the team account may also be in, or invited to, the chat
+  with the Support account (``SupportChat``); the caller's ``m.direct``
+  lists it under that other person; and that person is an admin of a
+  Protected course managing the caller (not one the caller is an admin of)
+  or a Pangea support account. Support is
   ``protected_courses_always_reachable`` without Pangea's bots, which are
   the AI tools the suspension pauses. Every failed check answers the same
   403, so the route reveals nothing about a room it refuses.
@@ -55,9 +57,9 @@ Synapse's own send route gives it.
 The room's shape is checked twice: before the send, to answer plainly, and
 again by ``check_event_allowed`` against the very state Synapse authorises
 the event with, so a third person invited or joining in between refuses the
-send. Whether the other person is still a managing course's admin or support
-is not room state and is read only before the send: a student a course
-stops managing in that moment writes to an admin who managed them a moment
+send, unless it is the team in the support chat. Whether the other person is
+still a managing course's admin or support is not room state and is read only
+before the send: a student a course stops managing in that moment writes to an admin who managed them a moment
 earlier, which is accepted.
 
 Logs carry no Matrix ID, room ID or message text.
@@ -178,17 +180,39 @@ def facts_from_state(state: Mapping[Tuple[str, str], Any]) -> Optional[RoomFacts
     )
 
 
-def one_to_one_with(facts: Optional[RoomFacts], caller: str) -> Optional[str]:
+class SupportChat(NamedTuple):
+    """The two accounts of a support chat the team is brought into: the one
+    chat of three a suspended student may write in. Support invites the team
+    there when a person is needed (support_bot), and a student who asked for
+    one must not lose the chat for it."""
+
+    support: str
+    team: str
+
+
+def one_to_one_with(
+    facts: Optional[RoomFacts],
+    caller: str,
+    support_chat: Optional[SupportChat] = None,
+) -> Optional[str]:
     """The other person, when the room is an invite-only, unencrypted chat
     that is not a space and whose only members are ``caller`` and them, both
-    joined."""
+    joined. In ``support_chat`` the team may be there too, or invited."""
     if facts is None or facts.is_space or facts.encrypted:
         return None
     if facts.join_rule != JoinRules.INVITE:
         return None
-    if set(facts.present.values()) != {Membership.JOIN} or len(facts.present) != 2:
+    present = dict(facts.present)
+    if (
+        support_chat is not None
+        and caller != support_chat.team
+        and support_chat.support in present
+        and present.get(support_chat.team) in (Membership.JOIN, Membership.INVITE)
+    ):
+        del present[support_chat.team]
+    if set(present.values()) != {Membership.JOIN} or len(present) != 2:
         return None
-    others = [u for u in facts.present if u != caller]
+    others = [u for u in present if u != caller]
     return others[0] if len(others) == 1 else None
 
 
@@ -286,6 +310,7 @@ class SuspendedMessages:
         support: Collection[str],
         rooms: RoomReads,
         sender: Sender,
+        support_chat: Optional[SupportChat] = None,
     ) -> None:
         self._is_suspended = is_suspended
         self._managing = managing
@@ -293,6 +318,7 @@ class SuspendedMessages:
         self._support = frozenset(support)
         self._rooms = rooms
         self._sender = sender
+        self._support_chat = support_chat
         self._in_flight: Dict[FlightKey, Flight] = {}
 
     async def send(self, requester: Requester, body: Any) -> Result:
@@ -355,7 +381,9 @@ class SuspendedMessages:
 
     async def _may_write(self, caller: str, room_id: str) -> Optional[str]:
         """The other person when the caller may write in the room."""
-        other = one_to_one_with(await self._rooms.facts(room_id), caller)
+        other = one_to_one_with(
+            await self._rooms.facts(room_id), caller, self._support_chat
+        )
         if other is None:
             return None
         if not _lists(await self._rooms.direct(caller), other, room_id):
@@ -367,7 +395,7 @@ class SuspendedMessages:
     ) -> Tuple[bool, Optional[dict]]:
         """Synapse's last check of every event, with the state it is
         authorised against: a send in flight through this route is refused
-        unless the room is still the one-to-one chat with the same person."""
+        unless the room is still the chat with the same person."""
         if not self._in_flight or event.type != EventTypes.Message:
             return True, None
         metadata = event.internal_metadata
@@ -378,9 +406,8 @@ class SuspendedMessages:
         flight = self._in_flight.get((event.room_id, event.sender, device, txn_id))
         if flight is None:
             return True, None
-        if one_to_one_with(facts_from_state(state_events), event.sender) != (
-            flight.other
-        ):
+        facts = facts_from_state(state_events)
+        if one_to_one_with(facts, event.sender, self._support_chat) != flight.other:
             flight.refused = True
             return False, None
         return True, None

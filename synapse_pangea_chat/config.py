@@ -272,8 +272,17 @@ class PangeaChatConfig:
     # bot is off: turning it on is a rollout decision (deploy-note). Uses
     # moderation's choreo_base_url and choreo_access_token.
     support_bot_user_id: Optional[str] = None
+    # The team's shared account, which Support invites to a chat that needs a
+    # person. Unset, nobody is invited.
+    support_bot_team_user_id: Optional[str] = None
     # Given to a user when the bot has no answer or the team was not reached.
     support_bot_email: str = "support@pangea.chat"
+    # Replies in one chat in 24 hours: each is a paid model call.
+    support_bot_daily_reply_limit: int = 40
+    # Over the reply limit, the user's messages in 24 hours that are still read.
+    support_bot_daily_message_limit: int = 80
+    # After a reply that suggests a next step, how long the bot suggests none.
+    support_bot_suggestion_gap_minutes: int = 1440
 
     # --- blocked_join_gate config ---
     # Refuse knocks/joins from users every room admin has blocked. Off switch
