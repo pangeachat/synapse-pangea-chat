@@ -332,6 +332,7 @@ def resource(
         return admin
 
     made = ActivityUsageResource.__new__(ActivityUsageResource)
+    made._config = SimpleNamespace(access_levels={})  # type: ignore[assignment]
     made._api = SimpleNamespace(  # type: ignore[assignment]
         server_name="here.test", is_user_admin=is_user_admin
     )
@@ -810,7 +811,7 @@ class TestRegistration(unittest.TestCase):
             register_web_resource=lambda path, resource: registered.append(path),
         )
         with self.assertLogs(module.logger, "ERROR") as logged:
-            self.assertIsNone(module.register_activity_usage(api))  # type: ignore[arg-type]
+            self.assertIsNone(module.register_activity_usage(api, SimpleNamespace()))  # type: ignore[arg-type]
         self.assertEqual(registered, [])
         self.assertIn("PostgreSQL", "".join(logged.output))
 

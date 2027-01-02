@@ -36,6 +36,7 @@ from synapse.module_api import ModuleApi
 from synapse.types import UserID
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.access_levels import CONTENT, holds_level
 from synapse_pangea_chat.email_pushers import remove_email_pushers
 from synapse_pangea_chat.find_user_by_email.find_user_by_email import normalise_address
 from synapse_pangea_chat.notice_delivery.rate_limit import SlidingWindowRateLimiter
@@ -56,6 +57,7 @@ class RemoveEmailPusher(Resource):
         super().__init__()
         self._api = api
         self._auth = api._hs.get_auth()
+        self._config = config
         self._rate_limiter = SlidingWindowRateLimiter(
             requests_per_burst=config.remove_email_pusher_requests_per_burst,
             burst_duration_seconds=config.remove_email_pusher_burst_duration_seconds,
@@ -76,11 +78,11 @@ class RemoveEmailPusher(Resource):
                 )
                 return
 
-            if not await self._api.is_user_admin(requester_id):
+            if not await holds_level(self._api, self._config, requester_id, CONTENT):
                 respond_with_json(
                     request,
                     403,
-                    {"error": "Forbidden: server admin required"},
+                    {"error": "Forbidden: content access required"},
                     send_cors=True,
                 )
                 return

@@ -8,6 +8,7 @@ from synapse.events import EventBase
 from synapse.module_api import ModuleApi
 from synapse.types import UserID
 
+from synapse_pangea_chat.access_levels import parse_access_levels
 from synapse_pangea_chat.activity_session_previews import ActivitySessionPreviews
 from synapse_pangea_chat.activity_usage import register_activity_usage
 from synapse_pangea_chat.analytics_forward import (
@@ -726,7 +727,7 @@ class PangeaChat:
         # --- Activity Usage ---
         # Whether any session names an activity, and each activity's play and
         # completion totals, read by the CMS (activity-usage.instructions.md).
-        self.activity_usage = register_activity_usage(api)
+        self.activity_usage = register_activity_usage(api, config)
 
         # --- Course Member Emails ---
         # Registered only when enabled, so the path does not exist otherwise.
@@ -1780,7 +1781,9 @@ class PangeaChat:
                 moderation_exempt.legacy_key_error(
                     [str(value) for value in legacy_exempt]
                     if isinstance(legacy_exempt, (list, tuple))
-                    else [] if legacy_exempt is None else [str(legacy_exempt)]
+                    else []
+                    if legacy_exempt is None
+                    else [str(legacy_exempt)]
                 )
             )
 
@@ -2063,6 +2066,7 @@ class PangeaChat:
                 lti_config_error = str(e)
 
         return PangeaChatConfig(
+            access_levels=parse_access_levels(config.get("access_levels")),
             student_invitation_rate_limits=student_invitation_rate_limits,
             support_bot_user_id=support_bot_user_id,
             support_bot_email=support_bot_email,

@@ -28,6 +28,7 @@ from synapse.logging.context import run_in_background
 from synapse.module_api import ModuleApi
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.access_levels import CONTENT, holds_level
 from synapse_pangea_chat.find_user_by_email.lookup import find_users_by_email_db
 from synapse_pangea_chat.rate_limit import is_rate_limited
 from synapse_pangea_chat.request_body import extract_body_json
@@ -96,11 +97,11 @@ class FindUserByEmail(Resource):
                 )
                 return
 
-            if not await self._api.is_user_admin(requester_id):
+            if not await holds_level(self._api, self._config, requester_id, CONTENT):
                 respond_with_json(
                     request,
                     403,
-                    {"error": "Forbidden: server admin required"},
+                    {"error": "Forbidden: content access required"},
                     send_cors=True,
                 )
                 return

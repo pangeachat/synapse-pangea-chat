@@ -43,6 +43,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -72,6 +73,7 @@ from synapse.storage.engines import PostgresEngine
 from synapse.storage.engines._base import IsolationLevel
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.access_levels import CONTENT, holds_level
 from synapse_pangea_chat.bot_user_ids import is_probable_bot_user_id
 from synapse_pangea_chat.operator_read import (
     BadRequest,
@@ -91,6 +93,9 @@ from synapse_pangea_chat.quest_courses.quest_courses import (
     state_lost_before_txn,
 )
 from synapse_pangea_chat.schema_lock import lock_schema
+
+if TYPE_CHECKING:
+    from synapse_pangea_chat.config import PangeaChatConfig
 
 logger = logging.getLogger("synapse.module.synapse_pangea_chat.activity_usage")
 
@@ -1346,9 +1351,16 @@ def from_after_token(token: Optional[str]) -> str:
 class ActivityUsageResource(Resource):
     isLeaf = True
 
-    def __init__(self, api: ModuleApi, store: ActivityUsageStore, mode: str) -> None:
+    def __init__(
+        self,
+        api: ModuleApi,
+        config: "PangeaChatConfig",
+        store: ActivityUsageStore,
+        mode: str,
+    ) -> None:
         super().__init__()
         self._api = api
+        self._config = config
         self._auth = api._hs.get_auth()
         self._store = store
         self._mode = mode
@@ -1378,12 +1390,14 @@ class ActivityUsageResource(Resource):
             )
             return
         try:
-            if not await self._api.is_user_admin(requester.user.to_string()):
+            if not await holds_level(
+                self._api, self._config, requester.user.to_string(), CONTENT
+            ):
                 respond_with_json(
                     request,
                     403,
                     {
-                        "error": "Forbidden: server admin required",
+                        "error": "Forbidden: content access required",
                         "errcode": "M_FORBIDDEN",
                     },
                     send_cors=True,
@@ -1474,7 +1488,9 @@ class ActivityUsageResource(Resource):
         }
 
 
-def register_activity_usage(api: ModuleApi) -> Optional[ActivityUsageStore]:
+def register_activity_usage(
+    api: ModuleApi, config: "PangeaChatConfig"
+) -> Optional[ActivityUsageStore]:
     store = ActivityUsageStore(api)
     if not isinstance(store._db.engine, PostgresEngine):
         logger.error(
@@ -1484,6 +1500,6 @@ def register_activity_usage(api: ModuleApi) -> Optional[ActivityUsageStore]:
         return None
     for mode in ("in_use", "can_do_in_use", "changes", "activities"):
         api.register_web_resource(
-            path=PATH + mode, resource=ActivityUsageResource(api, store, mode)
+            path=PATH + mode, resource=ActivityUsageResource(api, config, store, mode)
         )
     return store

@@ -48,6 +48,7 @@ from synapse.module_api import ModuleApi
 from synapse.storage.database import make_in_list_sql_clause
 from twisted.web.resource import Resource
 
+from synapse_pangea_chat.access_levels import CONTENT, holds_level
 from synapse_pangea_chat.email_invite.course_claims import CourseClaimStore
 from synapse_pangea_chat.operator_read import (
     BadRequest,
@@ -482,9 +483,16 @@ def _gone(room_id: str) -> Dict[str, Any]:
 class QuestCoursesResource(Resource):
     isLeaf = True
 
-    def __init__(self, api: ModuleApi, store: QuestCoursesStore, mode: str) -> None:
+    def __init__(
+        self,
+        api: ModuleApi,
+        config: "PangeaChatConfig",
+        store: QuestCoursesStore,
+        mode: str,
+    ) -> None:
         super().__init__()
         self._api = api
+        self._config = config
         self._auth = api._hs.get_auth()
         self._store = store
         self._mode = mode
@@ -512,11 +520,13 @@ class QuestCoursesResource(Resource):
             )
             return
         try:
-            if not await self._api.is_user_admin(requester.user.to_string()):
+            if not await holds_level(
+                self._api, self._config, requester.user.to_string(), CONTENT
+            ):
                 respond_with_json(
                     request,
                     403,
-                    {"error": "Forbidden: server admin required"},
+                    {"error": "Forbidden: content access required"},
                     send_cors=True,
                 )
                 return
@@ -612,6 +622,6 @@ def register_quest_courses(
     )
     for mode in ("space_changes", "spaces", "unclaimed"):
         api.register_web_resource(
-            path=PATH + mode, resource=QuestCoursesResource(api, store, mode)
+            path=PATH + mode, resource=QuestCoursesResource(api, config, store, mode)
         )
     return store

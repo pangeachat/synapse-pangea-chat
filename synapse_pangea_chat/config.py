@@ -47,6 +47,10 @@ DEFAULT_NOTICE_EXTERNAL_LINK_HOSTS = (
 class PangeaChatConfig:
     """Unified config for all Pangea Chat synapse modules."""
 
+    # --- access_levels config ---
+    # Level name -> the full Matrix user IDs that hold it (access_levels.py).
+    access_levels: Mapping[str, Tuple[str, ...]] = attr.Factory(dict)
+
     # --- public_courses config ---
     public_courses_burst_duration_seconds: int = 120
     public_courses_requests_per_burst: int = 120
@@ -153,7 +157,7 @@ class PangeaChatConfig:
     find_user_by_email_burst_duration_seconds: int = 60
     # Exact user IDs the per-caller limit does not apply to: a service account
     # whose job is to check a whole mailing list against accounts (the
-    # engagement runner's bot). Still server-admin only.
+    # engagement runner's bot). It still has to hold the content level.
     find_user_by_email_rate_limit_exempt_user_ids: List[str] = attr.Factory(list)
 
     # --- remove_email_pusher config ---
