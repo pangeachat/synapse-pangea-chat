@@ -21,9 +21,10 @@ from synapse_pangea_chat.support_bot.formatting import safe_html
 
 SUPPORT_PATH = "/choreo/support"
 
-#: The handler reads the docs and writes an answer with a model, so it needs
-#: longer than a moderation verdict. Nobody's send waits on it.
-REQUEST_TIMEOUT_SECONDS = 60.0
+#: Longer than the handler's own worst case: a picture described, the model asked
+#: twice, the team told and the report saved. Giving up first would lose an answer
+#: that was on its way. Nobody's send waits on it.
+REQUEST_TIMEOUT_SECONDS = 100.0
 
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)

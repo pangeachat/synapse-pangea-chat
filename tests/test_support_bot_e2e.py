@@ -415,11 +415,27 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         posts = self._wait_for_posts(room, token, 1)
         self.assertIn(EMAIL, posts[0]["body"])
         self.assertNotIn(ANSWER["reply"], posts[0]["body"])
+        self.assertTrue(posts[0]["body"].startswith("I'm an automated assistant."))
+        self.assertIs(posts[0][ESCALATED_KEY], True)
+        reply, invitation = self._call(
+            "GET", f"/rooms/{quote(room)}/messages?dir=b&limit=2", token
+        )["chunk"]
+        self.assertEqual(reply["content"]["body"], posts[0]["body"])
+        self.assertEqual(
+            (invitation["sender"], invitation["state_key"]), (SUPPORT, TEAM)
+        )
         log = "\n".join(self.server_log())
         self.assertEqual(len(self._requests_for(room)), 2)
         self.assertIn("support bot asks again", log)
         self.assertIn("support bot handler_failed", log)
         self.assertNotIn("Is my subscription active?", log)
+
+        # It has said what it is, and the team is still invited.
+        self._send(room, token, body="Hello?")
+        posts = self._wait_for_posts(room, token, 2)
+        self.assertTrue(posts[1]["body"].startswith("I can't answer right now."))
+        members = self._events(room, token, "m.room.member")
+        self.assertEqual([m["state_key"] for m in members].count(TEAM), 1)
 
     async def test_a_handler_that_was_briefly_away_is_asked_again(self) -> None:
         await self._ready()

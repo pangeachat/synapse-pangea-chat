@@ -889,8 +889,10 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
             await self.bot._answer(_event())
             posted = self._posted()
             assert posted is not None
-            self.assertEqual(
-                posted["content"]["body"], module.no_answer_text("help@example.org")
+            self.assertIn("I can't answer right now.", posted["content"]["body"])
+            self.assertIn("help@example.org", posted["content"]["body"])
+            self.assertIs(
+                posted["content"].get(ESCALATED_KEY), True if self.team else None
             )
             self.assertNotIn(LIMIT_KEY, posted["content"])
             self.assertNotIn(STOPPED_KEY, posted["content"])
@@ -1305,6 +1307,38 @@ class TestTeamAccount(TestSupportBot):
         assert posted is not None
         self.assertEqual(posted["content"]["body"], "I invited someone.")
         self.assertIs(posted["content"][ESCALATED_KEY], True)
+
+    async def test_when_no_answer_comes_the_team_is_invited_first(self) -> None:
+        order: List[str] = []
+        self.join.side_effect = lambda *a, **_: order.append("invite")
+        post = self.api.create_and_send_event_into_room
+        post.side_effect = lambda *a: order.append("post")
+        self.ask.side_effect = ModerationCheckError("no", "timeout")
+        for membership, expected in (
+            ("leave", ["invite", "post"]),
+            ("invite", ["post"]),
+        ):
+            with self.subTest(membership=membership):
+                order.clear()
+                post.reset_mock()
+                self._team_is(membership)
+                await self.bot._answer(_event())
+                self.assertEqual(order, expected)
+                posted = self._posted()
+                assert posted is not None
+                self.assertIn("I have invited someone", posted["content"]["body"])
+                self.assertIs(posted["content"][ESCALATED_KEY], True)
+
+    async def test_no_answer_and_no_invitation_promises_nobody(self) -> None:
+        self.ask.side_effect = ModerationCheckError("no", "timeout")
+        self.join.side_effect = RuntimeError()
+        await self.bot._answer(_event())
+        self.assertEqual(self._reasons(), ["handler_failed", "team_not_invited"])
+        posted = self._posted()
+        assert posted is not None
+        self.assertNotIn("invited", posted["content"]["body"])
+        self.assertIn("help@example.org", posted["content"]["body"])
+        self.assertNotIn(ESCALATED_KEY, posted["content"])
 
     async def test_the_bot_is_quiet_only_while_the_team_is_in_the_chat(self) -> None:
         typing = self.bot._typing = MagicMock()

@@ -98,10 +98,16 @@ _PROFILE_ACCOUNT_DATA_TYPE = "profile"
 MarkDirect = Callable[[str, str, str], Awaitable[bool]]
 
 
-def no_answer_text(support_email: str) -> str:
-    return (
-        "This is an automated message. I can't answer right now. "
-        f"Please try again later, or email us at {support_email}."
+def no_answer_text(support_email: str, *, team_invited: bool, introduced: bool) -> str:
+    """``introduced``: the recent chat already holds a message from Support. As in
+    the handler's prompt, the bot says what it is only when it does not."""
+    return ("" if introduced else "I'm an automated assistant. ") + (
+        "I can't answer right now. I have invited someone from the team to this "
+        "chat; please give them some time to respond. If it is urgent, email "
+        f"{support_email}."
+        if team_invited
+        else "I can't answer right now. Please try again later, or email us at "
+        f"{support_email}."
     )
 
 
@@ -308,7 +314,17 @@ class SupportBot:
         if not reached and await self._stays_out(event):
             return
         if answer is None:
-            await self._post(event, no_answer_text(self._email))
+            # Nobody has read the message, and it may be one that needs a person.
+            team_invited = await self._invite_team(event)
+            text = no_answer_text(
+                self._email,
+                team_invited=team_invited,
+                introduced=any(
+                    message["role"] == "support"
+                    for message in request.get("history", ())
+                ),
+            )
+            await self._post(event, text, {ESCALATED_KEY: True} if team_invited else {})
             return
         # Before the reply, which says so.
         if reached:
@@ -472,12 +488,13 @@ class SupportBot:
         member = (await self._api.get_room_state(room_id, [key])).get(key)
         return None if member is None else member.content.get("membership")
 
-    async def _invite_team(self, event: EventBase) -> None:
+    async def _invite_team(self, event: EventBase) -> bool:
         """Bring the team's account into the chat, for a reply that says it was
-        asked. The handler writes one that says it was not when its own alert
-        failed: nobody is invited then, so that what the user reads is true."""
+        asked, and return whether it is invited or there. The handler writes one
+        that says it was not when its own alert failed: nobody is invited then, so
+        that what the user reads is true."""
         if self._team is None:
-            return
+            return False
         try:
             present = (Membership.INVITE, Membership.JOIN)
             if await self._team_membership(event.room_id) not in present:
@@ -490,11 +507,13 @@ class SupportBot:
                     Membership.INVITE,
                     ratelimit=False,
                 )
+            return True
         except Exception as e:
             reraise_if_cancelled(e)
-            # The reply is posted all the same: the handler's alert has reached
+            # The handler's reply is posted all the same: its alert has reached
             # the team, though the user sees no invitation.
             self._report("team_not_invited", event, e)
+            return False
 
     async def _today(self, event: EventBase) -> Today:
         return await daily_limit(
