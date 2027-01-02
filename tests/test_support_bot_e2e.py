@@ -295,7 +295,12 @@ class TestSupportBotE2E(BaseSynapseE2ETest):
         self._wait_for_posts(room, token, 2)
         self.assertEqual(
             self._requests_for(room)[1]["history"][0],
-            {"role": "user", "text": "", "image_description": "A settings page."},
+            {
+                "role": "user",
+                "text": "",
+                "has_picture": True,
+                "image_description": "A settings page.",
+            },
         )
 
     async def test_a_reply_is_written_again_once(self) -> None:

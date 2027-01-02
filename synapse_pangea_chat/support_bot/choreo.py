@@ -21,10 +21,10 @@ from synapse_pangea_chat.support_bot.formatting import safe_html
 
 SUPPORT_PATH = "/choreo/support"
 
-#: Longer than the handler's own worst case: a picture described, the model asked
-#: twice, the team told and the report saved. Giving up first would lose an answer
+#: Longer than the handler's own worst case, about 79: a picture described and the
+#: model asked, each up to twice, then the team told and the report saved. Giving up first would lose an answer
 #: that was on its way. Nobody's send waits on it.
-REQUEST_TIMEOUT_SECONDS = 100.0
+REQUEST_TIMEOUT_SECONDS = 90.0
 
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)

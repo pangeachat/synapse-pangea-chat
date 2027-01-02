@@ -343,7 +343,7 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
         edit = {"body": "* x", "m.relates_to": {"rel_type": "m.replace"}}
         self.assertEqual(
             await self._history(
-                (USER, 1, {"msgtype": "m.image", "body": "a.png"}),
+                (USER, 1, {"msgtype": "m.audio", "body": "a.ogg"}),
                 (USER, 1, {}),
                 (USER, 1, edit),
                 ("@other:test", 1, {"body": "someone else"}),
@@ -353,7 +353,7 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
             [],
         )
 
-    async def test_a_picture_with_a_description_needs_no_words(self) -> None:
+    async def test_a_picture_needs_no_words(self) -> None:
         picture = {"msgtype": "m.image", "body": "a.png"}
         captioned = {**picture, "body": "Look", "filename": "a.png"}
         described = ("$0", representation_content("$0", "A settings page."))
@@ -367,6 +367,7 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
                     (USER, 1, picture),
                     (USER, 1, picture),
                     (USER, 1, captioned),
+                    (USER, 1, captioned),
                     (USER, 0, {"body": "now"}),
                 ],
                 (described, *for_captioned),
@@ -374,14 +375,17 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
             ROOM,
             SUPPORT,
             USER,
-            "$3",
+            "$4",
             NOW,
         )
+        seen: Dict[str, Any] = {"role": "user", "has_picture": True}
         self.assertEqual(
             found,
             [
-                {"role": "user", "text": "", "image_description": "A settings page."},
-                {"role": "user", "text": "Look", "image_description": "A map."},
+                {**seen, "text": "", "image_description": "A settings page."},
+                {**seen, "text": ""},
+                {**seen, "text": "Look", "image_description": "A map."},
+                {**seen, "text": "Look"},
             ],
         )
 
@@ -436,7 +440,7 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
 
     async def test_wordless_messages_do_not_hide_the_words_before_them(self) -> None:
         said = (USER, 1, {"body": "words"})
-        wordless = [(USER, 1, {"msgtype": "m.image", "body": "a.png"})] * (_PAGE + 5)
+        wordless = [(USER, 1, {"msgtype": "m.audio", "body": "a.ogg"})] * (_PAGE + 5)
         after = [(USER, 0, {"body": "later"})] * (_PAGE + 5)
         found = await self._history(
             said, *wordless, (USER, 0, {"body": "now"}), *after, asked=len(wordless) + 1
@@ -644,6 +648,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         await self.bot._answer(picture)
         asked = self.ask.await_args.args[0]
         self.assertEqual(asked["image_description"], "A map.")
+        self.assertIs(asked["has_picture"], True)
         self.assertNotIn("image", asked)
         self.assertEqual(len(self._sent()), 3)
 
@@ -667,6 +672,7 @@ class TestSupportBot(unittest.IsolatedAsyncioTestCase):
         self.ask.return_value = SupportAnswer("Hi again", False)
         await self.bot._answer(picture)
         self.assertNotIn("image", self.ask.await_args.args[0])
+        self.assertIs(self.ask.await_args.args[0]["has_picture"], True)
         self.assertEqual(self._sent()[2][1]["body"], "Hi again")
         self.assertEqual(
             self._reasons(), ["description_not_stored", "picture_too_large"]

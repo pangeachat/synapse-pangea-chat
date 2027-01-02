@@ -444,9 +444,11 @@ class SupportBot:
 
     async def _add_picture(self, event: EventBase, request: Dict[str, Any]) -> None:
         """What the picture shows when the chat already says, else the picture.
-        Without either the user still gets an answer to their words."""
+        Without either the user still gets an answer, and the handler knows that
+        there is a picture it cannot see."""
         if event.content.get("msgtype") != PICTURE_TYPE:
             return
+        request["has_picture"] = True
         stored = await stored_descriptions(
             self._store, event.room_id, self._support, [event.event_id]
         )

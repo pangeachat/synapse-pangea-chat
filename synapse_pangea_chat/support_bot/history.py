@@ -28,8 +28,9 @@ async def recent_messages(
 ) -> List[Dict[str, Any]]:
     """The last messages that say something before ``event_id``, oldest first,
     and only the user's and Support's, among which the team's count. A picture
-    counts once it has a description. A removed message has nothing left, and an edit is not a
-    message of its own; a reply Support replaced is given as it reads now."""
+    always counts: without a description, the handler is told that it was there.
+    A removed message has nothing left, and an edit is not a message of its own; a
+    reply Support replaced is given as it reads now."""
     roles = {user_id: "user", support_user_id: "support"}
     if team_user_id is not None:
         # The handler knows one role for the bot and for a person on the team.
@@ -72,8 +73,10 @@ async def recent_messages(
             message: Dict[str, Any] = {"role": roles[row[1]], "text": text}
             if row[1] == support_user_id and content.get(ACCOUNT_KEY) is True:
                 message["account_answer"] = True
-            if row[0] in described:
-                message["image_description"] = described[row[0]]
+            if content.get("msgtype") == PICTURE_TYPE:
+                message["has_picture"] = True
+                if row[0] in described:
+                    message["image_description"] = described[row[0]]
             elif not text:
                 continue
             found.append(message)
